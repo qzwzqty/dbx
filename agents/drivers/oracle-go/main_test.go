@@ -4155,6 +4155,65 @@ func TestGetObjectSourceFallsBackWhenOracleAggregationDropsWhitespace(t *testing
 	}
 }
 
+func TestGetObjectSourceFallsBackWhenAggregateIsNullButDictionaryHasCharacters(t *testing.T) {
+	// An aggregate that comes back NULL while SUM(LENGTH4(TEXT)) still reports
+	// characters means the whole body was lost in the XML path. Returning NULL
+	// would surface an existing object as missing, so it has to fall back.
+	const source = "PROCEDURE DBX_SOURCE_NULL AS\nBEGIN NULL; END;"
+	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
+		{
+			queryContains: "DBMS_XMLGEN.CONVERT",
+			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_NULL", "PROCEDURE"},
+			columns:       []string{"SOURCE", "SOURCE_CHARS"},
+			rows:          [][]driver.Value{{nil, int64(utf8.RuneCountInString(source))}},
+		},
+		{
+			queryContains: "SELECT TEXT",
+			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_NULL", "PROCEDURE"},
+			rows:          [][]driver.Value{{source}},
+		},
+	})
+	s := newServer()
+	s.db = db
+
+	result, err := s.getObjectSource("DBX_TEST", "DBX_SOURCE_NULL", "PROCEDURE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["source"] != source {
+		t.Fatalf("source was not recovered from the row path: %q", result["source"])
+	}
+	if scripted.next != len(scripted.steps) {
+		t.Fatalf("expected %d queries, got %d", len(scripted.steps), scripted.next)
+	}
+}
+
+func TestLoadObjectSourceTextRowsSkipsNullLines(t *testing.T) {
+	// The JDBC driver skips a NULL TEXT row; the row path must not fail on it, or
+	// the same object reads successfully through one driver and errors through
+	// the other.
+	db, _ := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
+		{
+			queryContains: "SELECT TEXT",
+			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_ROW_NULL", "PROCEDURE"},
+			rows:          [][]driver.Value{{"PROCEDURE DBX_SOURCE_ROW_NULL AS\n"}, {nil}, {"BEGIN NULL; END;"}},
+		},
+	})
+	s := newServer()
+	s.db = db
+
+	source, found, err := s.loadObjectSourceTextRows("DBX_TEST", "DBX_SOURCE_ROW_NULL", "PROCEDURE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Fatal("expected the object to be reported as found")
+	}
+	if want := "PROCEDURE DBX_SOURCE_ROW_NULL AS\nBEGIN NULL; END;"; source != want {
+		t.Fatalf("NULL row was not skipped: %q", source)
+	}
+}
+
 func TestGetObjectSourceKeepsAggregateWhenCharacterCountsAgree(t *testing.T) {
 	const source = "PROCEDURE DBX_SOURCE_EXACT AS\nBEGIN NULL; END;"
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{

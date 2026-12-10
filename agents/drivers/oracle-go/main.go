@@ -3922,7 +3922,11 @@ WHERE OWNER = :1 AND NAME = :2 AND TYPE = :3`, []any{schema, name, objectType})
 	if err := rows.Err(); err != nil {
 		return "", false, err
 	}
-	if source.Valid && expectedChars.Valid && int64(utf8.RuneCountInString(source.String)) != expectedChars.Int64 {
+	// The dictionary count is the only independent measure of the source, so a
+	// count that cannot be reconciled with the aggregate — including an aggregate
+	// that came back NULL while the dictionary still reports characters — must
+	// fall back. Returning NULL instead would surface a real object as missing.
+	if expectedChars.Valid && expectedChars.Int64 > 0 && (!source.Valid || int64(utf8.RuneCountInString(source.String)) != expectedChars.Int64) {
 		return "", false, errors.New("aggregated object source lost characters; reading it line by line")
 	}
 	return source.String, source.Valid, nil
@@ -3941,11 +3945,17 @@ ORDER BY LINE`, []any{schema, name, objectType})
 	var builder strings.Builder
 	var anyLine bool
 	for rows.Next() {
-		var line string
+		// ALL_SOURCE.TEXT holds a newline for a blank line rather than NULL, but a
+		// NULL row must not abort the read: the JDBC driver skips it, and both
+		// drivers have to return the same source for the same object.
+		var line sql.NullString
 		if err := rows.Scan(&line); err != nil {
 			return "", false, err
 		}
-		builder.WriteString(line)
+		if !line.Valid {
+			continue
+		}
+		builder.WriteString(line.String)
 		anyLine = true
 	}
 	if err := rows.Err(); err != nil {
