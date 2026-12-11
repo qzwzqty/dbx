@@ -1,4 +1,5 @@
 import type { ConnectionConfig, QueryTab } from "@/types/database";
+import { useConnectionStore } from "@/stores/connectionStore";
 import type { useQueryStore } from "@/stores/queryStore";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { isOracleFamilyTypeSource } from "@/lib/database/databaseObjectCapabilities";
@@ -39,6 +40,25 @@ async function confirmObjectSourceSave(tab: QueryTab, targetLabel: string, confi
   const baseline = tab.originalSql;
   if (!confirmSave || baseline === undefined || baseline === tab.sql) return true;
   return confirmSave(targetLabel, baseline, tab.sql);
+}
+
+/**
+ * Mirrors a save's compile result onto the object's sidebar node. The tab already
+ * knows whether the object is VALID, so the tree only needs its badge updated --
+ * not the schema re-listed, which would drop the user's scroll position.
+ */
+function markSavedObjectValidity(tab: QueryTab, valid: boolean) {
+  const source = tab.objectSource;
+  if (!source) return;
+  useConnectionStore().setObjectNodeValidity({
+    connectionId: tab.connectionId,
+    database: tab.database,
+    schema: source.schema || tab.schema || tab.database,
+    // 左树的节点类型是 package-body 这种写法，页签里是 PACKAGE_BODY。
+    objectType: source.objectType.toLowerCase().replaceAll("_", "-"),
+    name: source.name,
+    valid,
+  });
 }
 
 /** App's source-tab Save/Save-and-close handler, including confirmation and clean timing. */
@@ -102,7 +122,10 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
     if (executableSql.trim()) result = await executeWithProductionSqlGuard({ connection, database, sql: executableSql, source: t("production.sourceObjectSource"), execute });
     else result = await execute();
     if (!result || !targetIsCurrent()) return false;
-    if (tab.sql === sql) queryStore.markTabClean(tab);
+    if (tab.sql === sql) {
+      queryStore.markTabClean(tab);
+      markSavedObjectValidity(tab, true);
+    }
     toast(objectSourceSaveSuccessMessage(t("objects.sourceSaved"), result.operation), result.operation?.readback?.compilerMessages.length ? 6000 : 2000);
     return true;
   } catch (error: unknown) {
@@ -113,6 +136,13 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
       const readback = error.operation.readback;
       const messages = [...(readback?.compilerMessages ?? []), ...(readback?.packageCompanion?.compilerMessages ?? [])];
       queryStore.setObjectSourceCompileErrors(tab.id, { name: source.name, objectType: source.objectType, messages });
+      // Oracle commits the DDL and only then reports the compilation errors, so the
+      // database holds exactly this draft: the tab is no longer unsaved, it is just
+      // an object that still does not verify.
+      if (oracleRoutineWriteWasCommitted(error)) {
+        queryStore.markTabClean(tab);
+        markSavedObjectValidity(tab, false);
+      }
     }
     const message = error && typeof error === "object" && "message" in error ? error.message : undefined;
     // The DDL is already committed when Oracle reported the readback failure, so
