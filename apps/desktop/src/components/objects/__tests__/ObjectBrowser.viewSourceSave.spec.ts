@@ -31,6 +31,7 @@ const mocks = vi.hoisted(() => ({
   deleteSchemaCachePrefix: vi.fn(),
   refreshObjectListTreeNode: vi.fn(),
   setObjectNodeValidity: vi.fn(),
+  requestConfirmation: vi.fn(async () => true),
   createTab: vi.fn(),
   updateSql: vi.fn(),
 }));
@@ -58,6 +59,9 @@ vi.mock("@/stores/connectionStore", () => ({
     refreshObjectListTreeNode: mocks.refreshObjectListTreeNode,
     setObjectNodeValidity: mocks.setObjectNodeValidity,
   }),
+}));
+vi.mock("@/stores/objectSourceSaveConfirmStore", () => ({
+  useObjectSourceSaveConfirmStore: () => ({ requestConfirmation: mocks.requestConfirmation }),
 }));
 vi.mock("@/stores/queryStore", async () => {
   const { reactive } = await import("vue");
