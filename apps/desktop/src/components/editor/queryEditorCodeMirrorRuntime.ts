@@ -276,7 +276,7 @@ export function createQueryEditorCodeMirrorRuntime() {
           layer,
           RectangleMarker,
         },
-        { EditorState, EditorSelection, Compartment, Prec, RangeSet, StateEffect, StateField },
+        { EditorState, EditorSelection, Compartment, Prec, RangeSet, StateEffect, StateField, Transaction },
         langSql,
         {
           autocompletion,
@@ -403,6 +403,7 @@ export function createQueryEditorCodeMirrorRuntime() {
         RangeSet,
         StateEffect,
         StateField,
+        Transaction,
         langSql,
         autocompletion,
         startCompletion,
