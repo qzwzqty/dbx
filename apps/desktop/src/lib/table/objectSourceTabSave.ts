@@ -145,11 +145,13 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
     if (executableSql.trim()) result = await executeWithProductionSqlGuard({ connection, database, sql: executableSql, source: t("production.sourceObjectSource"), execute });
     else result = await execute();
     if (!result || !targetIsCurrent()) return false;
+    // Bind before the badge: a draft's validity belongs to the object it just created,
+    // not to the placeholder name the tab carried before the save.
+    if (draft) bindSavedDraft(queryStore, tab, source, draft.target, schema);
     if (tab.sql === sql) {
       queryStore.markTabClean(tab);
       markSavedObjectValidity(tab, databaseType, true);
     }
-    if (draft) bindSavedDraft(queryStore, tab, source, draft.target, schema);
     toast(objectSourceSaveSuccessMessage(t("objects.sourceSaved"), result.operation), result.operation?.readback?.compilerMessages.length ? 6000 : 2000);
     return true;
   } catch (error: unknown) {
