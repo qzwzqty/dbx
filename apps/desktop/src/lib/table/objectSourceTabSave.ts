@@ -146,7 +146,9 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
     else result = await execute();
     if (!result || !targetIsCurrent()) return false;
     // Bind before the badge: a draft's validity belongs to the object it just created,
-    // not to the placeholder name the tab carried before the save.
+    // not to the placeholder name the tab carried before the save. The binding follows the
+    // object the database now holds, so it does not depend on the editor's text being the
+    // text that was sent.
     if (draft) bindSavedDraft(queryStore, tab, source, draft.target, schema);
     if (tab.sql === sql) {
       queryStore.markTabClean(tab);
