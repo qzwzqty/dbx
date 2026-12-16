@@ -727,6 +727,7 @@ type server struct {
 	statementCtx               context.Context
 	statementCancel            context.CancelFunc
 	statementConn              *sql.Conn
+	statementOutputActive      bool
 	statementSchema            string
 	repinnedStatementConn      *sql.Conn
 	plDebugMu                  sync.Mutex
@@ -5007,6 +5008,7 @@ func (s *server) executeQueryPageWithoutOutput(opts queryOptions, pageSize int) 
 			Truncated:       result.Truncated,
 			SessionID:       nil,
 			HasMore:         false,
+			Messages:        result.Messages,
 		}, err
 	}
 	result, session, err := s.runPagedOracleSelect(sqlText, opts, pageSize, start)

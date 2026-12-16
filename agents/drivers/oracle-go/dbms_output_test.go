@@ -845,6 +845,41 @@ func TestExecuteQueryPageCapturesDBMSOutputForTheFirstPage(t *testing.T) {
 	}
 }
 
+// Non-SELECT statements paged by executeQueryPage must keep their DBMS_OUTPUT
+// lines, including inside a manual transaction where the pinned session is
+// reused and the outer capture owns the drain.
+func TestExecuteQueryPageCapturesDBMSOutputForNonSelect(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("manual=%t", manual), func(t *testing.T) {
+			db, drv := openOracleDBMSOutputTestDB(t)
+			s := newServer()
+			s.db = db
+			if manual {
+				if err := s.beginManualTransaction(""); err != nil {
+					t.Fatalf("begin manual transaction: %v", err)
+				}
+				t.Cleanup(func() { _ = s.rollbackManualTransactionQuiet() })
+			}
+			drv.scriptLines([]string{"block line"})
+			result, err := s.executeQueryPage(queryOptions{SQL: "BEGIN DBMS_OUTPUT.PUT_LINE('block line'); END;"}, 100)
+			if err != nil {
+				t.Fatalf("executeQueryPage failed: %v", err)
+			}
+			if len(result.Messages) != 1 || result.Messages[0].Message != "block line" {
+				t.Fatalf("messages = %+v, want the line the block wrote", result.Messages)
+			}
+			drv.mu.Lock()
+			defer drv.mu.Unlock()
+			if drv.enableCount != 1 {
+				t.Fatalf("DBMS_OUTPUT.ENABLE ran %d times, want 1", drv.enableCount)
+			}
+			if len(drv.statements) != 1 {
+				t.Fatalf("statement ran %d times, want once: %v", len(drv.statements), drv.statements)
+			}
+		})
+	}
+}
+
 func TestRuntimeCancelReachesStatementOutputWithoutReplayingBusiness(t *testing.T) {
 	db, drv := openOracleDBMSOutputTestDB(t)
 	blocked := make(chan struct{})
