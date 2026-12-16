@@ -84,6 +84,7 @@ import { Button } from "@/components/ui/button";
 import ConnectionIcon from "@/components/icons/ConnectionIcon.vue";
 import DatabaseIcon from "@/components/icons/DatabaseIcon.vue";
 import TabExecutionStatus from "@/components/layout/TabExecutionStatus.vue";
+import TabTitleText from "@/components/layout/TabTitleText.vue";
 import TabModeIcon from "@/components/layout/TabModeIcon.vue";
 import ReadOnlySessionControl from "@/components/connection/ReadOnlySessionControl.vue";
 import { EDITOR_TOOLBAR_ACTIONS } from "./editorToolbarActions";
@@ -946,6 +947,11 @@ function tabTitleSuffixText(tab: QueryTab) {
 
 function tabTitleText(tab: QueryTab) {
   return joinTabTitleParts({ base: tabTitleBase(tab), suffix: tabTitleSuffixText(tab) });
+}
+
+/** Object-source tabs end in ` (DDL)`, which the label keeps when it elides. */
+function isObjectSourceTabEntry(tab: QueryTab) {
+  return !!tab.objectSource || !!tab.sourceLoad?.request;
 }
 
 function tabConnectionLabel(tab: QueryTab) {
@@ -2225,7 +2231,7 @@ function withTabAction(id: TabMenuActionId, item: ContextMenuItem): TabMenuItem 
 
 function getTabMenuItems(tab: QueryTab): ContextMenuItem[] {
   const source = tab.objectSource ?? tab.sourceLoad?.request;
-  const hideProcedureTabSignatures = settingsStore.editorSettings.hideProcedureTabSignatures;
+  const showProcedureTabSignatures = settingsStore.editorSettings.showProcedureTabSignatures;
   const items: TabMenuItem[] = [
     ...createRenameDuplicateTabItems({
       tab,
@@ -2426,9 +2432,9 @@ function getTabMenuItems(tab: QueryTab): ContextMenuItem[] {
     },
     {
       tabActionId: "procedureSignature",
-      label: hideProcedureTabSignatures ? t("contextMenu.showProcedureTabSignatures") : t("contextMenu.hideProcedureTabSignatures"),
-      action: () => settingsStore.updateEditorSettings({ hideProcedureTabSignatures: !hideProcedureTabSignatures }),
-      icon: hideProcedureTabSignatures ? Maximize2 : Minimize2,
+      label: showProcedureTabSignatures ? t("contextMenu.hideProcedureTabSignatures") : t("contextMenu.showProcedureTabSignatures"),
+      action: () => settingsStore.updateEditorSettings({ showProcedureTabSignatures: !showProcedureTabSignatures }),
+      icon: showProcedureTabSignatures ? Minimize2 : Maximize2,
       visible: source?.objectType === "PROCEDURE" && !!source.signature,
     },
     withTabAction(
@@ -2702,7 +2708,7 @@ watch(
     settingsStore.editorSettings.tabMaxWidth,
     compactTabTitle.value,
     settingsStore.editorSettings.connectionTabTitleFormat,
-    settingsStore.editorSettings.hideProcedureTabSignatures,
+    settingsStore.editorSettings.showProcedureTabSignatures,
     Array.from(collapsedTabGroups.value).sort().join("|"),
   ],
   () => {
@@ -3047,7 +3053,7 @@ watch([() => props.specialPageTabs?.settingsActive, () => props.specialPageTabs?
                             <span v-else-if="!isTabBarCollapsed" class="inline-flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden text-foreground">
                               <span v-if="isDirtyTab(entry.tab)" aria-hidden="true" class="dirty-tab-marker">*</span>
                               <span class="flex min-w-0 flex-1 items-center overflow-hidden">
-                                <span class="min-w-0 truncate" :style="tabTitleStyle(entry.tab)" data-tab-title-base>{{ tabTitleBase(entry.tab) }}</span>
+                                <TabTitleText class="min-w-0" :style="tabTitleStyle(entry.tab)" :text="tabTitleBase(entry.tab)" :keep-tail="isObjectSourceTabEntry(entry.tab)" data-tab-title-base />
                                 <span v-if="tabTitleSuffixText(entry.tab)" class="tab-title-suffix max-w-full shrink-0 overflow-hidden pl-1 text-ellipsis whitespace-nowrap" :style="tabTitleStyle(entry.tab)" data-tab-title-suffix>{{ tabTitleSuffixText(entry.tab) }}</span>
                               </span>
                             </span>
