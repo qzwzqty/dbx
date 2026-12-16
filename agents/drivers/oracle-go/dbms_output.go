@@ -519,7 +519,7 @@ func (s *server) withStatementDBMSOutput(sqlText string, run func() error) []que
 	// A nested call is already inside an outer capture on the same pinned
 	// connection (for example execute_query_page delegating a non-SELECT
 	// statement); the outer drain owns those lines.
-	if s.statementConn != nil {
+	if s.statementConn != nil || s.statementOutputActive {
 		_ = run()
 		return nil
 	}
@@ -580,6 +580,9 @@ func (s *server) withPagedStatementDBMSOutput(sqlText string, run func() error) 
 	if s.manualConn != nil {
 		ctx, release := s.pinStatementContext()
 		defer release()
+		previous := s.statementOutputActive
+		s.statementOutputActive = true
+		defer func() { s.statementOutputActive = previous }()
 		session := s.statementDBMSOutputSession(s.manualConn)
 		capture := s.ensureDBMSOutput(ctx, session)
 		_ = run()
