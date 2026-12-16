@@ -298,6 +298,7 @@ import { completeOracleInvalidObjectCompile, type OracleInvalidObjectCompileScop
 import { oracleCompileUnsupportedReason, oracleInvalidObjectSourceKind } from "@/lib/database/oracleInvalidObjects";
 import { eventEditorInstanceKey, resolveInitialEventEditorRequest } from "@/lib/table/eventEditorRequest";
 import { createLocateTabMenuItem } from "@/lib/tabs/tabMenu";
+import { objectSourceTabTitle } from "@/lib/tabs/objectSourceTabTitle";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { popupTriggerKeepsFocusOnMousedown } from "@/lib/common/popupTriggerFocus";
 
@@ -2723,7 +2724,7 @@ function openPackageMemberSource(target: SqlObjectNavigationTarget) {
   queryStore.openObjectSourceTabPending({
     connectionId: props.connection.id,
     database: props.database,
-    title: `Source - ${request.name}`,
+    title: objectSourceTabTitle(request.name),
     schema: request.schema || props.database,
     catalog: props.catalog,
     initialEditing: false,
@@ -2742,7 +2743,7 @@ function openSourceTab(row: ObjectBrowserRow) {
   queryStore.openObjectSourceTabPending({
     connectionId: props.connection.id,
     database: props.database,
-    title: `Source - ${row.displayName || row.name}`,
+    title: objectSourceTabTitle(row.displayName || row.name),
     schema: row.schema || selectedSchema.value || props.database,
     catalog: props.catalog,
     initialEditing: true,
@@ -2801,7 +2802,7 @@ async function openInvalidObjectSource(object: { owner: string; name: string; ty
   const tabId = queryStore.openObjectSourceTabPending({
     connectionId,
     database,
-    title: `Source - ${object.name}`,
+    title: objectSourceTabTitle(object.name),
     schema: object.owner,
     catalog,
     initialEditing: true,

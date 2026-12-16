@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { usePlDebugStore } from "@/stores/plDebugStore";
 import { useQueryStore } from "@/stores/queryStore";
 import { oracleInvalidObjectSourceKind } from "@/lib/database/oracleInvalidObjects";
+import { objectSourceTabTitle } from "@/lib/tabs/objectSourceTabTitle";
 import type { PlDebugInspectResult } from "@/lib/debug/plDebugProtocol";
 import type { PlDebugLaunchTarget } from "./plDebugLaunch";
 
@@ -139,7 +140,7 @@ function editSource() {
   const objectType = oracleInvalidObjectSourceKind(target.packageName ? "PACKAGE BODY" : target.objectType);
   if (!owner || !objectType) return;
   const name = target.packageName ?? target.objectName;
-  query.openObjectSourceTabPending({ connectionId: target.connectionId, database: target.database, title: `Source - ${name}`, schema: owner, initialEditing: true, request: { name, objectType } });
+  query.openObjectSourceTabPending({ connectionId: target.connectionId, database: target.database, title: objectSourceTabTitle(name), schema: owner, initialEditing: true, request: { name, objectType } });
   emit("edit");
 }
 </script>

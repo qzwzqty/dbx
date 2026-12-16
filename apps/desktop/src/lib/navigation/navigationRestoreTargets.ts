@@ -1,5 +1,6 @@
 import type { NavigationTarget } from "@/composables/useNavigationTargets";
 import type { DataTabReuseMode } from "@/lib/tabs/dataTabReuseMode";
+import { objectSourceTabTitle } from "@/lib/tabs/objectSourceTabTitle";
 import type { QueryTab } from "@/types/database";
 import type { GlobalNavigationEntry } from "./navigationEntry";
 
@@ -21,7 +22,7 @@ export function navigationSourceTarget(entry: GlobalNavigationEntry) {
   return {
     connectionId: entry.connectionId,
     database: entry.database,
-    title: entry.title || `Source - ${entry.objectName}`,
+    title: entry.title || objectSourceTabTitle(entry.objectName),
     schema: entry.schema,
     catalog: entry.catalog,
     initialEditing: entry.initialEditing ?? true,

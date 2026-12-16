@@ -14,6 +14,7 @@ import { isQueryExecutionErrorResult } from "@/lib/query/queryResultError";
 import type { SqlErrorPosition } from "@/lib/backend/errorUtils";
 import { queryResultSourceNameParts } from "@/lib/sql/queryResultSource";
 import { normalizeExternalSqlPath } from "@/lib/sql/sqlFileOpen";
+import { isAutoObjectSourceTabTitle, objectSourceTabTitle } from "@/lib/tabs/objectSourceTabTitle";
 import type { BatchSqlExecution, ConnectionConfig, DatabaseType, QueryResult, QueryResultRun, QueryTab } from "@/types/database";
 import type { ConnectionTabTitleFormat, ResultTabNamingMode } from "@/stores/settingsStore";
 
@@ -353,9 +354,10 @@ export function tabDisplayTitle(tab: QueryTab, t: Translate): string {
   if (tab.mode === "query") {
     const title = queryTitle(tab);
     const source = tab.objectSource ?? tab.sourceLoad?.request;
-    if (settingsStore.editorSettings.hideProcedureTabSignatures && source?.objectType === "PROCEDURE" && source.signature) {
-      const sourceTitle = `Source - ${source.name}`;
-      if (title === `${sourceTitle}(${source.signature})`) return sourceTitle;
+    // An object-source tab is labelled `name (DDL)`; the routine signature stays
+    // in the identity/tooltip and only joins the label when explicitly asked for.
+    if (title && source && isAutoObjectSourceTabTitle(title, source)) {
+      return objectSourceTabTitle(source.name, source.objectType, source.signature, settingsStore.editorSettings.showProcedureTabSignatures);
     }
     if (title) return title;
     if (compact) return connectionDisplayName(tab.connectionId);
