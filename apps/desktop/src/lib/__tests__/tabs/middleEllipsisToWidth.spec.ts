@@ -9,6 +9,14 @@ describe("middleEllipsisToWidth", () => {
     expect(middleEllipsisToWidth("add_dimension", 20, measure)).toBe("add_dimension");
   });
 
+  // Regression: a label whose width equals the available width is a fit, not an
+  // overflow. Eliding it produced `HM…S` for `HMCS` and `A…A` for `AAA`.
+  it("keeps text that fits exactly", () => {
+    expect(middleEllipsisToWidth("HMCS", 4, measure)).toBe("HMCS");
+    expect(middleEllipsisToWidth("AAA", 3, measure)).toBe("AAA");
+    expect(middleEllipsisToWidth("A", 1, measure)).toBe("A");
+  });
+
   it("keeps both ends and puts the ellipsis in the middle", () => {
     const result = middleEllipsisToWidth("add_process_continuous_aggregate_policy", 20, measure);
     expect(result.length).toBeLessThanOrEqual(20);
