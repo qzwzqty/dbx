@@ -954,6 +954,7 @@ const startupDuckDbWorkerMaxProcesses = ref(settingsStore.desktopSettings.duckdb
 const duckDbWorkerStartupCaptured = ref(false);
 const duckDbRestarting = ref(false);
 const editSidebarTablePageSize = ref(settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE);
+const editSidebarMetadataCacheOnly = ref(settingsStore.desktopSettings.sidebar_metadata_cache_only === true);
 const debugLogCopied = ref(false);
 const debugLogDownloaded = ref(false);
 const editShowColumnCommentsInHeader = ref(settingsStore.editorSettings.showColumnCommentsInHeader);
@@ -2788,6 +2789,7 @@ watch(
       editMetadataCacheMaxMemoryMb.value = settingsStore.desktopSettings.metadata_cache_max_memory_mb;
       editDuckDbWorkerProcessIsolation.value = settingsStore.desktopSettings.duckdb_worker_process_isolation;
       editSidebarTablePageSize.value = settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
+      editSidebarMetadataCacheOnly.value = settingsStore.desktopSettings.sidebar_metadata_cache_only === true;
     } else {
       historyRetention.discard();
       mcpHistoryRetention.discard();
@@ -3087,6 +3089,7 @@ function hasChanges(): boolean {
     editDuckDbWorkerProcessIsolation.value !== settingsStore.desktopSettings.duckdb_worker_process_isolation ||
     normalizeDuckDbWorkerMaxProcesses(editDuckDbWorkerMaxProcesses.value) !== settingsStore.desktopSettings.duckdb_worker_max_processes ||
     editSidebarTablePageSize.value !== (settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE) ||
+    editSidebarMetadataCacheOnly.value !== (settingsStore.desktopSettings.sidebar_metadata_cache_only === true) ||
     mcpPolicyHasUnsavedChanges()
   );
 }
@@ -3156,11 +3159,13 @@ async function persistSettings() {
     duckdb_worker_process_isolation: editDuckDbWorkerProcessIsolation.value,
     duckdb_worker_max_processes: normalizeDuckDbWorkerMaxProcesses(editDuckDbWorkerMaxProcesses.value),
     sidebar_table_page_size: editSidebarTablePageSize.value,
+    sidebar_metadata_cache_only: editSidebarMetadataCacheOnly.value,
   });
   editMetadataCacheMaxMemoryMb.value = settingsStore.desktopSettings.metadata_cache_max_memory_mb;
   // 同理：≤0 会被 normalizeDesktopSettings 回退默认值，回填草稿避免 hasChanges() 粘住
   // （与 #9881 快捷键 / #13233 超时同一类）。
   editSidebarTablePageSize.value = settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
+  editSidebarMetadataCacheOnly.value = settingsStore.desktopSettings.sidebar_metadata_cache_only === true;
   desktopCloseBehaviorResetPending.value = false;
   hasImportedSettingsPendingApply.value = false;
   if (sidebarObjectDisplayChanged) {
@@ -3334,6 +3339,7 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editMetadataCacheMaxMemoryMb.value = DEFAULT_DESKTOP_SETTINGS.metadata_cache_max_memory_mb;
   } else if (tab === "navigation") {
     editSidebarTablePageSize.value = DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
+    editSidebarMetadataCacheOnly.value = DEFAULT_DESKTOP_SETTINGS.sidebar_metadata_cache_only === true;
     editSidebarActivation.value = DEFAULT_EDITOR_SETTINGS.sidebarActivation;
     editSidebarColumnDoubleClickAction.value = DEFAULT_EDITOR_SETTINGS.sidebarColumnDoubleClickAction;
     editSidebarObjectDisplay.value = DEFAULT_EDITOR_SETTINGS.sidebarObjectDisplay;
@@ -3549,6 +3555,7 @@ function resetAllDefaults() {
   editDuckDbWorkerProcessIsolation.value = DEFAULT_DESKTOP_SETTINGS.duckdb_worker_process_isolation;
   editDuckDbWorkerMaxProcesses.value = DEFAULT_DESKTOP_SETTINGS.duckdb_worker_max_processes;
   editSidebarTablePageSize.value = DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
+  editSidebarMetadataCacheOnly.value = DEFAULT_DESKTOP_SETTINGS.sidebar_metadata_cache_only === true;
   editShowColumnCommentsInHeader.value = DEFAULT_EDITOR_SETTINGS.showColumnCommentsInHeader;
   editDataGridColumnCommentsInInfoArea.value = DEFAULT_EDITOR_SETTINGS.dataGridColumnCommentsInInfoArea;
   editShowColumnTypesInHeader.value = DEFAULT_EDITOR_SETTINGS.showColumnTypesInHeader;
@@ -4772,6 +4779,7 @@ function applyImportedDesktopSettings(desktop: Partial<TransferableDesktopSettin
   if (desktop.duckdb_worker_process_isolation !== undefined) editDuckDbWorkerProcessIsolation.value = desktop.duckdb_worker_process_isolation;
   if (desktop.duckdb_worker_max_processes !== undefined) editDuckDbWorkerMaxProcesses.value = desktop.duckdb_worker_max_processes;
   if (desktop.sidebar_table_page_size !== undefined) editSidebarTablePageSize.value = desktop.sidebar_table_page_size;
+  if (desktop.sidebar_metadata_cache_only !== undefined) editSidebarMetadataCacheOnly.value = desktop.sidebar_metadata_cache_only === true;
 }
 
 // The app-wide theme mode has no draft state: it applies immediately through
@@ -4806,6 +4814,7 @@ function importedDesktopKeysTouchDraft(desktop: Partial<TransferableDesktopSetti
   if (desktop.duckdb_worker_process_isolation !== undefined && editDuckDbWorkerProcessIsolation.value !== settingsStore.desktopSettings.duckdb_worker_process_isolation) return true;
   if (desktop.duckdb_worker_max_processes !== undefined && editDuckDbWorkerMaxProcesses.value !== settingsStore.desktopSettings.duckdb_worker_max_processes) return true;
   if (desktop.sidebar_table_page_size !== undefined && editSidebarTablePageSize.value !== (settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE)) return true;
+  if (desktop.sidebar_metadata_cache_only !== undefined && editSidebarMetadataCacheOnly.value !== (settingsStore.desktopSettings.sidebar_metadata_cache_only === true)) return true;
   return false;
 }
 
@@ -7003,6 +7012,7 @@ watch(
         duckDbWorkerStartupCaptured.value = true;
       }
       editSidebarTablePageSize.value = settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
+      editSidebarMetadataCacheOnly.value = settingsStore.desktopSettings.sidebar_metadata_cache_only === true;
       webdavPassword.value = "";
       snippetToken.value = "";
       snippetPassphrase.value = "";
@@ -11260,6 +11270,15 @@ onUnmounted(() => {
                     }
                   "
                 />
+              </div>
+              <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                <div class="space-y-1">
+                  <Label for="sidebar-metadata-cache-only">{{ t("settings.sidebarMetadataCacheOnly") }}</Label>
+                  <p class="text-xs text-muted-foreground">
+                    {{ t("settings.sidebarMetadataCacheOnlyDescription") }}
+                  </p>
+                </div>
+                <Switch id="sidebar-metadata-cache-only" v-model="editSidebarMetadataCacheOnly" class="mt-0.5" />
               </div>
             </section>
 

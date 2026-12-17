@@ -3974,6 +3974,24 @@ export const useConnectionStore = defineStore("connection", () => {
     return stripped ?? nodes;
   }
 
+  // "Cache only" turns the persisted metadata tree into the source of truth: a
+  // cache hit is never stale and never schedules a background refetch, so the
+  // sidebar changes only on an explicit refresh (context menu / toolbar). DDL
+  // executed inside DBX still invalidates through the force paths.
+  function sidebarMetadataCacheOnlyEnabled(): boolean {
+    return useSettingsStore().desktopSettings.sidebar_metadata_cache_only === true;
+  }
+
+  // A cache hit skips the metadata request, but the session still has to be
+  // established — otherwise the sidebar shows cached objects on a connection
+  // that is not actually open. A failure is swallowed on purpose: the point of
+  // cache-only mode is to keep the tree usable, and the next real query reports
+  // the connection error.
+  async function ensureConnectedForCachedTree(connectionId: string | undefined): Promise<void> {
+    if (!connectionId || connectedIds.value.has(connectionId)) return;
+    await ensureConnected(connectionId, { skipIfClosedByUser: true }).catch(() => undefined);
+  }
+
   async function loadPersistedTreeChildren(node: TreeNode, cacheKey: string, load: TreeNodeLoadHandle, options?: { freshOnly?: boolean; isCurrent?: () => boolean; acceptChildren?: (children: TreeNode[]) => boolean }): Promise<PersistedTreeChildrenLoadResult> {
     const trace = createMetadataLoadTrace({
       kind: "persisted-tree-cache",
@@ -3985,7 +4003,10 @@ export const useConnectionStore = defineStore("connection", () => {
     });
     const payload = await api.loadSchemaCache<unknown>(cacheKey).catch(() => null);
     const decoded = decodeSchemaTreeCache<TreeNode[]>(payload);
-    if (!decoded || (options?.freshOnly && (decoded.isStale || (payload as { version?: unknown })?.version !== 3)) || options?.isCurrent?.() === false || options?.acceptChildren?.(decoded.children) === false) {
+    // Cache-only mode treats a hit as authoritative: age no longer marks it stale,
+    // so the callers below neither refetch nor refresh in the background.
+    const isStale = decoded ? decoded.isStale && !sidebarMetadataCacheOnlyEnabled() : false;
+    if (!decoded || (options?.freshOnly && (isStale || (payload as { version?: unknown })?.version !== 3)) || options?.isCurrent?.() === false || options?.acceptChildren?.(decoded.children) === false) {
       logMetadataLoadTrace(metadataTraceLogger, trace, "cache-miss", { cacheStatus: "miss" });
       return { hit: false, isStale: false };
     }
@@ -4007,11 +4028,11 @@ export const useConnectionStore = defineStore("connection", () => {
     setChildren(targetNode, targetNode.type === "connection" && targetNode.connectionId ? withSavedSqlRoot(targetNode.connectionId, normalizedChildren, targetNode) : normalizedChildren);
     targetNode.isExpanded = true;
     logMetadataLoadTrace(metadataTraceLogger, trace, "cache-hit", {
-      cacheStatus: decoded.isStale ? "stale" : "hit",
+      cacheStatus: isStale ? "stale" : "hit",
       resultCount: normalizedChildren.length,
-      stale: decoded.isStale,
+      stale: isStale,
     });
-    return { hit: true, isStale: decoded.isStale };
+    return { hit: true, isStale };
   }
 
   function isTdengineTableGroup(node: TreeNode): boolean {
@@ -4094,7 +4115,11 @@ export const useConnectionStore = defineStore("connection", () => {
     const load = beginTreeNodeLoad(node);
     try {
       const revision = reusableTreeCacheRevision(node);
-      const result = (reusableTreeCacheSavedRevisions.get(cacheKey) ?? 0) === revision ? await loadPersistedTreeChildren(node, cacheKey, load, { freshOnly: true, isCurrent, acceptChildren: (children) => isReusableTreeSnapshot(node, children) }) : { hit: false };
+      // Cache-only mode also accepts a snapshot this session never wrote: the
+      // saved-revision guard exists to avoid reusing a snapshot that a later
+      // load may have superseded, and that is exactly the reuse being asked for.
+      const reusable = sidebarMetadataCacheOnlyEnabled() || (reusableTreeCacheSavedRevisions.get(cacheKey) ?? 0) === revision;
+      const result = reusable ? await loadPersistedTreeChildren(node, cacheKey, load, { freshOnly: true, isCurrent, acceptChildren: (children) => isReusableTreeSnapshot(node, children) }) : { hit: false };
       if (!treeNodeLoadTarget(load) || !isCurrent()) return "cancelled";
       if (!result.hit) return "miss";
       node.objectCount = node.children?.filter((child) => child.type !== "load-more").length;
@@ -5813,6 +5838,7 @@ export const useConnectionStore = defineStore("connection", () => {
 
   function scheduleMissingPrimaryVisibleObjectNamesRefresh(connectionId: string, config: ConnectionConfig | undefined, options?: LoadTreeOptions) {
     if (options?.force || !config || primaryVisibleObjectNames.value[connectionId] || primaryVisibleObjectRefreshInFlight.has(connectionId)) return;
+    if (sidebarMetadataCacheOnlyEnabled()) return;
     if (!connectionCanConfigureSidebarVisibleDatabases(config.db_type) || !connectionHasConfiguredSidebarVisibleFilter(config)) return;
     primaryVisibleObjectRefreshInFlight.add(connectionId);
     void loadDatabases(connectionId, { force: true, connectedOnly: true })
@@ -7054,7 +7080,9 @@ export const useConnectionStore = defineStore("connection", () => {
       if (cacheHit) {
         // Render the last known metadata immediately; network validation and refresh
         // continue in the background so opening a connection never waits on them.
-        void loadDatabases(connectionId, { ...options, force: true }).catch(() => undefined);
+        // In cache-only mode the tree is authoritative, but the session still opens.
+        if (sidebarMetadataCacheOnlyEnabled()) void ensureConnectedForCachedTree(connectionId);
+        else void loadDatabases(connectionId, { ...options, force: true }).catch(() => undefined);
         return;
       }
     }
@@ -8299,7 +8327,8 @@ export const useConnectionStore = defineStore("connection", () => {
         if (restored !== "miss") return;
         options = { ...options, force: true };
       } else if (await hydrateTreeNodeFromCache(parent, cacheKey)) {
-        void loadTables(connectionId, database, schema, { ...options, force: true }).catch(() => undefined);
+        if (sidebarMetadataCacheOnlyEnabled()) void ensureConnectedForCachedTree(connectionId);
+        else void loadTables(connectionId, database, schema, { ...options, force: true }).catch(() => undefined);
         return;
       }
     }
@@ -8359,7 +8388,7 @@ export const useConnectionStore = defineStore("connection", () => {
           if (!isPostgresTreeParent(node) && !options?.force && !searchFilter && !tableNameFilter) {
             const cached = await loadPersistedTreeChildren(node, cacheKey, load);
             if (cached.hit) {
-              if (simpleObjectDisplay && !isSidebarTableSearch && supportsSchemaIndexManagement(effectiveDatabaseTypeForConnection(config))) {
+              if (simpleObjectDisplay && !isSidebarTableSearch && supportsSchemaIndexManagement(effectiveDatabaseTypeForConnection(config)) && !sidebarMetadataCacheOnlyEnabled()) {
                 void loadSimpleSupplementalObjectChildren({ node, nodeId, connectionId, database, querySchema, effectiveSchema, objectTypes: ["INDEX"], cacheKey, loadOptions: { ...options, force: true }, load });
               }
               if (cached.isStale) refreshStaleTreeNode(node);
@@ -8490,7 +8519,8 @@ export const useConnectionStore = defineStore("connection", () => {
         options = { ...options, force: true };
       } else if (!isPostgresTreeParent(node) && (await hydrateTreeNodeFromCache(node, objectGroupCacheKey(node)))) {
         forgetFilteredObjectGroupChildren(node.id);
-        void loadObjectGroupFirstPage(node, { ...options, force: true }).catch(() => undefined);
+        if (sidebarMetadataCacheOnlyEnabled()) void ensureConnectedForCachedTree(node.connectionId);
+        else void loadObjectGroupFirstPage(node, { ...options, force: true }).catch(() => undefined);
         return;
       }
     }

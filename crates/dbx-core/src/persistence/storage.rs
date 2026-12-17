@@ -603,6 +603,11 @@ pub struct DesktopSettings {
     pub custom_ai_skill_auto_enabled: bool,
     #[serde(default = "default_sidebar_table_page_size")]
     pub sidebar_table_page_size: usize,
+    /// Serve sidebar metadata from the persisted tree cache only: hits never
+    /// count as stale and never trigger a background refetch, so the tree
+    /// changes only on an explicit refresh.
+    #[serde(default)]
+    pub sidebar_metadata_cache_only: bool,
 }
 
 /// Appearance preferences are kept separately from device-specific desktop
@@ -1217,6 +1222,7 @@ impl Default for DesktopSettings {
             custom_ai_skill_root: None,
             custom_ai_skill_auto_enabled: false,
             sidebar_table_page_size: default_sidebar_table_page_size(),
+            sidebar_metadata_cache_only: false,
         }
     }
 }
@@ -6168,6 +6174,10 @@ impl Storage {
             "sidebar_table_page_size".to_string(),
             serde_json::Value::Number(serde_json::Number::from(desktop_settings.sidebar_table_page_size)),
         );
+        settings.insert(
+            "sidebar_metadata_cache_only".to_string(),
+            serde_json::Value::Bool(desktop_settings.sidebar_metadata_cache_only),
+        );
         self.save_app_settings_json(&settings).await
     }
 
@@ -6261,6 +6271,10 @@ impl Storage {
                 .and_then(|value| value.as_u64())
                 .map(|value| value as usize)
                 .unwrap_or_else(|| DesktopSettings::default().sidebar_table_page_size),
+            sidebar_metadata_cache_only: settings
+                .get("sidebar_metadata_cache_only")
+                .and_then(|value| value.as_bool())
+                .unwrap_or_else(|| DesktopSettings::default().sidebar_metadata_cache_only),
         })
     }
 
@@ -9808,7 +9822,12 @@ impl Storage {
 const SCHEMA_CACHE_MAX_TOTAL_BYTES: i64 = 256 * 1024 * 1024;
 const SCHEMA_CACHE_MAX_CONNECTION_BYTES: i64 = 64 * 1024 * 1024;
 const SCHEMA_CACHE_MAX_ENTRIES: usize = 50_000;
-const SCHEMA_CACHE_MAX_AGE_MILLIS: i64 = 24 * 60 * 60 * 1000;
+// Sidebar tree snapshots must survive between sessions so that "metadata cache
+// only" mode can keep serving them until the user refreshes. Object DDL and
+// table metadata stay 24h-bounded on their own: those readers reject payloads
+// older than a day after decoding, so a longer row lifetime only lets the
+// byte/entry budgets below reclaim them.
+const SCHEMA_CACHE_MAX_AGE_MILLIS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy)]
 struct SchemaCachePolicy {
@@ -10848,6 +10867,10 @@ fn apply_desktop_settings_in_tx(
     values.insert(
         "sidebar_table_page_size".to_string(),
         serde_json::Value::Number(serde_json::Number::from(settings.sidebar_table_page_size)),
+    );
+    values.insert(
+        "sidebar_metadata_cache_only".to_string(),
+        serde_json::Value::Bool(settings.sidebar_metadata_cache_only),
     );
     let optional_dirs = [
         ("saved_sql_sync_dir", settings.saved_sql_sync_dir.as_ref()),
@@ -15668,7 +15691,7 @@ mod tests {
         storage
             .with_conn(|conn| {
                 conn.execute(
-                    "UPDATE schema_cache SET updated_at = datetime('now', '-25 hours'), updated_at_ms = CAST(strftime('%s', 'now', '-25 hours') AS INTEGER) * 1000",
+                    "UPDATE schema_cache SET updated_at = datetime('now', '-31 days'), updated_at_ms = CAST(strftime('%s', 'now', '-31 days') AS INTEGER) * 1000",
                     [],
                 )
                     .map(|_| ())
@@ -15870,6 +15893,7 @@ mod tests {
                 custom_ai_skill_root: None,
                 custom_ai_skill_auto_enabled: DesktopSettings::default().custom_ai_skill_auto_enabled,
                 sidebar_table_page_size: DesktopSettings::default().sidebar_table_page_size,
+                sidebar_metadata_cache_only: DesktopSettings::default().sidebar_metadata_cache_only,
             })
             .await
             .unwrap();
@@ -15896,6 +15920,7 @@ mod tests {
                 custom_ai_skill_root: None,
                 custom_ai_skill_auto_enabled: DesktopSettings::default().custom_ai_skill_auto_enabled,
                 sidebar_table_page_size: DesktopSettings::default().sidebar_table_page_size,
+                sidebar_metadata_cache_only: DesktopSettings::default().sidebar_metadata_cache_only,
             }
         );
     }
@@ -16029,6 +16054,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(storage.load_desktop_settings().await.unwrap().sidebar_table_page_size, 1234);
+    }
+
+    #[tokio::test]
+    async fn desktop_settings_persist_sidebar_metadata_cache_only() {
+        let path = temp_db_path("desktop-settings-sidebar-metadata-cache-only");
+        let storage = crate::persistence::test_storage::open(&path).await.unwrap();
+
+        storage
+            .save_desktop_settings(&DesktopSettings { sidebar_metadata_cache_only: true, ..DesktopSettings::default() })
+            .await
+            .unwrap();
+
+        assert!(storage.load_desktop_settings().await.unwrap().sidebar_metadata_cache_only);
     }
 
     #[tokio::test]

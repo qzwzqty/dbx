@@ -11498,6 +11498,8 @@ export default withEnglishFallback({
     sidebarCopyTableNameIncludeSchemaDescription: "开启后复制或拖拽表名时使用 schema.table 限定名，并按当前连接方言自动加引号。",
     sidebarTablePageSize: "侧边栏分页大小",
     sidebarTablePageSizeDescription: "侧边栏树每页最多加载的数据库/表/对象数量。表多时可以调大减少翻页次数。",
+    sidebarMetadataCacheOnly: "侧边栏仅使用本地缓存",
+    sidebarMetadataCacheOnlyDescription: "开启后侧边栏对象列表优先使用本地缓存，不再按过期时间自动重新查询数据库，只有手动刷新时才更新。适合数据库响应慢、且不常被其他人改动的场景。",
     sidebarTableSearchEnabled: "启用库下表搜索框",
     sidebarTableSearchEnabledDescription: "在已展开的数据库、schema 或表分组下显示局部表搜索框，用于为不同库分别过滤表。",
     sidebarSearchOpenedDatabasesOnly: "仅搜索已打开的数据库",

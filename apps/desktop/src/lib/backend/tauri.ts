@@ -418,6 +418,7 @@ export interface DesktopSettings {
   custom_ai_skill_root?: string | null;
   custom_ai_skill_auto_enabled?: boolean | null;
   sidebar_table_page_size?: number | null;
+  sidebar_metadata_cache_only?: boolean | null;
 }
 
 export interface McpGlobalPolicy {

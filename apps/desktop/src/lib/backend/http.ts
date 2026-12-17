@@ -441,6 +441,7 @@ const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   custom_ai_skill_root: null,
   custom_ai_skill_auto_enabled: false,
   sidebar_table_page_size: 1000,
+  sidebar_metadata_cache_only: false,
 };
 
 async function post<T>(url: string, body: unknown): Promise<T> {

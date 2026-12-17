@@ -117,6 +117,10 @@ export interface DesktopSettings {
    *  AI then receives the skill listing even with nothing selected. Default off. */
   custom_ai_skill_auto_enabled?: boolean | null;
   sidebar_table_page_size?: number | null;
+  /** Serve sidebar metadata from the persisted cache only: a cache hit is never
+   *  treated as stale and never triggers a background refetch, so the tree
+   *  changes only on an explicit refresh. */
+  sidebar_metadata_cache_only?: boolean | null;
 }
 
 export interface McpGlobalPolicy {
@@ -204,6 +208,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   custom_ai_skill_root: null,
   custom_ai_skill_auto_enabled: false,
   sidebar_table_page_size: DEFAULT_SIDEBAR_TABLE_PAGE_SIZE,
+  sidebar_metadata_cache_only: false,
 };
 
 export const DEFAULT_MCP_GLOBAL_POLICY: McpGlobalPolicy = {
@@ -318,6 +323,7 @@ export function normalizeDesktopSettings(settings: Partial<DesktopSettings> | nu
     custom_ai_skill_root: settings?.custom_ai_skill_root?.trim() || DEFAULT_DESKTOP_SETTINGS.custom_ai_skill_root,
     custom_ai_skill_auto_enabled: settings?.custom_ai_skill_auto_enabled ?? DEFAULT_DESKTOP_SETTINGS.custom_ai_skill_auto_enabled,
     sidebar_table_page_size: sidebarTablePageSize,
+    sidebar_metadata_cache_only: settings?.sidebar_metadata_cache_only ?? DEFAULT_DESKTOP_SETTINGS.sidebar_metadata_cache_only,
   };
 }
 

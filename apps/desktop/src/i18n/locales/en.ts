@@ -11541,6 +11541,8 @@ export default {
     sidebarCopyTableNameIncludeSchemaDescription: "When enabled, copied or dragged table names use schema-qualified form with the active connection's identifier quoting rules.",
     sidebarTablePageSize: "Sidebar page size",
     sidebarTablePageSizeDescription: "Maximum number of databases/tables/objects loaded per page in the sidebar tree. Increase if you have many tables and want fewer pages.",
+    sidebarMetadataCacheOnly: "Use cached sidebar metadata only",
+    sidebarMetadataCacheOnlyDescription: "Serve sidebar object lists from the local cache instead of re-querying the database when they age out. The tree then updates only when you refresh it manually. Suited to slow databases whose objects rarely change.",
     sidebarTableSearchEnabled: "Enable table search inside databases",
     sidebarTableSearchEnabledDescription: "Show a local table search box under expanded databases, schemas, or table groups so each scope can filter tables independently.",
     sidebarSearchOpenedDatabasesOnly: "Search only opened databases",
