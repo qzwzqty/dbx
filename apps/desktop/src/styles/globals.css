@@ -2859,7 +2859,8 @@ body.dbx-is-resizing .cm-scroller,
 }
 .app-sidebar-toolbar,
 .connection-tree-search,
-.sticky-database-header {
+.sticky-database-header,
+.sticky-group-stack {
   border-color: var(--sidebar-border);
   background: var(--dbx-sidebar-header);
 }

@@ -96,7 +96,8 @@ import { createSidebarTableSearchDebouncer, scheduleExclusiveSidebarTableSearchD
 import TreeItem from "./TreeItem.vue";
 import ProductionContextBadge from "@/components/common/ProductionContextBadge.vue";
 import { isSidebarProductionContainer, showSidebarRowProductionBadge, showSidebarStickyProductionBadge } from "@/lib/sidebar/sidebarProductionBadge";
-import { resolvePlainStickyContainerIndex } from "@/lib/sidebar/sidebarStickyProductionContext";
+import { resolvePlainStickyContainerIndex, resolvePlainStickyGroupIndex } from "@/lib/sidebar/sidebarStickyProductionContext";
+import { isObjectGroupNodeType } from "@/lib/sidebar/treeNodeGroup";
 import ActiveConnectionFilterButton from "./ActiveConnectionFilterButton.vue";
 import SidebarListOptionsIcon from "./SidebarListOptionsIcon.vue";
 import SidebarLocateButton from "./SidebarLocateButton.vue";
@@ -599,7 +600,7 @@ function restoreTableSearchInput(focusRestore: TableSearchFocusRestore) {
     }
     // Prefer the pinned copy when both the original row and overlay exist.
     const inputs = Array.from(root.querySelectorAll<HTMLInputElement>("[data-sidebar-table-search-parent-id]")).filter((item) => item.dataset.sidebarTableSearchParentId === focusRestore.parentNodeId);
-    const input = inputs.find((item) => item.closest(".sticky-database-header")) ?? inputs[0];
+    const input = inputs.find((item) => item.closest(".sidebar-sticky-header-layer")) ?? inputs[0];
     if (!input) return;
 
     // Keep the browser's current selection when the tree update preserved the
@@ -1257,6 +1258,7 @@ const flatTreeIndex = computed(() =>
     isBoundary: (type) => type === "connection" || type === "connection-group",
     isDatabaseContainer: (type) => DATABASE_LEVEL_TYPES.has(type),
     isSchemaContainer: (type) => SCHEMA_LEVEL_TYPES.has(type),
+    isObjectGroup: (type) => isObjectGroupNodeType(type),
   }),
 );
 const visibleNodes = computed<TreeNode[]>(() => flatTreeIndex.value.visibleNodes);
@@ -1392,8 +1394,10 @@ watch(
 const stickyScrollTop = ref(0);
 const plainStickyContainerIndex = ref(-1);
 const plainStickyConnectionIndex = ref(-1);
+const plainStickyGroupIndex = ref(-1);
 const sidebarScrollMetrics = ref({ scrollTop: 0, scrollLeft: 0, clientHeight: 0, clientWidth: 0, scrollHeight: 0, scrollWidth: 0 });
 const stickyRowRef = ref<HTMLElement | null>(null);
+const stickyGroupRowRef = ref<HTMLElement | null>(null);
 const stickyConnectionRowRef = ref<HTMLElement | null>(null);
 const isScrollingSidebar = ref(false);
 const isDraggingSidebarScrollbar = ref(false);
@@ -1416,11 +1420,13 @@ function updateSidebarScrollMetrics() {
   if (useVirtualTree.value || isTreeSearchFiltering.value) {
     plainStickyContainerIndex.value = -1;
     plainStickyConnectionIndex.value = -1;
+    plainStickyGroupIndex.value = -1;
   } else {
     const scrollerTop = scroller.getBoundingClientRect().top + scroller.clientTop;
     const rows = Array.from(scroller.querySelectorAll<HTMLElement>("[data-node-id]")).map((row) => ({ nodeId: row.dataset.nodeId ?? "", top: row.getBoundingClientRect().top }));
     plainStickyContainerIndex.value = resolvePlainStickyContainerIndex(flatNodes.value, flatTreeIndex.value, rows, scrollerTop);
     plainStickyConnectionIndex.value = resolvePlainStickyContainerIndex(flatNodes.value, flatTreeIndex.value, rows, scrollerTop, "connection");
+    plainStickyGroupIndex.value = resolvePlainStickyGroupIndex(flatTreeIndex.value, rows, scrollerTop, sidebarTreeRowHeight.value);
   }
   sidebarScrollMetrics.value = {
     scrollTop: scroller.scrollTop,
@@ -1523,6 +1529,24 @@ const stickyContainerIndex = computed(() => {
 
 const stickyNode = computed<FlatTreeNode | null>(() => flatNodes.value[stickyContainerIndex.value] ?? null);
 
+const stickyGroupIndex = computed(() => {
+  if (isTreeSearchFiltering.value) return -1;
+  const containerIndex = stickyContainerIndex.value;
+  if (containerIndex < 0) return -1;
+  if (!useVirtualTree.value) {
+    const groupIndex = plainStickyGroupIndex.value;
+    return groupIndex >= 0 && flatTreeIndex.value.stickyContainerIndexByIndex[groupIndex] === containerIndex ? groupIndex : -1;
+  }
+  const nodes = flatNodes.value;
+  const len = nodes.length;
+  if (len === 0) return -1;
+  const topIndex = Math.min(Math.floor(stickyScrollTop.value / sidebarTreeRowHeight.value), len - 1);
+  const groupIndex = flatTreeIndex.value.stickyGroupIndexByIndex[Math.min(topIndex + 1, len - 1)] ?? -1;
+  if (groupIndex < 0) return -1;
+  return flatTreeIndex.value.stickyContainerIndexByIndex[groupIndex] === containerIndex ? groupIndex : -1;
+});
+const stickyGroupNode = computed<FlatTreeNode | null>(() => flatNodes.value[stickyGroupIndex.value] ?? null);
+
 const stickyConnectionIndex = computed(() => {
   if (isTreeSearchFiltering.value || stickyScrollTop.value <= 0) return -1;
   if (!useVirtualTree.value) return plainStickyConnectionIndex.value;
@@ -1574,23 +1598,33 @@ const tableSearchScopeByIndex = computed(() => buildTableSearchScopeIndex(flatNo
 const stickyTableSearchScope = computed(() => {
   const containerIndex = stickyContainerIndex.value;
   if (containerIndex < 0) return null;
-  // The search row pins as it reaches the bottom of the database header.
-  const topIndex = Math.min(Math.floor(stickyScrollTop.value / sidebarTreeRowHeight.value), flatNodes.value.length - 1);
-  const nextNode = flatNodes.value[topIndex + 1];
+  const nodes = flatNodes.value;
+  const groupIndex = stickyGroupIndex.value;
+  if (groupIndex >= 0) {
+    const group = nodes[groupIndex];
+    const searchItem = nodes[groupIndex + 1];
+    if (!group || !searchItem || !isSidebarTableSearchControlNode(searchItem.node) || searchItem.node.tableSearchParentId !== group.id) return null;
+    const endIndex = flatTreeIndex.value.groupEndIndexByIndex[groupIndex] ?? -1;
+    return endIndex >= 0 ? { item: searchItem, endIndex } : null;
+  }
+  const len = nodes.length;
+  if (len === 0) return null;
+  const topIndex = Math.min(Math.floor(stickyScrollTop.value / sidebarTreeRowHeight.value), len - 1);
+  const nextNode = nodes[topIndex + 1];
   const index = nextNode && isSidebarTableSearchControlNode(nextNode.node) ? topIndex + 1 : topIndex;
   const scope = tableSearchScopeByIndex.value[index];
-  if (!scope || flatTreeIndex.value.stickyContainerIndexByIndex[index] !== containerIndex) return null;
-  // A sibling group/schema ends the search scope, not the database header.
-  // Remove only the search row before it would cover that sibling. Database
-  // and connection boundaries still push the complete overlay out below.
-  const scopeEndsInSameContainer = flatTreeIndex.value.stickyContainerIndexByIndex[scope.endIndex] === containerIndex;
-  if (scopeEndsInSameContainer && scope.endIndex * sidebarTreeRowHeight.value - stickyScrollTop.value <= 2 * sidebarTreeRowHeight.value) return null;
+  if (!scope) return null;
+  // Grouped search scopes pin together with their group row, never on their
+  // own when the group is collapsed or scrolling past into a sibling.
+  const parentNode = scope.item.node.tableSearchParentId ? flatTreeIndex.value.nodeById.get(scope.item.node.tableSearchParentId) : undefined;
+  if (parentNode && isObjectGroupNodeType(parentNode.type)) return null;
+  if (flatTreeIndex.value.stickyContainerIndexByIndex[index] !== containerIndex) return null;
   return scope;
 });
 const stickyTableSearchNode = computed(() => stickyTableSearchScope.value?.item ?? null);
 
 function syncStickyRowHorizontalPosition(scroller = currentTreeScroller()) {
-  for (const row of [stickyRowRef.value, stickyConnectionRowRef.value]) {
+  for (const row of [stickyRowRef.value, stickyGroupRowRef.value, stickyConnectionRowRef.value]) {
     if (!row) continue;
     if (!settingsStore.editorSettings.sidebarAllowHorizontalScroll || !scroller) {
       row.style.removeProperty("width");
@@ -1603,13 +1637,13 @@ function syncStickyRowHorizontalPosition(scroller = currentTreeScroller()) {
 }
 
 watch(
-  [stickyNode, stickyConnection, useVirtualTree, treeScrollerRef, plainTreeScrollerRef],
+  [stickyNode, stickyGroupNode, stickyConnection, useVirtualTree, treeScrollerRef, plainTreeScrollerRef],
   () => {
     void nextTick(() => syncStickyRowHorizontalPosition());
   },
   { flush: "post", immediate: true },
 );
-const stickyHeaderHeight = computed(() => sidebarTreeRowHeight.value * (stickyTableSearchNode.value ? 2 : 1));
+const stickyHeaderHeight = computed(() => sidebarTreeRowHeight.value * (1 + (stickyGroupNode.value ? 1 : 0) + (stickyTableSearchNode.value ? 1 : 0)));
 
 const stickyHeaderStyle = computed<CSSProperties>(() => {
   const currentIndex = stickyContainerIndex.value;
@@ -1638,6 +1672,29 @@ const stickyContainerStyle = computed<CSSProperties>(() => ({
   ...stickyHeaderStyle.value,
   transform: `translateY(min(0px, calc(var(--sticky-header-clearance, 100vh) - ${stickyConnectionHeight.value}px)))`,
 }));
+
+const stickyGroupStackStyle = computed<CSSProperties>(() => {
+  const hasGroup = !!stickyGroupNode.value;
+  const hasSearch = !!stickyTableSearchNode.value;
+  if (!hasGroup && !hasSearch) return {};
+  const containerIndex = stickyContainerIndex.value;
+  const endIndex = hasGroup ? (flatTreeIndex.value.groupEndIndexByIndex[stickyGroupIndex.value] ?? -1) : (stickyTableSearchScope.value?.endIndex ?? -1);
+  if (endIndex < 0 || endIndex >= flatNodes.value.length) return {};
+  // Sibling groups inside the same container push only the group + search
+  // rows out; container boundaries push the whole header via stickyHeaderStyle.
+  if (flatTreeIndex.value.stickyContainerIndexByIndex[endIndex] !== containerIndex) return {};
+  let distanceToEnd = endIndex * sidebarTreeRowHeight.value - stickyScrollTop.value;
+  if (!useVirtualTree.value) {
+    const scroller = plainTreeScrollerRef.value;
+    const endNodeId = flatNodes.value[endIndex]?.id;
+    const endRow = endNodeId ? Array.from(scroller?.querySelectorAll<HTMLElement>("[data-node-id]") ?? []).find((row) => row.dataset.nodeId === endNodeId) : undefined;
+    if (scroller && endRow) distanceToEnd = endRow.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  }
+  const stackHeight = sidebarTreeRowHeight.value * ((hasGroup ? 1 : 0) + (hasSearch ? 1 : 0));
+  const stackBottom = stickyConnectionHeight.value + sidebarTreeRowHeight.value + stackHeight;
+  const clearance = distanceToEnd - stackBottom;
+  return clearance < 0 ? { transform: `translateY(${clearance}px)` } : {};
+});
 
 // Keep the badge outside the translated header so production-to-production
 // handovers do not cover or remount it. Both tree renderers share this context.
@@ -1985,6 +2042,7 @@ async function flashSidebarNode(nodeId: string) {
 function topOcclusionHeightForSidebarNode(nodeId: string): number {
   if (stickyConnection.value?.id === nodeId) return 0;
   const sticky = stickyNode.value;
+  if (stickyGroupNode.value?.id === nodeId) return stickyConnectionHeight.value + sidebarTreeRowHeight.value;
   return stickyConnectionHeight.value + (sticky && sticky.id !== nodeId ? stickyHeaderHeight.value : 0);
 }
 
@@ -3660,20 +3718,35 @@ defineExpose({
             <TreeItem :key="stickyConnection.renderKey" :node="stickyConnection.node" :depth="stickyConnection.depth" :reorder-disabled="true" :reference-drag-disabled="true" @context-menu="(event, node) => openSidebarContextMenu(event, node, contextMenuSlot.onContextMenu)" />
           </div>
         </div>
-        <div v-if="stickyNode" class="pointer-events-none absolute inset-x-0 z-[5] overflow-clip" :style="{ top: `${stickyConnectionHeight}px` }">
-          <div class="sticky-database-header pointer-events-auto" :style="stickyContainerStyle">
-            <div ref="stickyRowRef">
-              <TreeItem
-                :node="stickyNode.node"
-                :depth="stickyNode.depth"
-                :reorder-disabled="true"
-                :reference-drag-disabled="true"
-                :comment-label-width="sidebarCommentLabelWidths.get(stickyNode.node.id)"
-                :is-sticky-context="stickyProductionContext"
-                @context-menu="(event, node) => openSidebarContextMenu(event, node, contextMenuSlot.onContextMenu)"
-              />
+        <div v-if="stickyNode" class="sidebar-sticky-header-layer pointer-events-none absolute inset-x-0 z-[5] overflow-clip" :style="{ top: `${stickyConnectionHeight}px` }">
+          <div class="sidebar-sticky-header-body" :style="stickyContainerStyle">
+            <div class="sticky-database-header pointer-events-auto">
+              <div ref="stickyRowRef">
+                <TreeItem
+                  :node="stickyNode.node"
+                  :depth="stickyNode.depth"
+                  :reorder-disabled="true"
+                  :reference-drag-disabled="true"
+                  :comment-label-width="sidebarCommentLabelWidths.get(stickyNode.node.id)"
+                  :is-sticky-context="stickyProductionContext"
+                  @context-menu="(event, node) => openSidebarContextMenu(event, node, contextMenuSlot.onContextMenu)"
+                />
+              </div>
             </div>
-            <TreeItem v-if="stickyTableSearchNode" :key="stickyTableSearchNode.renderKey" :node="stickyTableSearchNode.node" :depth="stickyTableSearchNode.depth" :reorder-disabled="true" :reference-drag-disabled="true" />
+            <div v-if="stickyGroupNode || stickyTableSearchNode" class="sticky-group-stack pointer-events-auto" :style="stickyGroupStackStyle">
+              <div v-if="stickyGroupNode" ref="stickyGroupRowRef">
+                <TreeItem
+                  :key="stickyGroupNode.renderKey"
+                  :node="stickyGroupNode.node"
+                  :depth="stickyGroupNode.depth"
+                  :reorder-disabled="true"
+                  :reference-drag-disabled="true"
+                  :comment-label-width="sidebarCommentLabelWidths.get(stickyGroupNode.node.id)"
+                  @context-menu="(event, node) => openSidebarContextMenu(event, node, contextMenuSlot.onContextMenu)"
+                />
+              </div>
+              <TreeItem v-if="stickyTableSearchNode" :key="stickyTableSearchNode.renderKey" :node="stickyTableSearchNode.node" :depth="stickyTableSearchNode.depth" :reorder-disabled="true" :reference-drag-disabled="true" />
+            </div>
           </div>
         </div>
         <div v-if="stickyProductionContext" class="sidebar-sticky-production" :style="{ top: `${stickyConnectionHeight}px`, height: `${sidebarTreeRowHeight}px` }">
@@ -3722,20 +3795,35 @@ defineExpose({
             <TreeItem :key="stickyConnection.renderKey" :node="stickyConnection.node" :depth="stickyConnection.depth" :reorder-disabled="true" :reference-drag-disabled="true" @context-menu="(event, node) => openSidebarContextMenu(event, node, contextMenuSlot.onContextMenu)" />
           </div>
         </div>
-        <div v-if="stickyNode" class="pointer-events-none absolute inset-x-0 z-[5] overflow-clip" :style="{ top: `${stickyConnectionHeight}px` }">
-          <div class="sticky-database-header pointer-events-auto" :style="stickyContainerStyle">
-            <div ref="stickyRowRef">
-              <TreeItem
-                :node="stickyNode.node"
-                :depth="stickyNode.depth"
-                :reorder-disabled="true"
-                :reference-drag-disabled="true"
-                :comment-label-width="sidebarCommentLabelWidths.get(stickyNode.node.id)"
-                :is-sticky-context="stickyProductionContext"
-                @context-menu="(event, node) => openSidebarContextMenu(event, node, contextMenuSlot.onContextMenu)"
-              />
+        <div v-if="stickyNode" class="sidebar-sticky-header-layer pointer-events-none absolute inset-x-0 z-[5] overflow-clip" :style="{ top: `${stickyConnectionHeight}px` }">
+          <div class="sidebar-sticky-header-body" :style="stickyContainerStyle">
+            <div class="sticky-database-header pointer-events-auto">
+              <div ref="stickyRowRef">
+                <TreeItem
+                  :node="stickyNode.node"
+                  :depth="stickyNode.depth"
+                  :reorder-disabled="true"
+                  :reference-drag-disabled="true"
+                  :comment-label-width="sidebarCommentLabelWidths.get(stickyNode.node.id)"
+                  :is-sticky-context="stickyProductionContext"
+                  @context-menu="(event, node) => openSidebarContextMenu(event, node, contextMenuSlot.onContextMenu)"
+                />
+              </div>
             </div>
-            <TreeItem v-if="stickyTableSearchNode" :key="stickyTableSearchNode.renderKey" :node="stickyTableSearchNode.node" :depth="stickyTableSearchNode.depth" :reorder-disabled="true" :reference-drag-disabled="true" />
+            <div v-if="stickyGroupNode || stickyTableSearchNode" class="sticky-group-stack pointer-events-auto" :style="stickyGroupStackStyle">
+              <div v-if="stickyGroupNode" ref="stickyGroupRowRef">
+                <TreeItem
+                  :key="stickyGroupNode.renderKey"
+                  :node="stickyGroupNode.node"
+                  :depth="stickyGroupNode.depth"
+                  :reorder-disabled="true"
+                  :reference-drag-disabled="true"
+                  :comment-label-width="sidebarCommentLabelWidths.get(stickyGroupNode.node.id)"
+                  @context-menu="(event, node) => openSidebarContextMenu(event, node, contextMenuSlot.onContextMenu)"
+                />
+              </div>
+              <TreeItem v-if="stickyTableSearchNode" :key="stickyTableSearchNode.renderKey" :node="stickyTableSearchNode.node" :depth="stickyTableSearchNode.depth" :reorder-disabled="true" :reference-drag-disabled="true" />
+            </div>
           </div>
         </div>
         <div v-if="stickyProductionContext" class="sidebar-sticky-production" :style="{ top: `${stickyConnectionHeight}px`, height: `${sidebarTreeRowHeight}px` }">
@@ -3948,10 +4036,21 @@ defineExpose({
 }
 
 .sticky-database-header,
+.sticky-group-stack,
 .sticky-connection-header {
   background-color: var(--sidebar);
   container-type: inline-size;
   overflow: clip;
+}
+
+.sticky-database-header {
+  position: relative;
+  z-index: 1;
+}
+
+.sticky-group-stack {
+  position: relative;
+  z-index: 0;
 }
 
 .connection-tree-scroller {

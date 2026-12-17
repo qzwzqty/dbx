@@ -32,3 +32,22 @@ export function resolvePlainStickyContainerIndex(_nodes: readonly FlatTreeNode[]
   }
   return pinnedIndex;
 }
+
+/**
+ * Resolve the pinned object group for a plain DOM tree. The group header pins
+ * once its row is covered by the connection + container rows above it, which
+ * is the row one header-height below the scroller top.
+ */
+export function resolvePlainStickyGroupIndex(index: FlatTreeIndex, rows: readonly { nodeId: string; top: number }[], scrollerTop: number, headerOffset: number): number {
+  let groupIndex = -1;
+  for (const row of rows) {
+    const flatIndex = index.flatNodeIndexById.get(row.nodeId);
+    if (flatIndex == null) continue;
+    if (row.top <= scrollerTop + headerOffset + 0.5) {
+      groupIndex = index.stickyGroupIndexByIndex[flatIndex] ?? -1;
+      continue;
+    }
+    break;
+  }
+  return groupIndex;
+}

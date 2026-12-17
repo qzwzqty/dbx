@@ -47,6 +47,8 @@ export interface FlatTreeIndex {
   expandableNodeIds: string[];
   connectionIndexByIndex: Int32Array;
   stickyContainerIndexByIndex: Int32Array;
+  stickyGroupIndexByIndex: Int32Array;
+  groupEndIndexByIndex: Int32Array;
   nextDatabaseContainerIndexByIndex: Int32Array;
   nextSchemaContainerIndexByIndex: Int32Array;
   nextBoundaryIndexByIndex: Int32Array;
@@ -57,6 +59,7 @@ interface FlatTreeIndexOptions {
   isBoundary: (type: TreeNodeType) => boolean;
   isDatabaseContainer: (type: TreeNodeType) => boolean;
   isSchemaContainer: (type: TreeNodeType) => boolean;
+  isObjectGroup?: (type: TreeNodeType) => boolean;
 }
 
 export function appendFlatTreeRenderKey(parentRenderKey: string, node: Pick<TreeNode, "id" | "type">): string {
@@ -147,10 +150,14 @@ export function createFlatTreeIndex(nodes: readonly FlatTreeNode[], options: Fla
   const expandableNodeIds: string[] = [];
   const connectionIndexByIndex = new Int32Array(nodes.length);
   const stickyContainerIndexByIndex = new Int32Array(nodes.length);
+  const stickyGroupIndexByIndex = new Int32Array(nodes.length);
+  const groupEndIndexByIndex = new Int32Array(nodes.length);
   const nextDatabaseContainerIndexByIndex = new Int32Array(nodes.length);
   const nextSchemaContainerIndexByIndex = new Int32Array(nodes.length);
   const nextBoundaryIndexByIndex = new Int32Array(nodes.length);
   stickyContainerIndexByIndex.fill(-1);
+  stickyGroupIndexByIndex.fill(-1);
+  groupEndIndexByIndex.fill(-1);
   nextDatabaseContainerIndexByIndex.fill(-1);
   nextSchemaContainerIndexByIndex.fill(-1);
   nextBoundaryIndexByIndex.fill(-1);
@@ -201,6 +208,34 @@ export function createFlatTreeIndex(nodes: readonly FlatTreeNode[], options: Fla
     if (options.isSchemaContainer(item.type)) nextSchemaContainerIndex = index;
   }
 
+  // Object groups (tables/views/procedures...) stack as a nested sticky scope
+  // under their database/schema container. A collapsed group has no
+  // descendants to stay pinned for, so its own row is left unmapped.
+  if (options.isObjectGroup) {
+    const groupStack: { index: number; depth: number }[] = [];
+    const groupEndByIndex = new Map<number, number>();
+    for (let index = 0; index < nodes.length; index += 1) {
+      const item = nodes[index];
+      while (groupStack.length > 0 && item.depth <= groupStack[groupStack.length - 1].depth) {
+        groupEndByIndex.set(groupStack.pop()!.index, index);
+      }
+      if (options.isObjectGroup(item.type)) groupStack.push({ index, depth: item.depth });
+      const group = groupStack[groupStack.length - 1];
+      stickyGroupIndexByIndex[index] = group ? group.index : -1;
+    }
+    for (const group of groupStack) groupEndByIndex.set(group.index, nodes.length);
+    for (let index = 0; index < nodes.length; index += 1) {
+      const groupIndex = stickyGroupIndexByIndex[index];
+      if (groupIndex < 0) continue;
+      const endIndex = groupEndByIndex.get(groupIndex) ?? -1;
+      if (endIndex <= groupIndex + 1) {
+        stickyGroupIndexByIndex[index] = -1;
+        continue;
+      }
+      groupEndIndexByIndex[index] = endIndex;
+    }
+  }
+
   return {
     visibleNodes,
     selectableVisibleNodes,
@@ -210,6 +245,8 @@ export function createFlatTreeIndex(nodes: readonly FlatTreeNode[], options: Fla
     expandableNodeIds,
     connectionIndexByIndex,
     stickyContainerIndexByIndex,
+    stickyGroupIndexByIndex,
+    groupEndIndexByIndex,
     nextDatabaseContainerIndexByIndex,
     nextSchemaContainerIndexByIndex,
     nextBoundaryIndexByIndex,

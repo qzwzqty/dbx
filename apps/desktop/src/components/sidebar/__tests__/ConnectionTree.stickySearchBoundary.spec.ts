@@ -5,11 +5,12 @@ import { computed, ref } from "vue";
 import { describe, expect, it } from "vitest";
 import { createFlatTreeIndex, flattenTree } from "@/composables/useFlatTree";
 import { insertSidebarTableSearchControls, isSidebarTableSearchControlNode } from "@/lib/sidebar/sidebarTableSearchControl";
+import { isObjectGroupNodeType } from "@/lib/sidebar/treeNodeGroup";
 import type { TreeNode, TreeNodeType } from "@/types/database";
 
 const source = parse(readFileSync(new URL("../ConnectionTree.vue", import.meta.url), "utf8")).descriptor.scriptSetup!.content;
 const script = ts.createSourceFile("ConnectionTree.ts", source, ts.ScriptTarget.Latest, true);
-const names = new Set(["stickyContainerIndex", "stickyNode", "buildTableSearchScopeIndex", "tableSearchScopeByIndex", "stickyTableSearchScope", "stickyTableSearchNode", "stickyHeaderHeight", "stickyHeaderStyle"]);
+const names = new Set(["stickyContainerIndex", "stickyNode", "stickyGroupIndex", "stickyGroupNode", "buildTableSearchScopeIndex", "tableSearchScopeByIndex", "stickyTableSearchScope", "stickyTableSearchNode", "stickyHeaderHeight", "stickyHeaderStyle", "stickyGroupStackStyle"]);
 const statements = script.statements.filter((statement) => {
   if (ts.isFunctionDeclaration(statement)) return names.has(statement.name?.text ?? "");
   return ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => names.has(declaration.name.getText(script)));
@@ -30,12 +31,28 @@ function fixture(tree: TreeNode[], grouped: boolean, rowHeight: number) {
       isBoundary: (type) => type === "connection" || type === "connection-group",
       isDatabaseContainer: (type) => type === "database",
       isSchemaContainer: (type) => type === "schema",
+      isObjectGroup: (type) => isObjectGroupNodeType(type),
     }),
   );
   const stickyScrollTop = ref(0);
   const plainStickyContainerIndex = ref(-1);
-  const bindings = { computed, flatNodes, flatTreeIndex, stickyScrollTop, plainStickyContainerIndex, sidebarTreeRowHeight: ref(rowHeight), useVirtualTree: ref(true), isTreeSearchFiltering: ref(false), isSidebarTableSearchControlNode, SCHEMA_LEVEL_TYPES: new Set(["schema"]) };
-  const state = new Function(...Object.keys(bindings), `${compiled}; return {stickyNode, stickyTableSearchNode, stickyHeaderStyle, stickyHeaderHeight};`)(...Object.values(bindings));
+  const bindings = {
+    computed,
+    flatNodes,
+    flatTreeIndex,
+    stickyScrollTop,
+    plainStickyContainerIndex,
+    plainStickyGroupIndex: ref(-1),
+    sidebarTreeRowHeight: ref(rowHeight),
+    useVirtualTree: ref(true),
+    isTreeSearchFiltering: ref(false),
+    isSidebarTableSearchControlNode,
+    isObjectGroupNodeType,
+    SCHEMA_LEVEL_TYPES: new Set(["schema"]),
+    stickyConnectionHeight: ref(rowHeight),
+    plainTreeScrollerRef: ref(null),
+  };
+  const state = new Function(...Object.keys(bindings), `${compiled}; return {stickyNode, stickyGroupNode, stickyTableSearchNode, stickyHeaderStyle, stickyHeaderHeight, stickyGroupStackStyle};`)(...Object.values(bindings));
   return {
     state,
     scrollBefore(id: string, distance: number) {
@@ -55,16 +72,54 @@ describe("sticky table search scope boundaries", () => {
       const { state, scrollBefore } = fixture([node("conn", "connection", [node("db", "database", [first, second])])], grouped, rowHeight);
       scrollBefore("second", 3 * rowHeight);
       expect(state.stickyTableSearchNode.value.node.tableSearchParentId).toBe("first");
+      if (grouped) {
+        expect(state.stickyGroupNode.value.id).toBe("first");
+        expect(state.stickyHeaderHeight.value).toBe(3 * rowHeight);
+      } else {
+        expect(state.stickyGroupNode.value).toBeNull();
+        expect(state.stickyHeaderHeight.value).toBe(2 * rowHeight);
+      }
       for (const distance of [2 * rowHeight, 1.5 * rowHeight, 0.5 * rowHeight, 0]) {
         scrollBefore("second", distance);
         expect(state.stickyNode.value.id).toBe("db");
         expect(state.stickyHeaderStyle.value.transform).toBeUndefined();
-        if (distance > 0 || grouped) {
-          expect(state.stickyTableSearchNode.value).toBeNull();
-          expect(state.stickyHeaderHeight.value).toBe(rowHeight);
+        if (grouped) {
+          if (distance > rowHeight / 2) {
+            expect(state.stickyGroupNode.value.id).toBe("first");
+            expect(state.stickyTableSearchNode.value.node.tableSearchParentId).toBe("first");
+            expect(state.stickyHeaderHeight.value).toBe(3 * rowHeight);
+          } else {
+            expect(state.stickyGroupNode.value.id).toBe("second");
+            expect(state.stickyTableSearchNode.value).toBeNull();
+            expect(state.stickyHeaderHeight.value).toBe(2 * rowHeight);
+          }
+        } else {
+          expect(state.stickyGroupNode.value).toBeNull();
+          expect(state.stickyTableSearchNode.value.node.tableSearchParentId).toBe(distance > 0 ? "first" : "second");
+          expect(state.stickyHeaderHeight.value).toBe(2 * rowHeight);
         }
       }
-      if (!grouped) expect(state.stickyTableSearchNode.value.node.tableSearchParentId).toBe("second");
+    });
+
+    it.each(["grouped", "schemas"])(`slides the group header stack out before the next group (row height=${rowHeight})`, (mode) => {
+      const grouped = mode === "grouped";
+      const first = node("first", grouped ? "group-tables" : "schema", tables());
+      const second = node("second", grouped ? "group-views" : "schema", [node("view", "view")]);
+      const { state, scrollBefore } = fixture([node("conn", "connection", [node("db", "database", [first, second])])], grouped, rowHeight);
+      if (!grouped) return;
+      scrollBefore("second", 4 * rowHeight);
+      expect(state.stickyGroupNode.value.id).toBe("first");
+      expect(state.stickyGroupStackStyle.value.transform).toBeUndefined();
+      scrollBefore("second", 3 * rowHeight);
+      expect(state.stickyGroupNode.value.id).toBe("first");
+      expect(state.stickyGroupStackStyle.value.transform).toBe(`translateY(${-rowHeight}px)`);
+      scrollBefore("second", 2 * rowHeight);
+      expect(state.stickyGroupNode.value.id).toBe("first");
+      expect(state.stickyGroupStackStyle.value.transform).toBe(`translateY(${-2 * rowHeight}px)`);
+      scrollBefore("second", rowHeight);
+      expect(state.stickyGroupNode.value.id).toBe("second");
+      expect(state.stickyTableSearchNode.value.node.tableSearchParentId).toBe("second");
+      expect(state.stickyGroupStackStyle.value.transform).toBeUndefined();
     });
 
     it.each(["database", "connection", "schema"])(`still pushes the entire overlay at a %s boundary (row height=${rowHeight})`, (boundary) => {
