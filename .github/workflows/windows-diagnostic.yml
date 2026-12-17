@@ -1,18 +1,26 @@
-name: Windows Diagnostic Build
+name: Local Windows Package Build
 
+# Fork-local replacement for the upstream "Windows Diagnostic Build" workflow
+# (same file path, so the workflow_dispatch entry stays registered on main).
+# Builds an unsigned Windows x64 exe plus every agent for Windows x64 —
+# Java jars, Go native agents, and the Rust agents — and packs them as a zip.
+#
+# Manual trigger:
+#   Actions -> Run workflow -> branch `local` (or `gh workflow run windows-diagnostic.yml --ref local -f target_ref=local`)
 on:
   workflow_dispatch:
     inputs:
       target_ref:
         description: "Branch, tag, or SHA to build"
         required: true
-        default: "codex/windows-startup-diagnostics"
+        default: "local"
 
 permissions:
   contents: read
 
 jobs:
-  build-windows-portable:
+  windows-exe:
+    name: dbx.exe (Windows x64)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
@@ -22,16 +30,18 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 22.23.4
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.7
 
-      - name: Install dependencies
-        run: pnpm install
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: x86_64-pc-windows-msvc
 
@@ -40,20 +50,220 @@ jobs:
           CXXFLAGS: /std:c++17 /EHsc
         run: pnpm tauri build --target x86_64-pc-windows-msvc --no-bundle --ci
 
-      - name: Package diagnostic portable ZIP
-        shell: pwsh
-        run: |
-          $portableDir = "diagnostic-portable\DBX-diagnostic-x64"
-          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
-          Copy-Item "target\x86_64-pc-windows-msvc\release\dbx.exe" (Join-Path $portableDir "DBX.exe") -Force
-          Copy-Item "LICENSE" (Join-Path $portableDir "LICENSE") -Force
-          Copy-Item "NOTICE" (Join-Path $portableDir "NOTICE") -Force
-          Copy-Item "README.md" (Join-Path $portableDir "README.md") -Force
-          Set-Content -Path (Join-Path $portableDir "portable.dbx") -Value "" -NoNewline
-          Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath "DBX-diagnostic-x64-portable.zip" -Force
-
-      - name: Upload diagnostic artifact
+      - name: Upload dbx.exe
         uses: actions/upload-artifact@v4
         with:
-          name: DBX-diagnostic-x64-portable
-          path: DBX-diagnostic-x64-portable.zip
+          name: dbx-exe
+          path: target/x86_64-pc-windows-msvc/release/dbx.exe
+
+  agents-java:
+    name: Java agents (all jars)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_ref }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build all Java agent jars
+        working-directory: agents
+        run: |
+          MODULES=(
+            access dameng goldendb databend databricks saphana teradata vertica
+            firebird exasol oceanbase-oracle gbase8a gbase8c gbase8s bigquery
+            kylin ignite ignite3 spanner sundb h2 h2-legacy snowflake trino spark
+            db2 informix mongodb highgo uxdb yashandb oscar iris cache kafka
+            sqlserver-legacy transwarp
+          )
+          TASKS=()
+          for module in "${MODULES[@]}"; do
+            TASKS+=(":${module}:shadowJar")
+          done
+          ./gradlew "${TASKS[@]}" --parallel \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+            -Dorg.gradle.internal.repository.max.retries=3 \
+            -Dorg.gradle.internal.repository.initial.delay=250
+
+      - name: Validate agent jars
+        working-directory: agents
+        run: python3 scripts/validate_agent_jars.py
+
+      - name: Stage agent jars
+        run: |
+          mkdir -p release-java
+          for jar in agents/drivers/*/build/libs/dbx-agent-*.jar; do
+            cp "$jar" release-java/
+          done
+          ls -lh release-java
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agents-java
+          path: release-java/dbx-agent-*.jar
+
+  agents-go:
+    name: agent-go (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: argo, dir: argo-go }
+          - { name: cassandra, dir: cassandra-go }
+          - { name: etcd, dir: etcd-go }
+          - { name: etcd2, dir: etcd2-go }
+          - { name: hive, dir: hive-go }
+          - { name: iotdb, dir: iotdb }
+          - { name: kingbase, dir: kingbase-go }
+          - { name: nebula, dir: nebula-go }
+          - { name: neo4j, dir: neo4j-go }
+          - { name: oracle, dir: oracle-go }
+          - { name: rabbitmq, dir: rabbitmq }
+          - { name: rocketmq, dir: rocketmq }
+          - { name: vastbase, dir: vastbase-go }
+          - { name: xugu, dir: xugu }
+          - { name: zookeeper, dir: zookeeper }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_ref }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: agents/drivers/${{ matrix.dir }}/go.mod
+
+      - name: Build Windows x64 agent
+        working-directory: agents/drivers/${{ matrix.dir }}
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+          GONOSUMDB: gitee.com/XuguDB/go-xugu-driver
+        run: |
+          mkdir -p ../../../release-native
+          go build -trimpath -ldflags="-s -w" -o "../../../release-native/dbx-agent-${{ matrix.name }}-windows-x64.exe" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-go-${{ matrix.name }}
+          path: release-native/dbx-agent-${{ matrix.name }}-windows-x64.exe
+
+  agents-rust:
+    name: agent-rust (${{ matrix.name }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: duckdb, dir: duckdb, bin: dbx-duckdb-driver, rustflags: "-C target-feature=+crt-static -C link-arg=/STACK:8388608" }
+          - { name: tdengine, dir: tdengine, bin: dbx-tdengine-driver, rustflags: "" }
+          - { name: cnosdb, dir: cnosdb, bin: dbx-cnosdb-driver, rustflags: "" }
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/${{ matrix.name }}-driver
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_ref }}
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: actions/setup-python@v7
+        if: matrix.name == 'duckdb'
+        with:
+          python-version: "3.13"
+
+      - name: Build Windows x64 agent
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: >
+          cargo build
+          --manifest-path "agents/drivers/${{ matrix.dir }}/Cargo.toml"
+          --locked --release --bin "${{ matrix.bin }}"
+          --target x86_64-pc-windows-msvc
+
+      - name: Stage agent
+        shell: bash
+        run: |
+          mkdir -p release-native
+          cp "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/${{ matrix.bin }}.exe" "release-native/dbx-agent-${{ matrix.name }}-windows-x64.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-rust-${{ matrix.name }}
+          path: release-native/dbx-agent-${{ matrix.name }}-windows-x64.exe
+
+  package:
+    name: Assemble DBX-local-windows-x64.zip
+    needs: [windows-exe, agents-java, agents-go, agents-rust]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble package
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil, zipfile
+
+          root = pathlib.Path("artifacts")
+          out = pathlib.Path("dist")
+          drivers = out / "agents" / "drivers"
+          if out.exists():
+              shutil.rmtree(out)
+          drivers.mkdir(parents=True)
+
+          exe = next(root.rglob("dbx.exe"))
+          shutil.copy2(exe, out / "dbx.exe")
+
+          for jar in root.rglob("dbx-agent-*.jar"):
+              name = jar.name[len("dbx-agent-"):-len(".jar")]
+              d = drivers / name
+              d.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(jar, d / "agent.jar")
+
+          natives = list(root.rglob("dbx-agent-*-windows-x64.exe"))
+          for native in natives:
+              name = native.name[len("dbx-agent-"):-len("-windows-x64.exe")]
+              d = drivers / name
+              d.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(native, d / "agent.exe")
+
+          jars = [p for p in drivers.glob("*/agent.jar")]
+          exes = [p for p in drivers.glob("*/agent.exe")]
+          print(f"assembled {len(jars)} java agents, {len(exes)} native agents")
+          assert len(jars) == 37, f"expected 37 java agents, got {len(jars)}"
+          assert len(exes) == 18, f"expected 18 native agents, got {len(exes)}"
+
+          (out / "README.txt").write_text(
+              "DBX local Windows x64 build (unsigned)\n"
+              "\n"
+              "dbx.exe                     - local build of the DBX desktop app\n"
+              "agents/drivers/<db_type>/   - agent.jar (Java) or agent.exe (native)\n"
+              "\n"
+              "Install the agents by copying each folder under agents/drivers/ into\n"
+              "%USERPROFILE%\\.dbx\\agents\\drivers\\ (overwrite the same-named folder).\n"
+              "Java agents still need the JRE that DBX installs from the Driver Store.\n",
+              encoding="utf-8",
+          )
+
+          with zipfile.ZipFile("DBX-local-windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+              for path in sorted(out.rglob("*")):
+                  if path.is_file():
+                      archive.write(path, path.relative_to(out).as_posix())
+          PY
+          ls -lh DBX-local-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DBX-local-windows-x64
+          path: DBX-local-windows-x64.zip
