@@ -162,6 +162,7 @@ jobs:
       matrix:
         include:
           - { name: duckdb, dir: duckdb, bin: dbx-duckdb-driver, rustflags: "-C target-feature=+crt-static -C link-arg=/STACK:8388608" }
+          - { name: duckdb-2, dir: duckdb-2, bin: dbx-duckdb-driver, rustflags: "-C target-feature=+crt-static -C link-arg=/STACK:8388608" }
           - { name: tdengine, dir: tdengine, bin: dbx-tdengine-driver, rustflags: "" }
           - { name: cnosdb, dir: cnosdb, bin: dbx-cnosdb-driver, rustflags: "" }
     env:
@@ -177,7 +178,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - uses: actions/setup-python@v7
-        if: matrix.name == 'duckdb'
+        if: matrix.name == 'duckdb' || matrix.name == 'duckdb-2'
         with:
           python-version: "3.13"
 
@@ -242,7 +243,7 @@ jobs:
           exes = [p for p in drivers.glob("*/agent.exe")]
           print(f"assembled {len(jars)} java agents, {len(exes)} native agents")
           assert len(jars) == 37, f"expected 37 java agents, got {len(jars)}"
-          assert len(exes) == 18, f"expected 18 native agents, got {len(exes)}"
+          assert len(exes) == 19, f"expected 19 native agents, got {len(exes)}"
 
           (out / "README.txt").write_text(
               "DBX local Windows x64 build (unsigned)\n"
