@@ -80,6 +80,13 @@ function hasBlockBody(tokens: SqlSemanticToken[]): boolean {
   });
 }
 
+function isOracleAnonymousBlock(tokens: SqlSemanticToken[]): boolean {
+  let cursor = 0;
+  while (cursor < tokens.length && tokens[cursor].kind === "comment") cursor += 1;
+  const first = wordAt(tokens, cursor);
+  return (first === "begin" || first === "declare") && hasBlockBody(tokens);
+}
+
 function lineIndentation(sql: string, offset: number): string {
   const lineStart = Math.max(sql.lastIndexOf("\n", offset - 1), sql.lastIndexOf("\r", offset - 1)) + 1;
   return /^[ \t]*/.exec(sql.slice(lineStart, offset))![0];
@@ -101,7 +108,8 @@ export function protectOracleRoutineComments(sql: string, tabWidth: number): { s
 
   const tokens = tokenizeSqlSemantic(sql, "oracle");
   const routinePosition = routineDefinitionPosition(tokens);
-  if (routinePosition === -1 || (wordAt(tokens, routinePosition) !== "package" && !hasBlockBody(tokens))) return undefined;
+  const routine = routinePosition !== -1 && (wordAt(tokens, routinePosition) === "package" || hasBlockBody(tokens));
+  if (!routine && !isOracleAnonymousBlock(tokens)) return undefined;
 
   let namespace = 0;
   while (sql.includes(`__DBX_ORACLE_ROUTINE_COMMENT_${namespace}_`)) namespace += 1;
@@ -144,10 +152,11 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
   if (!sql.trim()) return sql;
 
   const tokens = tokenizeSqlSemantic(sql, dialectId);
-  const routinePosition = routineDefinitionPosition(tokens);
-  if (routinePosition === -1) return sql;
   const oracle = dialectId === "oracle";
-  const oraclePackage = oracle && wordAt(tokens, routinePosition) === "package";
+  const routinePosition = routineDefinitionPosition(tokens);
+  const anonymousBlock = oracle && routinePosition === -1 && isOracleAnonymousBlock(tokens);
+  if (routinePosition === -1 && !anonymousBlock) return sql;
+  const oraclePackage = oracle && routinePosition !== -1 && wordAt(tokens, routinePosition) === "package";
   const packageBody = oraclePackage && nextSignificantToken(tokens, routinePosition)?.normalized === "body";
   const packageSpecification = oraclePackage && !packageBody;
   if (!packageSpecification && !hasBlockBody(tokens)) return sql;
@@ -167,6 +176,7 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
   let previousWord = "";
   let previousToken: SqlSemanticToken | undefined;
   const declarationLevels: number[] = [];
+  const oracleBlocks: Array<{ beginLevel: number; inException: boolean; expectExceptionThen: boolean }> = [];
   let cursorHeader = false;
   let cursorQuery = false;
 
@@ -222,12 +232,24 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
     const joinsBlockSuffix = (previousWord === "begin" && (word === "try" || word === "catch")) || (previousWord === "end" && (END_SUFFIXES.has(word) || (oracle && previous?.normalized === "end" && (tokenValue.kind === "word" || tokenValue.kind === "quoted_identifier"))));
     if (joinsBlockSuffix) forceBreak = false;
 
+    const oracleBlock = oracle ? oracleBlocks[oracleBlocks.length - 1] : undefined;
+    const isOracleBlockClosingEnd = isBlockEnd && !!oracleBlock && (!nextWord || !END_SUFFIXES.has(nextWord));
+    const isExceptionKeyword = oracle && word === "exception" && tokenValue.depth === 0 && caseDepth === 0 && !!oracleBlock;
+    const isExceptionWhen = oracle && word === "when" && tokenValue.depth === 0 && caseDepth === 0 && !!oracleBlock?.inException;
+    const isExceptionThen = oracle && word === "then" && tokenValue.depth === 0 && caseDepth === 0 && !!oracleBlock?.expectExceptionThen;
+
     if ((forceBreak && !joinsBlockSuffix) || (gap.includes("\n") && !joinsHeader && !joinsBlockSuffix)) {
       startLine();
       forceBreak = false;
     }
-    if (isStatementStart || isBlockBegin || isBlockEnd || closesThenBlock || (isHeaderSeparator && !oraclePackage) || breaksBeforeElse) startLine();
-    if (isBlockEnd || closesThenBlock) level = Math.max(0, level - 1);
+    if (isStatementStart || isBlockBegin || isBlockEnd || closesThenBlock || (isHeaderSeparator && !oraclePackage) || breaksBeforeElse || isExceptionKeyword || isExceptionWhen) startLine();
+    if (isBlockEnd || closesThenBlock) {
+      level = isOracleBlockClosingEnd && oracleBlock ? oracleBlock.beginLevel : Math.max(0, level - 1);
+    } else if (isExceptionKeyword && oracleBlock) {
+      level = oracleBlock.beginLevel;
+    } else if (isExceptionWhen && oracleBlock) {
+      level = oracleBlock.beginLevel + 1;
+    }
 
     // The gap is empty exactly where the input had no whitespace (`a.b`, `(x)`),
     // so reusing it keeps the printer's spacing inside a line. A statement
@@ -236,10 +258,25 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
     const spacing = isTerminator ? "" : gap.includes("\n") ? " " : gap;
     write((current.trim() ? spacing : "") + tokenValue.text);
 
-    if (closesCase) {
+    if (isExceptionKeyword && oracleBlock) {
+      oracleBlock.inException = true;
+      oracleBlock.expectExceptionThen = false;
+      level = oracleBlock.beginLevel + 1;
+      forceBreak = true;
+    } else if (isExceptionWhen && oracleBlock) {
+      oracleBlock.expectExceptionThen = true;
+    } else if (isExceptionThen && oracleBlock) {
+      oracleBlock.expectExceptionThen = false;
+      level = oracleBlock.beginLevel + 2;
+      forceBreak = true;
+    } else if (isOracleBlockClosingEnd && oracleBlock) {
+      oracleBlocks.pop();
+      forceBreak = !END_SUFFIXES.has(nextWord) && nextSignificantToken(tokens, index)?.text !== ";";
+    } else if (closesCase) {
       caseDepth -= 1;
     } else if (isBlockBegin) {
       headerDone = true;
+      if (oracle) oracleBlocks.push({ beginLevel: level, inException: false, expectExceptionThen: false });
       level += 1;
       // `BEGIN TRY` / `BEGIN CATCH` name their block, so the suffix stays on the
       // keyword's line and the break happens after it instead.

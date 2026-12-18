@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SQL_FORMATTER_SETTINGS } from "@/lib/sql/sqlFormatterConfig";
 import { formatSqlForEditing } from "@/lib/sql/sqlFormatter";
+import { DATAGRIP_DIALECTS } from "@/lib/sql/datagrip";
 import { cancelDataGripFormatterOwner, disposeDataGripFormatterWorker, formatDataGripSqlUsingWorker, mapDataGripSelectionUsingWorker } from "@/lib/sql/sqlFormatterWorker";
 
 class ControlledWorker {
@@ -84,6 +85,20 @@ describe("DataGrip formatter Worker client", () => {
     expect(instances[0].request).toEqual(expect.objectContaining({ kind: "mapSelection", selection: { anchor: 7, head: 7 } }));
     instances[0].respond({ selection: { anchor: 8, head: 8 } });
     await expect(mapping).resolves.toEqual({ anchor: 8, head: 8 });
+  });
+  it("accepts every SQL dialect and maps Cypher selections", async () => {
+    const instances = harness();
+    for (const dialect of DATAGRIP_DIALECTS) {
+      const formatting = formatDataGripSqlUsingWorker("select 1", dialect, DEFAULT_SQL_FORMATTER_SETTINGS, "editor-a");
+      expect(instances[0].request).toEqual(expect.objectContaining({ kind: "format", dialect }));
+      instances[0].respond({ formatted: "select 1;" });
+      await expect(formatting).resolves.toBe("select 1;");
+    }
+
+    const mapping = mapDataGripSelectionUsingWorker("match (n) return n", "match (n)\nreturn n", { anchor: 8, head: 8 }, "cypher", "editor-b");
+    expect(instances[0].request).toEqual(expect.objectContaining({ kind: "mapSelection", dialect: "cypher" }));
+    instances[0].respond({ selection: { anchor: 9, head: 9 } });
+    await expect(mapping).resolves.toEqual({ anchor: 9, head: 9 });
   });
   it("preserves the editing fallback for a structured parser error", async () => {
     const instances = harness();

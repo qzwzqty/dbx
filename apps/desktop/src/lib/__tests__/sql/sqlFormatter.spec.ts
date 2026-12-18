@@ -382,7 +382,7 @@ CONNECT BY PRIOR ctt.u_dm = ctt.su_dm;`);
 
   it("formats ordinary Oracle SQL and anonymous PL/SQL", async () => {
     await expect(formatSqlForEditing("select employee_id from employees where department_id = 10;", sqlFormatDialectForDbType("oracle"))).resolves.toBe("SELECT employee_id FROM employees WHERE department_id = 10;");
-    await expect(formatSqlForEditing("declare v_count number := 1; begin v_count := v_count + 1; end;", sqlFormatDialectForDbType("oracle"))).resolves.toBe("DECLARE v_count number := 1;\n\nBEGIN v_count := v_count + 1;\n\nEND;");
+    await expect(formatSqlForEditing("declare v_count number := 1; begin v_count := v_count + 1; end;", sqlFormatDialectForDbType("oracle"))).resolves.toBe("DECLARE v_count number := 1;\nBEGIN\n  v_count := v_count + 1;\nEND;");
   });
 
   it("keeps incomplete Oracle editor SQL unchanged", async () => {

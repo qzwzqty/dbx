@@ -1,7 +1,12 @@
 import type { AstNode, StatementNode } from "sql-formatter/dist/esm/parser/ast.js";
 import type { SqlFormatterSettings } from "../sqlFormatterConfig";
 
-export type DataGripDialect = "postgres" | "mysql" | "sqlite";
+export const DATAGRIP_DIALECTS = ["postgres", "mysql", "sqlite", "oracle", "sqlserver", "clickhouse", "dameng", "duckdb", "tdengine", "generic"] as const;
+export type DataGripDialect = (typeof DATAGRIP_DIALECTS)[number];
+
+export function isDataGripDialect(dialect: string): dialect is DataGripDialect {
+  return (DATAGRIP_DIALECTS as readonly string[]).includes(dialect);
+}
 export type DataGripBlockKind = "root" | "statement" | "section" | "list" | "expression" | "leaf";
 export type DataGripBlockRole = "none" | "prefix" | "element" | "delimiter" | "amendment" | "comment" | "error";
 export type DataGripBlockShape = "undecided" | "decideLater" | "oneRow" | "multiRows";

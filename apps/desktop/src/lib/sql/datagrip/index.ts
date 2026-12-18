@@ -1,2 +1,2 @@
 export { formatDataGripSql, type DataGripFormatRequest } from "./format";
-export type { DataGripDialect, DataGripFormatMetrics, DataGripFormatResult } from "./types";
+export { DATAGRIP_DIALECTS, isDataGripDialect, type DataGripDialect, type DataGripFormatMetrics, type DataGripFormatResult } from "./types";

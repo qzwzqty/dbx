@@ -50,18 +50,33 @@ function printStatement(writer: DataGripWriter, statement: StatementNode, settin
     return;
   }
 
-  for (let index = 0; index < statement.children.length; index++) {
+  for (let index = 0; index < statement.children.length;) {
     const node = statement.children[index];
-    if (index > 0) {
-      if (node.type === "limit_clause") writer.space();
-      else writer.newline(baseIndent);
+    if (isSectionNode(node)) {
+      if (index > 0) {
+        if (node.type === "limit_clause") writer.space();
+        else writer.newline(baseIndent);
+      }
+      printStatementNode(writer, node, settings, baseIndent);
+      index += 1;
+      continue;
     }
-    printStatementNode(writer, node, settings, baseIndent);
+    // Statements without a clause structure (Oracle routine headers, procedure
+    // calls, PL/SQL leftovers such as `END IF`) keep their tokens on one line.
+    let end = index + 1;
+    while (end < statement.children.length && !isSectionNode(statement.children[end])) end += 1;
+    if (index > 0) writer.newline(baseIndent);
+    writeNodes(writer, statement.children.slice(index, end), settings, baseIndent);
+    index = end;
   }
   if (statement.hasSemicolon) {
     if (settings.newlineBeforeSemicolon || writer.currentLine.includes("--")) writer.newline(baseIndent);
     writer.write(";");
   }
+}
+
+function isSectionNode(node: AstNode): boolean {
+  return node.type === "clause" || node.type === "set_operation" || node.type === "limit_clause";
 }
 
 function printStatementNode(writer: DataGripWriter, node: AstNode, settings: DataGripLayoutSettings, baseIndent: number): void {

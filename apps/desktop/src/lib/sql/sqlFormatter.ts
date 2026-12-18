@@ -7,6 +7,8 @@ import { indentRoutineBlocks, protectOracleRoutineComments } from "@/lib/sql/rou
 import { splitSqlStatementRanges, type MysqlDelimiterCommand } from "@/lib/sql/sqlStatementRanges";
 import { collectSqlDatabaseLinkRanges } from "@/lib/sql/sqlDatabaseLinks";
 import { tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
+import { extendClickHouseDialect, extendOracleDialect } from "@/lib/sql/dialectExtensions";
+import { isDataGripDialect } from "@/lib/sql/datagrip/types";
 
 export type SqlFormatDialect = "mysql" | "postgres" | "sqlite" | "sqlserver" | "oracle" | "clickhouse" | "dameng" | "duckdb" | "tdengine" | "cypher" | "generic";
 
@@ -43,51 +45,6 @@ function resolveMysqlFunctionSafeDialect(sqlFormatter: SqlFormatterModule): SqlF
     },
   };
   return mysqlFunctionSafeDialect;
-}
-
-// sql-formatter classifies ClickHouse date-part abbreviations as reserved
-// keywords even where ClickHouse accepts them as ordinary identifiers. Keep
-// them identifier-like so keyword casing cannot rewrite aliases such as `m`.
-const CLICKHOUSE_IDENTIFIER_LIKE_DATE_PARTS = new Set(["D", "DD", "H", "HH", "M", "MCS", "MI", "MM", "MS", "N", "NS", "Q", "QQ", "S", "SS", "WK", "WW", "YY", "YYYY"]);
-let clickHouseIdentifierSafeDialect: SqlFormatterModule["clickhouse"] | null = null;
-
-function resolveClickHouseIdentifierSafeDialect(sqlFormatter: SqlFormatterModule): SqlFormatterModule["clickhouse"] {
-  if (clickHouseIdentifierSafeDialect) return clickHouseIdentifierSafeDialect;
-
-  clickHouseIdentifierSafeDialect = {
-    ...sqlFormatter.clickhouse,
-    tokenizerOptions: {
-      ...sqlFormatter.clickhouse.tokenizerOptions,
-      reservedKeywords: sqlFormatter.clickhouse.tokenizerOptions.reservedKeywords.filter((keyword) => !CLICKHOUSE_IDENTIFIER_LIKE_DATE_PARTS.has(keyword)),
-    },
-  };
-  return clickHouseIdentifierSafeDialect;
-}
-
-// sql-formatter's plsql dialect only registers a minimal subset of character
-// functions (e.g. SUBSTR, INSTR, LENGTH) and omits Oracle's byte/multibyte/code-point
-// variants. Register them as reserved function names so functionCase normalizes them.
-const ORACLE_EXTENDED_FUNCTION_NAMES = ["SUBSTRB", "SUBSTR2", "SUBSTR4", "SUBSTRC", "INSTRB", "INSTR2", "INSTR4", "INSTRC", "LENGTHB", "LENGTH2", "LENGTH4", "LENGTHC"];
-// The bundled q-quote pattern uses `.`, so it stops matching at a line break.
-// Keep each complete alternative literal as one token in both layout engines.
-const ORACLE_Q_QUOTE_PATTERN = String.raw`[Nn]?[Qq]'(?:\[[\s\S]*?\]|\{[\s\S]*?\}|\([\s\S]*?\)|<[\s\S]*?>|(?<dbxOracleQuote>[^\s<\[({])[\s\S]*?\k<dbxOracleQuote>)'`;
-let oracleExtendedDialect: SqlFormatterModule["plsql"] | null = null;
-
-function resolveOracleExtendedDialect(sqlFormatter: SqlFormatterModule): SqlFormatterModule["plsql"] {
-  if (oracleExtendedDialect) return oracleExtendedDialect;
-
-  const existingFunctions = new Set(sqlFormatter.plsql.tokenizerOptions.reservedFunctionNames);
-  const extraFunctions = ORACLE_EXTENDED_FUNCTION_NAMES.filter((name) => !existingFunctions.has(name));
-
-  oracleExtendedDialect = {
-    ...sqlFormatter.plsql,
-    tokenizerOptions: {
-      ...sqlFormatter.plsql.tokenizerOptions,
-      reservedFunctionNames: [...sqlFormatter.plsql.tokenizerOptions.reservedFunctionNames, ...extraFunctions],
-      stringTypes: sqlFormatter.plsql.tokenizerOptions.stringTypes.map((type) => (typeof type !== "string" && "quote" in type && type.quote === "q''" ? { regex: ORACLE_Q_QUOTE_PATTERN } : type)),
-    },
-  };
-  return oracleExtendedDialect;
 }
 
 // sql-formatter 15's PostgreSQL grammar predates PostgreSQL 15's MERGE
@@ -450,6 +407,15 @@ function restoreDuckDbPrefixAliasSeparators(sql: string, marker: string | null):
   return marker ? sql.split(marker).join(":") : sql;
 }
 
+// DataGrip lays an inline comment out as a separate node with spaces around
+// it. The DuckDB prefix-alias separator is masked as that comment, so drop the
+// layout whitespace again to keep `total:price` compact.
+function restoreDuckDbPrefixAliasSeparatorsForDataGrip(sql: string, marker: string | null): string {
+  if (!marker) return sql;
+  const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return sql.replace(new RegExp(`\\s*${escaped}\\s*`, "g"), ":");
+}
+
 interface SqlDatabaseLinkMarker {
   marker: string;
   original: string;
@@ -779,12 +745,24 @@ export async function formatSqlText(sql: string, dialect: SqlFormatDialect = "ge
   const normalizedSettings = normalizeSqlFormatterSettings(settings);
   if (dialect === "cypher") return formatCypherText(sql, normalizedSettings);
   if (normalizedSettings.layoutStyle === "datagrip") {
-    if (dialect !== "postgres" && dialect !== "mysql" && dialect !== "sqlite") throw new Error(`DataGrip formatting does not support the ${dialect} dialect.`);
+    if (!isDataGripDialect(dialect)) throw new Error(`DataGrip formatting does not support the ${dialect} dialect.`);
+    // Oracle routine block comments need the same protection as the default
+    // layout path, and their bodies need the routine block indentation pass
+    // after the Worker returns because sql-formatter's grammar has no block nodes.
+    const routineComments = dialect === "oracle" ? protectOracleRoutineComments(sql, normalizedSettings.tabWidth) : undefined;
     // MySQL `DELIMITER` blocks are not SQL: keep them out of the parser exactly as the
     // sql-formatter path below does, and put them back untouched.
-    const protectedBlocks = protectMysqlDelimiterBlocks(sql, dialect);
-    const formatted = await formatDataGripSqlUsingWorker(protectedBlocks.sql, dialect, normalizedSettings, requestOwner);
-    return restoreMysqlDelimiterBlocks(formatted, protectedBlocks.blocks, protectedBlocks.namespace);
+    const delimiterBlocksProtection = protectMysqlDelimiterBlocks(routineComments?.sql ?? sql, dialect);
+    const duckDbAliasProtection = dialect === "duckdb" ? protectDuckDbPrefixAliasSeparators(delimiterBlocksProtection.sql) : { sql: delimiterBlocksProtection.sql, marker: null };
+    const partitionValuesProtection = protectDorisPartitionValues(duckDbAliasProtection.sql, dialect);
+    const databaseLinkProtection = protectSqlDatabaseLinks(partitionValuesProtection.sql, dialect);
+    const formatted = await formatDataGripSqlUsingWorker(databaseLinkProtection.sql, dialect, normalizedSettings, requestOwner);
+    const restoredDuckDbAliases = restoreDuckDbPrefixAliasSeparatorsForDataGrip(formatted, duckDbAliasProtection.marker);
+    const restoredDelimiterBlocks = restoreMysqlDelimiterBlocks(restoredDuckDbAliases, delimiterBlocksProtection.blocks, delimiterBlocksProtection.namespace);
+    const restoredPartitionValues = restoreDorisPartitionValues(restoredDelimiterBlocks, partitionValuesProtection.values, partitionValuesProtection.namespace);
+    const restoredDatabaseLinks = restoreSqlDatabaseLinks(restoredPartitionValues, databaseLinkProtection.markers);
+    const indented = dialect === "oracle" || dialect === "sqlserver" ? indentRoutineBlocks(restoredDatabaseLinks, dialect, normalizedSettings.tabWidth, normalizedSettings.useTabs) : restoredDatabaseLinks;
+    return routineComments?.restore(indented) ?? indented;
   }
 
   const sqlFormatter = await import("sql-formatter");
@@ -827,9 +805,9 @@ export async function formatSqlText(sql: string, dialect: SqlFormatDialect = "ge
     dialect === "mysql" || dialect === "tdengine"
       ? resolveMysqlFunctionSafeDialect(sqlFormatter)
       : dialect === "clickhouse"
-        ? resolveClickHouseIdentifierSafeDialect(sqlFormatter)
+        ? extendClickHouseDialect(sqlFormatter.clickhouse)
         : dialect === "oracle"
-          ? resolveOracleExtendedDialect(sqlFormatter)
+          ? extendOracleDialect(sqlFormatter.plsql)
           : dialect === "postgres"
             ? resolvePostgresMergeDialect(sqlFormatter)
             : undefined;

@@ -928,6 +928,11 @@ onBeforeUnmount(() => {
                     <SelectItem value="mysql">MySQL</SelectItem>
                     <SelectItem value="sqlite">SQLite</SelectItem>
                     <SelectItem value="sqlserver">SQL Server</SelectItem>
+                    <SelectItem value="clickhouse">ClickHouse</SelectItem>
+                    <SelectItem value="dameng">Dameng</SelectItem>
+                    <SelectItem value="duckdb">DuckDB</SelectItem>
+                    <SelectItem value="tdengine">TDengine</SelectItem>
+                    <SelectItem value="generic">Generic SQL</SelectItem>
                   </SelectContent>
                 </Select>
               </div>

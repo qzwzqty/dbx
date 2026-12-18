@@ -1,22 +1,23 @@
 import type { QueryEditorFormatSelection } from "@/lib/editor/queryEditorFormatSelection";
 import type { SqlFormatDialect } from "@/lib/sql/sqlFormatter";
 import type { SqlFormatterSettings } from "@/lib/sql/sqlFormatterConfig";
-import type { DataGripDialect, DataGripFormatMetrics } from "@/lib/sql/datagrip";
+import { isDataGripDialect, type DataGripDialect, type DataGripFormatMetrics } from "@/lib/sql/datagrip";
 
 interface FormatterRequestBase {
   requestId: number;
   ownerId: string;
   sql: string;
-  dialect: DataGripDialect;
 }
 
 interface FormatterFormatRequest extends FormatterRequestBase {
   kind: "format";
+  dialect: DataGripDialect;
   settings: SqlFormatterSettings;
 }
 
 interface FormatterSelectionRequest extends FormatterRequestBase {
   kind: "mapSelection";
+  dialect: SqlFormatDialect;
   formatted: string;
   selection: QueryEditorFormatSelection;
 }
@@ -79,7 +80,7 @@ let nextRequestId = 0;
 let automaticOwnerId = 0;
 
 function supportedDialect(dialect: SqlFormatDialect): DataGripDialect {
-  if (dialect === "postgres" || dialect === "mysql" || dialect === "sqlite") return dialect;
+  if (isDataGripDialect(dialect)) return dialect;
   throw new SqlFormatterWorkerError(`DataGrip formatting does not support the ${dialect} dialect.`);
 }
 
@@ -197,7 +198,7 @@ export async function formatDataGripSqlUsingWorker(sql: string, dialect: SqlForm
 
 export async function mapDataGripSelectionUsingWorker(source: string, formatted: string, selection: QueryEditorFormatSelection, dialect: SqlFormatDialect, ownerId?: string): Promise<QueryEditorFormatSelection> {
   const owner = ownerId ?? `automatic-selection-${++automaticOwnerId}`;
-  return (await schedule({ kind: "mapSelection", ownerId: owner, sql: source, formatted, selection, dialect: supportedDialect(dialect) })) as QueryEditorFormatSelection;
+  return (await schedule({ kind: "mapSelection", ownerId: owner, sql: source, formatted, selection, dialect })) as QueryEditorFormatSelection;
 }
 
 export function cancelDataGripFormatterOwner(ownerId: string): void {
