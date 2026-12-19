@@ -153,6 +153,73 @@ describe("table locate candidates", () => {
   });
 });
 
+describe("object source tabs", () => {
+  it("locates a package body tab at its object tree node", () => {
+    const target = activeTabSidebarTarget({
+      mode: "query",
+      connectionId: "conn",
+      database: "HMCS",
+      schema: "HMCS",
+      objectSource: { schema: "HMCS", name: "TC_ISSUE_CHANGE_PICK_PCK", objectType: "PACKAGE_BODY" },
+    } as QueryTab);
+    expect(target).toEqual({
+      type: "object-source",
+      connectionId: "conn",
+      database: "HMCS",
+      schema: "HMCS",
+      name: "TC_ISSUE_CHANGE_PICK_PCK",
+      objectType: "PACKAGE_BODY",
+    });
+    const node = {
+      id: "conn:HMCS:HMCS:__package_bodies:HMCS:TC_ISSUE_CHANGE_PICK_PCK:PACKAGE_BODY",
+      label: "TC_ISSUE_CHANGE_PICK_PCK",
+      objectName: "TC_ISSUE_CHANGE_PICK_PCK",
+      type: "package-body",
+      connectionId: "conn",
+      database: "HMCS",
+      schema: "HMCS",
+    } as TreeNode;
+    expect(matchesTarget(node, target!)).toBe(true);
+    expect(matchesTarget({ ...node, type: "package" }, target!)).toBe(false);
+    expect(matchesTarget({ ...node, label: "OTHER", objectName: "OTHER" }, target!)).toBe(false);
+    expect(matchesTarget({ ...node, schema: "OTHER" }, target!)).toBe(false);
+  });
+
+  it("keeps a draft object source tab at its query context", () => {
+    const target = activeTabSidebarTarget({
+      mode: "query",
+      connectionId: "conn",
+      database: "db",
+      schema: "app",
+      objectSource: { name: "new_procedure", objectType: "PROCEDURE", draft: true },
+    } as QueryTab);
+    expect(target).toMatchObject({ type: "query-context", connectionId: "conn", database: "db", schema: "app" });
+  });
+
+  it("matches views without objectName and separates routine overloads by signature", () => {
+    const viewTarget = activeTabSidebarTarget({
+      mode: "query",
+      connectionId: "conn",
+      database: "db",
+      schema: "public",
+      objectSource: { schema: "public", name: "v_orders", objectType: "VIEW" },
+    } as QueryTab);
+    const viewNode = { label: "v_orders", type: "view", connectionId: "conn", database: "db", schema: "public" } as TreeNode;
+    expect(matchesTarget(viewNode, viewTarget!)).toBe(true);
+
+    const fnTarget = activeTabSidebarTarget({
+      mode: "query",
+      connectionId: "conn",
+      database: "db",
+      schema: "public",
+      objectSource: { schema: "public", name: "f_calc", objectType: "FUNCTION", signature: "int" },
+    } as QueryTab);
+    const fnNode = { label: "f_calc(int)", objectName: "f_calc", signature: "int", type: "function", connectionId: "conn", database: "db", schema: "public" } as TreeNode;
+    expect(matchesTarget(fnNode, fnTarget!)).toBe(true);
+    expect(matchesTarget({ ...fnNode, label: "f_calc(text)", signature: "text" }, fnTarget!)).toBe(false);
+  });
+});
+
 describe("management page sidebar targets", () => {
   it.each([
     ["users", "user-admin"],

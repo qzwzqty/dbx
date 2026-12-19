@@ -28,6 +28,7 @@ import type {
   CatalogInfo,
   ForeignKeyInfo,
   ObjectInfo,
+  ObjectSourceKind,
   ObjectStatistics,
   SchemaInfo,
   SidebarLayout,
@@ -162,6 +163,7 @@ import { createSidebarActionTarget, findSidebarActionTarget } from "@/lib/sideba
 import { sidebarIndexedObjectGroupTypes } from "@/lib/sidebar/sidebarGlobalSearchIndex";
 import { invalidateSidebarTableSearchBuild, loadOrBuildSidebarTableSearchIndex } from "@/lib/sidebar/sidebarTableSearchIndex";
 import { findDatabaseTreeNode } from "@/lib/sidebar/treeRefreshTarget";
+import { matchesTarget } from "@/lib/sidebar/sidebarActiveTabTarget";
 import { simpleModeEmptyShellNeedsConfirmedLoad, treeNodeLoadedChildrenContentPresent } from "@/lib/sidebar/treeLoadedChildrenMarker";
 import { shouldMarkDisconnected } from "@/lib/connection/connectionHealth";
 import { notifyConnectionStateChanged } from "@/lib/connection/connectionStateEvents";
@@ -194,6 +196,7 @@ import {
   filterSimpleSidebarSupplementalObjects,
   mergeTableInfosIntoObjects,
   mergeTableTreePageChildren,
+  normalizeDatabaseObjectName,
   objectGroupRefreshParentId,
   partitionPageTables,
   objectTypesForGroupNode,
@@ -402,6 +405,16 @@ interface LocateTableTarget {
   database: string;
   schema?: string;
   tableName: string;
+}
+
+interface LocateObjectTarget {
+  catalog?: string;
+  connectionId: string;
+  database: string;
+  schema?: string;
+  name: string;
+  objectType: ObjectSourceKind;
+  signature?: string;
 }
 
 function nodeIdPart(value: string): string {
@@ -9069,6 +9082,164 @@ export const useConnectionStore = defineStore("connection", () => {
     );
   }
 
+  async function loadObjectForLocate(target: LocateObjectTarget): Promise<boolean> {
+    const config = getConfig(target.connectionId);
+    if (!config) return false;
+    return runTreeMetadataLoad(
+      {
+        kind: "locate-target",
+        connectionId: target.connectionId,
+        database: target.database,
+        schema: target.schema,
+        searchFilter: target.name,
+        limit: sidebarObjectGroupPageSize() + 1,
+        offset: 0,
+        sidebarDisplayMode: useSettingsStore().editorSettings.sidebarObjectDisplay,
+        driverProfile: metadataDriverProfile(config),
+        extra: target.catalog ? { catalog: target.catalog } : undefined,
+      },
+      async () => {
+        await ensureConnected(target.connectionId);
+        const databaseType = effectiveDatabaseTypeForConnection(config);
+        const locateTarget = {
+          type: "object-source" as const,
+          connectionId: target.connectionId,
+          database: target.database,
+          schema: target.schema,
+          catalog: target.catalog,
+          name: target.name,
+          objectType: target.objectType,
+          signature: target.signature,
+        };
+        const pageSize = sidebarObjectGroupPageSize();
+        const simpleObjectDisplay = useSettingsStore().editorSettings.sidebarObjectDisplay === "simple";
+        let loaded = false;
+        if (!simpleObjectDisplay) {
+          const matchingGroups = findTreeNodes(treeNodes.value, (node) => {
+            if (node.connectionId !== target.connectionId || !hasTreeNodeDatabaseContext(node)) return false;
+            if (!sameSidebarObjectName(node.database, target.database)) return false;
+            if (target.schema && !sameSidebarObjectName(node.schema, target.schema) && !(!node.schema && sameSidebarObjectName(node.database, target.schema))) return false;
+            if ((node.catalog || undefined) !== (target.catalog || undefined)) return false;
+            return objectTypesForGroupNode(node.type, databaseType)?.includes(target.objectType) ?? false;
+          });
+          for (const group of matchingGroups) {
+            const objectTypes = objectTypesForGroupNode(group.type, databaseType);
+            const parentNodeId = objectGroupRefreshParentId(group);
+            if (!objectTypes || !parentNodeId) continue;
+            let load = beginTreeNodeLoad(group);
+            try {
+              load = reclaimTreeNodeLoad(load, group);
+              const querySchema = connectionObjectTreeQuerySchema(config, group.database || target.database, group.schema ?? target.schema);
+              const effectiveSchema = connectionObjectTreeNodeSchema(config, group.database || target.database, group.schema ?? target.schema);
+              const page = await loadPagedObjectGroupChildren({
+                node: group,
+                parentNodeId,
+                querySchema,
+                effectiveSchema,
+                objectTypes,
+                offset: 0,
+                pageSize,
+                searchFilter: target.name,
+                force: false,
+              });
+              const locatedChildren = page.children.filter((child) => matchesTarget(child, locateTarget));
+              if (!locatedChildren.length) continue;
+              const targetGroup = treeNodeLoadTarget(load);
+              if (!targetGroup) continue;
+              const currentChildren = withoutLoadMoreNodes(targetGroup.children);
+              const loadMoreNodes = (targetGroup.children || []).filter((child) => child.type === "load-more");
+              const mergedChildren = mergeLocatedTreeChildren(targetGroup, currentChildren, locatedChildren, target.connectionId, target.database);
+              setChildren(targetGroup, [...mergedChildren, ...loadMoreNodes]);
+              targetGroup.objectCount = Math.max(targetGroup.objectCount ?? currentChildren.length, mergedChildren.length);
+              targetGroup.isExpanded = true;
+              loaded = true;
+            } finally {
+              finishTreeNodeLoad(load);
+            }
+          }
+        }
+        if (!loaded) {
+          const schemaParent = target.schema
+            ? findTreeNodes(treeNodes.value, (node) => {
+                return (
+                  node.connectionId === target.connectionId &&
+                  (node.type === "schema" || node.type === "linked-server-schema") &&
+                  sameSidebarObjectName(node.database, target.database) &&
+                  sameSidebarObjectName(node.schema || node.label, target.schema) &&
+                  (node.catalog || undefined) === (target.catalog || undefined)
+                );
+              })[0]
+            : undefined;
+          const parent = schemaParent ?? findDatabaseTreeNode(treeNodes.value, target.connectionId, target.database, target.catalog);
+          if (!parent) return false;
+          // Grouped trees hold objects only below their group rows; merging a leaf
+          // directly under the schema/database would sit beside the groups and
+          // then disappear on the next group refresh.
+          if (!simpleObjectDisplay && (parent.children || []).some((child) => objectTypesForGroupNode(child.type, databaseType) !== null)) return false;
+          let load = beginTreeNodeLoad(parent);
+          try {
+            load = reclaimTreeNodeLoad(load, parent);
+            const querySchema = connectionObjectTreeQuerySchema(config, target.database, target.schema);
+            const effectiveSchema = connectionObjectTreeNodeSchema(config, target.database, target.schema);
+            const readOptions = triggerObjectReadOptions(target.connectionId, [target.objectType], target.catalog);
+            const objects = await loadCachedMetadataListPage<ObjectInfo[]>(
+              metadataListCacheScope({
+                kind: "object-list-page",
+                connectionId: target.connectionId,
+                database: target.database,
+                schema: querySchema,
+                nodeKind: parent.type,
+                objectTypes: [target.objectType],
+                searchFilter: target.name,
+                limit: pageSize + 1,
+                offset: 0,
+                sidebarDisplayMode: "simple",
+                extra: target.catalog ? { catalog: target.catalog } : undefined,
+              }),
+              () =>
+                readOptions
+                  ? api.listObjects(target.connectionId, target.database, querySchema, [target.objectType], target.name, pageSize + 1, 0, target.catalog, undefined, undefined, readOptions)
+                  : target.catalog
+                    ? api.listObjects(target.connectionId, target.database, querySchema, [target.objectType], target.name, pageSize + 1, 0, target.catalog)
+                    : api.listObjects(target.connectionId, target.database, querySchema, [target.objectType], target.name, pageSize + 1, 0),
+              { force: false },
+            );
+            const locatedObjects = objects.filter((object) => {
+              if (normalizeSidebarObjectKind(object.object_type) !== target.objectType) return false;
+              if (normalizeDatabaseObjectName(object.name) !== normalizeDatabaseObjectName(target.name)) return false;
+              return !target.signature || (object.signature?.trim() || "") === target.signature;
+            });
+            if (!locatedObjects.length) return false;
+            let children = buildSimpleObjectTreeNodes({
+              nodeId: parent.id,
+              connectionId: target.connectionId,
+              database: target.database,
+              schema: effectiveSchema,
+              catalog: target.catalog,
+              objects: locatedObjects,
+              databaseType,
+            });
+            if (supportsPackageMemberExpansion(databaseType, databaseCompatibilityMode(target.connectionId, target.database))) children = markPackageNodesExpandable(children);
+            const locatedChildren = children.filter((child) => matchesTarget(child, locateTarget));
+            if (!locatedChildren.length) return false;
+            const targetParent = treeNodeLoadTarget(load);
+            if (!targetParent) return false;
+            const currentChildren = withoutLoadMoreNodes(targetParent.children);
+            const loadMoreNodes = (targetParent.children || []).filter((child) => child.type === "load-more");
+            const mergedChildren = mergeLocatedTreeChildren(targetParent, currentChildren, locatedChildren, target.connectionId, target.database);
+            setChildren(targetParent, [...mergedChildren, ...loadMoreNodes]);
+            targetParent.objectCount = Math.max(targetParent.objectCount ?? currentChildren.length, mergedChildren.length);
+            targetParent.isExpanded = true;
+            loaded = true;
+          } finally {
+            finishTreeNodeLoad(load);
+          }
+        }
+        return loaded;
+      },
+    );
+  }
+
   async function loadAllObjectGroupChildren(parent: TreeNode, initialLoadOptions?: LoadTreeOptions) {
     if (!parent.connectionId || !hasTreeNodeDatabaseContext(parent)) return;
     if (!objectTypesForGroupNode(parent.type) || parent.tableName) return;
@@ -13405,6 +13576,7 @@ export const useConnectionStore = defineStore("connection", () => {
     loadDorisCatalogTables,
     loadTables,
     loadTableForLocate,
+    loadObjectForLocate,
     loadObjectGroupChildren,
     loadCustomTypeChildren,
     loadPackageMembers,

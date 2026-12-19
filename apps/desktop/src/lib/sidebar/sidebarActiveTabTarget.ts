@@ -1,6 +1,6 @@
 import { SIDEBAR_TREE_ROW_HEIGHT, type FlatTreeNode } from "@/composables/useFlatTree";
 import { tableMetaForDataTab } from "@/lib/table/tableDataTabMeta";
-import type { QueryTab, TreeNode } from "@/types/database";
+import type { ObjectSourceKind, QueryTab, TreeNode, TreeNodeType } from "@/types/database";
 
 export type ActiveTabSidebarTarget =
   | {
@@ -100,6 +100,16 @@ export type ActiveTabSidebarTarget =
       catalog?: string;
       database: string;
       schema?: string;
+    }
+  | {
+      type: "object-source";
+      connectionId: string;
+      catalog?: string;
+      database: string;
+      schema?: string;
+      name: string;
+      objectType: ObjectSourceKind;
+      signature?: string;
     }
   | {
       type: "saved-sql-file";
@@ -283,6 +293,19 @@ export function activeTabSidebarTarget(tab: QueryTab | undefined | null): Active
 
   if (tab.mode === "query") {
     if (!tab.connectionId) return null;
+    const objectSource = tab.objectSource;
+    if (objectSource && !objectSource.draft && objectSource.name && (tab.database || objectSource.schema || tab.schema)) {
+      return {
+        type: "object-source",
+        connectionId: tab.connectionId,
+        ...(tab.catalog ? { catalog: tab.catalog } : {}),
+        database: tab.database || objectSource.schema || tab.schema || "",
+        schema: objectSource.schema || tab.schema,
+        name: objectSource.name,
+        objectType: objectSource.objectType,
+        ...(objectSource.signature ? { signature: objectSource.signature } : {}),
+      };
+    }
     if (!tab.database) return { type: "connection", connectionId: tab.connectionId };
     return {
       type: "query-context",
@@ -307,6 +330,26 @@ function schemaMatches(node: TreeNode, schema: string | undefined): boolean {
   // is the effective schema, so a target schema equal to the node database
   // should still resolve to the loaded table node.
   return !node.schema && (node.database || "") === schema;
+}
+
+const objectSourceTreeNodeTypes: Record<ObjectSourceKind, TreeNodeType> = {
+  VIEW: "view",
+  MATERIALIZED_VIEW: "materialized_view",
+  PROCEDURE: "procedure",
+  FUNCTION: "function",
+  TRIGGER: "trigger",
+  EVENT: "event",
+  SEQUENCE: "sequence",
+  SYNONYM: "synonym",
+  JOB: "job",
+  PACKAGE: "package",
+  PACKAGE_BODY: "package-body",
+  TYPE: "type",
+  TYPE_BODY: "type-body",
+};
+
+export function objectSourceTreeNodeType(objectType: ObjectSourceKind): TreeNodeType {
+  return objectSourceTreeNodeTypes[objectType];
 }
 
 export function matchesTarget(node: TreeNode, target: ActiveTabSidebarTarget): boolean {
@@ -354,6 +397,17 @@ export function matchesTarget(node: TreeNode, target: ActiveTabSidebarTarget): b
       return node.type === "schema" && node.connectionId === target.connectionId && node.database === target.database && node.label === target.schema;
     }
     return (node.type === "database" || node.type === "mongo-db" || node.type === "redis-db" || node.type === "vector-database") && node.connectionId === target.connectionId && (node.database ?? node.label) === target.database;
+  }
+
+  if (target.type === "object-source") {
+    if ((node.catalog || undefined) !== (target.catalog || undefined)) return false;
+    if (node.connectionId !== target.connectionId) return false;
+    if (node.database !== target.database) return false;
+    if (!schemaMatches(node, target.schema)) return false;
+    if (node.type !== objectSourceTreeNodeType(target.objectType)) return false;
+    const nodeName = node.objectName || node.label;
+    if (nodeName !== target.name) return false;
+    return !target.signature || node.signature === undefined || node.signature === target.signature;
   }
 
   if (target.type === "etcd-root") {

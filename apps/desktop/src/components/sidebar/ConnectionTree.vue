@@ -2202,6 +2202,7 @@ async function locateTabInSidebarTarget(tab: QueryTab | undefined | null, align:
 
   const tabTarget = activeTabSidebarTarget(tab);
   const locatesSavedSql = tabTarget?.type === "saved-sql-file";
+  const locatesObjectSource = tabTarget?.type === "object-source";
   const savedSqlFile = locatesSavedSql ? savedSqlStore.getFile(tabTarget.savedSqlId) : undefined;
   const connId = savedSqlFile?.connectionId ?? tab.connectionId;
 
@@ -2217,13 +2218,20 @@ async function locateTabInSidebarTarget(tab: QueryTab | undefined | null, align:
   }
 
   const config = connId ? store.getConfig(connId) : undefined;
-  const rawCursorCandidate = locatesSavedSql ? null : queryCursorTableCandidate(tab, effectiveDatabaseTypeForConnection(config));
+  const rawCursorCandidate = locatesSavedSql || locatesObjectSource ? null : queryCursorTableCandidate(tab, effectiveDatabaseTypeForConnection(config));
   const cursorCandidate = rawCursorCandidate ? normalizeLocateCandidate(rawCursorCandidate, store.treeNodes, config) : null;
-  const tabTableCandidate = locatesSavedSql || cursorCandidate ? null : tableLocateCandidateFromTarget(tabTarget, config);
+  const tabTableCandidate = locatesSavedSql || locatesObjectSource || cursorCandidate ? null : tableLocateCandidateFromTarget(tabTarget, config);
   let locateTableCandidate = cursorCandidate ?? tabTableCandidate;
-  let fallbackTarget = locatesSavedSql ? tabTarget : (queryContextTargetFromCandidate(tab, locateTableCandidate ?? rawCursorCandidate) ?? tabTarget);
+  let fallbackTarget = locatesSavedSql || locatesObjectSource ? tabTarget : (queryContextTargetFromCandidate(tab, locateTableCandidate ?? rawCursorCandidate) ?? tabTarget);
   if (fallbackTarget?.type === "query-context" && connectionUsesConnectionRootSchemaMode(config)) {
     const schema = resolveConnectionRootLocateSchema(store.treeNodes, connId, fallbackTarget.schema || fallbackTarget.database, config);
+    fallbackTarget = { ...fallbackTarget, database: schema, schema };
+  }
+  if (fallbackTarget?.type === "object-source" && connectionUsesConnectionRootSchemaMode(config)) {
+    // An object-source tab was opened from metadata, so its owner schema is
+    // authoritative; resolve it before the schema list is loaded rather than
+    // letting the login user stand in for it.
+    const schema = fallbackTarget.schema || resolveConnectionRootLocateSchema(store.treeNodes, connId, fallbackTarget.database, config);
     fallbackTarget = { ...fallbackTarget, database: schema, schema };
   }
   let initialTarget = locateTableCandidate ? tableTargetFromCandidate(locateTableCandidate) : fallbackTarget;
@@ -2266,7 +2274,7 @@ async function locateTabInSidebarTarget(tab: QueryTab | undefined | null, align:
 
   let target = resolveLoadedLocateTarget(store.treeNodes, initialTarget, locateTableCandidate, config);
   let nodePath = target ? findNodePathForTarget(target, store.treeNodes) : null;
-  if (!nodePath && !locatesSavedSql) {
+  if (!nodePath && !locatesSavedSql && !locatesObjectSource) {
     // The first load may have served a stale schema cache whose async refresh
     // replaced the database node before its tables finished loading, so the
     // table isn't in the tree yet. Force a synchronous reload and retry once so
@@ -2280,6 +2288,26 @@ async function locateTabInSidebarTarget(tab: QueryTab | undefined | null, align:
     await store.loadTableForLocate(locateTableCandidate);
     target = resolveLoadedLocateTarget(store.treeNodes, initialTarget, locateTableCandidate, config);
     nodePath = target ? findNodePathForTarget(target, store.treeNodes) : null;
+  }
+
+  if (!nodePath && locatesObjectSource && initialTarget.type === "object-source") {
+    const objectTarget = {
+      connectionId: initialTarget.connectionId,
+      database: initialTarget.database,
+      schema: initialTarget.schema,
+      catalog: initialTarget.catalog,
+      name: initialTarget.name,
+      objectType: initialTarget.objectType,
+      signature: initialTarget.signature,
+    };
+    await store.loadObjectForLocate(objectTarget);
+    target = initialTarget;
+    nodePath = findNodePathForTarget(initialTarget, store.treeNodes);
+    if (!nodePath) {
+      await ensureTreeLoadedForTarget(initialTarget, { force: true });
+      await store.loadObjectForLocate(objectTarget);
+      nodePath = findNodePathForTarget(initialTarget, store.treeNodes);
+    }
   }
 
   if (!nodePath && cursorCandidate && fallbackTarget) {
@@ -2467,7 +2495,7 @@ async function ensureTreeLoadedForTarget(target: ActiveTabSidebarTarget, opts?: 
   // Locating a database only needs its ancestors, not its entire object list.
   if (!opts?.requireDatabaseChildren && target.type === "query-context" && !target.schema && findNodePathForTarget(target, store.treeNodes)) return;
 
-  const usesExactCatalogScope = target.type === "query-context" || target.type === "table";
+  const usesExactCatalogScope = target.type === "query-context" || target.type === "table" || target.type === "object-source";
   const targetCatalog = usesExactCatalogScope ? target.catalog : undefined;
   if (usesExactCatalogScope) {
     const catalogNode = findDorisCatalogNode(store.treeNodes, connId, targetCatalog);
@@ -2483,7 +2511,7 @@ async function ensureTreeLoadedForTarget(target: ActiveTabSidebarTarget, opts?: 
   // Find the database node
   const targetSchema = "schema" in target ? target.schema : undefined;
   const effectiveDbType = effectiveDatabaseTypeForConnection(config);
-  if ((target.type === "table" || target.type === "query-context") && connectionUsesConnectionRootSchemaMode(config)) {
+  if ((target.type === "table" || target.type === "query-context" || target.type === "object-source") && connectionUsesConnectionRootSchemaMode(config)) {
     const schemaName = targetSchema || target.database;
     if (!schemaName) return;
     if (!findSchemaNode(store.treeNodes, connId, schemaName, schemaName)) await store.revealPagedSchema(connId, schemaName, schemaName);
@@ -2493,6 +2521,7 @@ async function ensureTreeLoadedForTarget(target: ActiveTabSidebarTarget, opts?: 
     if (force || !schemaNode.children || schemaNode.children.length === 0) {
       await store.loadTables(connId, schemaNode.database || schemaName, schemaNode.schema ?? schemaName, loadOptions);
     }
+    if (target.type === "object-source") return;
     await ensureTableObjectGroupsLoaded({ ...target, database: schemaNode.database || schemaName, schema: schemaNode.schema ?? schemaName }, loadOptions);
     return;
   }
@@ -2510,7 +2539,8 @@ async function ensureTreeLoadedForTarget(target: ActiveTabSidebarTarget, opts?: 
   // Runtime Queries children do not mean that the database metadata was loaded.
   const databaseChildrenLoaded = opts?.requireDatabaseChildren ? store.canUseLoadedTreeNodeToggle(dbNode) : !!dbNode.children && dbNode.children.length > 0;
   const usesSchemaTree = (usesTreeSchemaMode(effectiveDbType) && !connectionUsesDatabaseObjectTreeMode(config)) || connectionShouldDiscoverJdbcSchemas(config);
-  const shouldLoadSchemaTables = target.type === "table" && !!targetSchema && usesSchemaTree;
+  const loadsObjectChildren = target.type === "table" || target.type === "object-source";
+  const shouldLoadSchemaTables = loadsObjectChildren && !!targetSchema && usesSchemaTree;
   // A huge schema list mounts one page; bring the target schema into view.
   const revealTargetSchema = async () => {
     if (targetSchema && !findSchemaNode(store.treeNodes, connId, target.database, targetSchema)) await store.revealPagedSchema(connId, target.database, targetSchema);
