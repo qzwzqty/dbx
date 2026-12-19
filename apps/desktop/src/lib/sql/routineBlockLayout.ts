@@ -141,6 +141,11 @@ export function protectOracleRoutineComments(sql: string, tabWidth: number): { s
   };
 }
 
+export interface RoutineBlockLayoutOptions {
+  continuationIndentWidth?: number;
+  preserveParenthesisIndent?: boolean;
+}
+
 /**
  * Re-indents the block structure of a routine definition, leaving every other
  * input untouched.
@@ -148,7 +153,7 @@ export function protectOracleRoutineComments(sql: string, tabWidth: number): { s
  * Oracle package specifications also have an `IS`/`END` declaration block
  * without a `BEGIN`.
  */
-export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth: number, useTabs: boolean): string {
+export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth: number, useTabs: boolean, options: RoutineBlockLayoutOptions = {}): string {
   if (!sql.trim()) return sql;
 
   const tokens = tokenizeSqlSemantic(sql, dialectId);
@@ -162,6 +167,14 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
   if (!packageSpecification && !hasBlockBody(tokens)) return sql;
 
   const indentUnit = useTabs ? "\t" : " ".repeat(Math.max(1, indentWidth));
+  const continuationIndentWidth = options.continuationIndentWidth ?? Math.max(2, Math.floor(indentWidth / 2));
+  const extraIndentForDepth = (depth: number): string => {
+    if (!options.preserveParenthesisIndent || depth <= 0) return "";
+    const width = depth * continuationIndentWidth;
+    if (!useTabs) return " ".repeat(width);
+    const tabWidth = Math.max(1, indentWidth);
+    return "\t".repeat(Math.floor(width / tabWidth)) + " ".repeat(width % tabWidth);
+  };
   const lines: string[] = [];
   let current = "";
   let level = 0;
@@ -188,8 +201,8 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
   const startLine = () => {
     if (current.trim()) flush();
   };
-  const write = (text: string) => {
-    current = current.trim() ? current + text : indentUnit.repeat(level) + text;
+  const write = (text: string, extraIndent = "") => {
+    current = current.trim() ? current + text : indentUnit.repeat(level) + extraIndent + text;
   };
 
   for (let index = 0; index < tokens.length; index += 1) {
@@ -256,7 +269,7 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
     // terminator never takes a space, even where the printer emitted one.
     const isTerminator = tokenValue.kind === "punctuation" && tokenValue.text === ";";
     const spacing = isTerminator ? "" : gap.includes("\n") ? " " : gap;
-    write((current.trim() ? spacing : "") + tokenValue.text);
+    write((current.trim() ? spacing : "") + tokenValue.text, extraIndentForDepth(tokenValue.depth));
 
     if (isExceptionKeyword && oracleBlock) {
       oracleBlock.inException = true;

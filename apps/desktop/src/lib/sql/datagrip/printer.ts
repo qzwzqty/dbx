@@ -1,4 +1,4 @@
-import type { AstNode, ClauseNode, KeywordNode, ParenthesisNode, StatementNode } from "sql-formatter/dist/esm/parser/ast.js";
+import type { AstNode, ClauseNode, FunctionCallNode, KeywordNode, ParenthesisNode, StatementNode } from "sql-formatter/dist/esm/parser/ast.js";
 import { NodeType } from "sql-formatter/dist/esm/parser/ast.js";
 import type { DataGripLayoutSettings, DataGripRoot } from "./types";
 import { dataGripInlineSeparator, DataGripWriter, keywordDataGripText, renderDataGripInline, renderDataGripInlineNodes } from "./render";
@@ -349,6 +349,7 @@ function writeNodes(writer: DataGripWriter, nodes: AstNode[], settings: DataGrip
 }
 
 function writeNode(writer: DataGripWriter, node: AstNode, settings: DataGripLayoutSettings, baseIndent: number, assignment: boolean): void {
+  if (node.type === "function_call" && writeWrappedFunctionCall(writer, node, settings)) return;
   if (node.type === "parenthesis" && containsQuery(node)) {
     const inline = renderDataGripInline(node, settings);
     if (!inline.includes("\n") && writer.column + inline.length <= settings.lineWidth) {
@@ -362,6 +363,7 @@ function writeNode(writer: DataGripWriter, node: AstNode, settings: DataGripLayo
     writer.write(node.closeParen);
     return;
   }
+  if (node.type === "parenthesis" && writeWrappedParenthesisList(writer, node, settings)) return;
   if (node.type === "case_expression") {
     const inline = renderDataGripInline(node, settings);
     if (!inline.includes("\n") && writer.column + inline.length <= settings.lineWidth) {
@@ -378,6 +380,68 @@ function writeNode(writer: DataGripWriter, node: AstNode, settings: DataGripLayo
   const inline = renderDataGripInline(node, settings);
   writer.write(inline);
   if (node.type === "line_comment" && !inline.endsWith("\n")) writer.markLineComment();
+}
+
+// DataGrip's function-call and parenthesized-list blocks keep a short
+// argument list inline, but when a multi-argument call crosses the right
+// margin they fill subsequent lines and align them under the first argument.
+// Keeping the first argument on the opener line and wrapping at comma
+// boundaries matches the default Function Call/Cortege blocks.
+function listItemsForWrap(children: AstNode[]): AstNode[][] | null {
+  const items = splitRole(children, "comma");
+  if (items.length < 2 || items.some((item) => item.length === 0)) return null;
+  return items;
+}
+
+function writeWrappedFunctionCall(writer: DataGripWriter, node: FunctionCallNode, settings: DataGripLayoutSettings): boolean {
+  if (node.leadingComments?.length || node.trailingComments?.length || node.nameKw.leadingComments?.length || node.nameKw.trailingComments?.length) return false;
+  const inline = renderDataGripInline(node, settings);
+  if (inline.includes("\n") || writer.column + inline.length <= settings.lineWidth) return false;
+  if (node.parenthesis.leadingComments?.length || node.parenthesis.trailingComments?.length) return false;
+  const items = listItemsForWrap(node.parenthesis.children);
+  if (!items) return false;
+  writer.write(keywordDataGripText(node.nameKw, settings, true));
+  writeWrappedListBody(writer, node.parenthesis, items, settings);
+  return true;
+}
+
+function writeWrappedParenthesisList(writer: DataGripWriter, node: ParenthesisNode, settings: DataGripLayoutSettings): boolean {
+  if (node.leadingComments?.length || node.trailingComments?.length) return false;
+  const inline = renderDataGripInline(node, settings);
+  if (inline.includes("\n") || writer.column + inline.length <= settings.lineWidth) return false;
+  const items = listItemsForWrap(node.children);
+  if (!items) return false;
+  writeWrappedListBody(writer, node, items, settings);
+  return true;
+}
+
+function writeWrappedListBody(writer: DataGripWriter, node: ParenthesisNode, items: AstNode[][], settings: DataGripLayoutSettings): void {
+  const texts = items.map((item) => renderDataGripInlineNodes(item, settings));
+  writer.write(node.openParen);
+  const continuationColumn = writer.column;
+  const commaBefore = settings.commaPosition === "before";
+  const commaSeparator = settings.tightCommas ? "," : ", ";
+  texts.forEach((text, index) => {
+    if (index === 0) {
+      writer.write(text);
+      return;
+    }
+    if (commaBefore) {
+      if (writer.column + commaSeparator.length + text.length > settings.lineWidth) writer.newline(Math.max(0, continuationColumn - 2));
+      writer.write(commaSeparator);
+      writer.write(text);
+      return;
+    }
+    if (writer.column + commaSeparator.length + text.length > settings.lineWidth) {
+      writer.write(",");
+      writer.newline(continuationColumn);
+      writer.write(text);
+    } else {
+      writer.write(commaSeparator);
+      writer.write(text);
+    }
+  });
+  writer.write(node.closeParen);
 }
 
 function containsQuery(node: ParenthesisNode): boolean {

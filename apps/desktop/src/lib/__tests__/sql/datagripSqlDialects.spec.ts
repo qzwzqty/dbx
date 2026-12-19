@@ -106,3 +106,28 @@ describe("DataGrip layout for the other SQL dialects", () => {
     expect(await format("select * from r:range(:row_count) select total:r.range + :offset;", "duckdb")).toBe(["select *", "from r:range (:row_count)", "select total:r.range + :offset;"].join("\n"));
   });
 });
+
+describe("DataGrip layout parenthesized lists", () => {
+  it("fills and hanging-aligns a long function call", async () => {
+    const sql = "select coalesce(alpha_value, beta_value, gamma_value, delta_value, epsilon_value, zeta_value, eta_value, theta_value, iota_value, kappa_value) from example_table;";
+    expect(await format(sql, "postgres")).toBe(["select coalesce(alpha_value, beta_value, gamma_value, delta_value, epsilon_value, zeta_value, eta_value, theta_value,", "                iota_value, kappa_value)", "from example_table;"].join("\n"));
+  });
+
+  it("wraps long routine-call arguments and keeps continuation indentation in an Oracle block", async () => {
+    const sql = `BEGIN
+  DBMS_SCHEDULER.CREATE_JOB(job_name => 'HMCS.TC_SPO_TO_SAP_JOB', job_type => 'PLSQL_BLOCK', job_action => 'BEGIN HMCS.TC_SPO_TO_SAP_PROC; END;', start_date => SYSTIMESTAMP, repeat_interval => 'FREQ=MINUTELY;INTERVAL=5', enabled => TRUE, comments => 'TC生产订单接口(gjt_spo_header_iface)上传SAP，替代Java生产订单回传服务，每5分钟');
+END;
+/`;
+    expect(await format(sql)).toBe(
+      [
+        "BEGIN",
+        "  DBMS_SCHEDULER.CREATE_JOB (job_name => 'HMCS.TC_SPO_TO_SAP_JOB', job_type => 'PLSQL_BLOCK',",
+        "    job_action => 'BEGIN HMCS.TC_SPO_TO_SAP_PROC; END;', start_date => SYSTIMESTAMP,",
+        "    repeat_interval => 'FREQ=MINUTELY;INTERVAL=5', enabled => TRUE,",
+        "    comments => 'TC生产订单接口(gjt_spo_header_iface)上传SAP，替代Java生产订单回传服务，每5分钟');",
+        "END;",
+        "/",
+      ].join("\n"),
+    );
+  });
+});

@@ -761,7 +761,13 @@ export async function formatSqlText(sql: string, dialect: SqlFormatDialect = "ge
     const restoredDelimiterBlocks = restoreMysqlDelimiterBlocks(restoredDuckDbAliases, delimiterBlocksProtection.blocks, delimiterBlocksProtection.namespace);
     const restoredPartitionValues = restoreDorisPartitionValues(restoredDelimiterBlocks, partitionValuesProtection.values, partitionValuesProtection.namespace);
     const restoredDatabaseLinks = restoreSqlDatabaseLinks(restoredPartitionValues, databaseLinkProtection.markers);
-    const indented = dialect === "oracle" || dialect === "sqlserver" ? indentRoutineBlocks(restoredDatabaseLinks, dialect, normalizedSettings.tabWidth, normalizedSettings.useTabs) : restoredDatabaseLinks;
+    const indented =
+      dialect === "oracle" || dialect === "sqlserver"
+        ? indentRoutineBlocks(restoredDatabaseLinks, dialect, normalizedSettings.tabWidth, normalizedSettings.useTabs, {
+            continuationIndentWidth: Math.max(2, Math.floor(normalizedSettings.tabWidth / 2)),
+            preserveParenthesisIndent: true,
+          })
+        : restoredDatabaseLinks;
     return routineComments?.restore(indented) ?? indented;
   }
 

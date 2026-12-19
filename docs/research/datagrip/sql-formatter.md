@@ -2,6 +2,8 @@
 
 Reference: DataGrip 2026.1.3, build `DB-261.24374.56`, on macOS arm64. Target dialects are PostgreSQL, MySQL, and SQLite. This is a behavioral specification for a clean implementation in DBX; it does not include DataGrip source, class files, jars, or decompiled method bodies.
 
+For the 2026.3.x build's class map, decompile workflow, extracted rule details and update checklist, see [formatter-internals.md](formatter-internals.md).
+
 ## Evidence and limits
 
 - REA `rea-agents 6.9.0` inspected `/Applications/DataGrip.app` and retained evidence bundle `ev_69a6d6ebe479a02ec6b42e3ee4241bd7f19bfde44c48f46347ba8a035b7690fd` (2,296/2,296 entries examined). REA records the shipped artifact and file inventory; it does not claim JVM method semantics.
