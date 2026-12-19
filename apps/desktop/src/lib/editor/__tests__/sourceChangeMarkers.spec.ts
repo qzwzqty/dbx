@@ -88,4 +88,17 @@ describe("buildSourceChangeSet", () => {
     expect(result.lines).toEqual([]);
     expect(sourceChangeSummaryIsEmpty(result.summary)).toBe(true);
   });
+
+  it("measures the budget per document, not as the sum of both", () => {
+    const lines = Array.from({ length: 4000 }, (_, index) => `  line ${index} ${"x".repeat(40)}`);
+    const baseline = lines.join("\n");
+    const currentLines = [...lines];
+    currentLines[2000] = "  edited line";
+    const current = currentLines.join("\n");
+    expect(baseline.length).toBeLessThan(SOURCE_CHANGE_MAX_CHARACTERS);
+    expect(baseline.length + current.length).toBeGreaterThan(SOURCE_CHANGE_MAX_CHARACTERS);
+    const result = buildSourceChangeSet(baseline, current);
+    expect(result.skipped).toBe(false);
+    expect(result.lines).toEqual([{ line: 2001, kind: "modified" }]);
+  });
 });

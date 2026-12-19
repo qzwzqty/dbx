@@ -3122,7 +3122,7 @@ function prefetchCompletionTablesIfEnabled() {
  * also when the markers are supposed to disappear.
  */
 const sourceChangeTask = createDeferredEditorTask(() => pushSourceChangeLines(), 180);
-let pushedSourceChangeKey = "";
+let pushedSourceChangeKey: string | null = null;
 
 function pushSourceChangeLines() {
   const currentView = view.value;
@@ -3130,7 +3130,7 @@ function pushSourceChangeLines() {
   const text = currentView.state.doc.toString();
   const { lines } = buildSourceChangeSet(props.changeBaseline, text);
   const key = lines.map((line) => `${line.line}:${line.kind}`).join(",");
-  if (key === pushedSourceChangeKey) return;
+  if (pushedSourceChangeKey !== null && key === pushedSourceChangeKey) return;
   pushedSourceChangeKey = key;
   currentView.dispatch({ effects: setSourceChangeLines.of(lines) });
 }
@@ -3141,7 +3141,7 @@ watch(
     // Plain query tabs have no baseline; skip the timer entirely rather than
     // scheduling a deferred no-op on every keystroke.
     if (props.changeBaseline === undefined) return;
-    pushedSourceChangeKey = "";
+    pushedSourceChangeKey = null;
     sourceChangeTask.schedule();
   },
   { flush: "post" },

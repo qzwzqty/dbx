@@ -233,7 +233,9 @@ export function sourceChangeSummaryIsEmpty(summary: SourceChangeSummary): boolea
 export function buildSourceChangeSet(baseline: string, current: string): SourceChangeSet {
   const before = normalizeLineEndings(baseline);
   const after = normalizeLineEndings(current);
-  if (before.length + after.length > SOURCE_CHANGE_MAX_CHARACTERS || countLines(before) + countLines(after) > SOURCE_CHANGE_MAX_LINES) {
+  const beforeLineCount = countLines(before);
+  const afterLineCount = countLines(after);
+  if (Math.max(before.length, after.length) > SOURCE_CHANGE_MAX_CHARACTERS || Math.max(beforeLineCount, afterLineCount) > SOURCE_CHANGE_MAX_LINES) {
     return { lines: [], summary: EMPTY_SUMMARY, skipped: true };
   }
   if (before === after) return { lines: [], summary: EMPTY_SUMMARY, skipped: false };
