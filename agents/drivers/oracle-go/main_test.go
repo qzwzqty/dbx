@@ -18,7 +18,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	go_ora "github.com/sijms/go-ora/v2"
 	"github.com/sijms/go-ora/v2/configurations"
@@ -2789,7 +2788,7 @@ func TestListSessionUserObjectsSQLIncludesSequencesAndTriggers(t *testing.T) {
 func TestGetOracleTypeSourceUsesExactIdentityAndCollectionDDLFallback(t *testing.T) {
 	const ddl = `CREATE TYPE "App"."MixedType" AS TABLE OF VARCHAR2(20)`
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
-		{queryContains: "DBMS_XMLGEN.CONVERT", args: []driver.Value{"App", "MixedType", "TYPE"}, rows: [][]driver.Value{{nil}}},
+		{queryContains: "SELECT TEXT", args: []driver.Value{"App", "MixedType", "TYPE"}},
 		{queryContains: "DBMS_METADATA.GET_DDL(:1, :2, :3)", args: []driver.Value{"TYPE", "MixedType", "App"}, rows: [][]driver.Value{{ddl}}},
 	})
 	s := newServer()
@@ -2810,7 +2809,7 @@ func TestGetOracleTypeBodyReadsLongQuotedNameAsTypeBodyReadonly(t *testing.T) {
 	const name = "Mixed Type"
 	source := "TYPE BODY \"Mixed Type\" AS\n" + strings.Repeat("  MEMBER PROCEDURE P IS BEGIN NULL; END;\n", 1200) + "END;"
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
-		{queryContains: "DBMS_XMLGEN.CONVERT", args: []driver.Value{"App", name, "TYPE BODY"}, rows: [][]driver.Value{{source}}},
+		{queryContains: "SELECT TEXT", args: []driver.Value{"App", name, "TYPE BODY"}, rows: [][]driver.Value{{source}}},
 	})
 	s := newServer()
 	s.db = db
@@ -2828,7 +2827,7 @@ func TestGetOracleTypeBodyReadsLongQuotedNameAsTypeBodyReadonly(t *testing.T) {
 
 func TestGetOracleTypeRejectsEmptySourceWhenMetadataFallbackFails(t *testing.T) {
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
-		{queryContains: "DBMS_XMLGEN.CONVERT", args: []driver.Value{"APP", "EMPTY_T", "TYPE"}, rows: [][]driver.Value{{nil}}},
+		{queryContains: "SELECT TEXT", args: []driver.Value{"APP", "EMPTY_T", "TYPE"}},
 		{queryContains: "DBMS_METADATA.GET_DDL(:1, :2, :3)", args: []driver.Value{"TYPE", "EMPTY_T", "APP"}, err: errors.New("metadata unavailable")},
 	})
 	s := newServer()
@@ -2848,8 +2847,7 @@ func TestGetOracleTypeBodyFallsBackAfterDictionaryErrorsWithExactPaddedIdentity(
 	const sourceErr = "dictionary denied"
 	const ddl = `CREATE TYPE BODY " Mixed Owner " . " Mixed Body " AS END;`
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
-		{queryContains: "DBMS_XMLGEN.CONVERT", args: []driver.Value{owner, name, "TYPE BODY"}, err: errors.New(sourceErr)},
-		{queryContains: "SELECT TEXT", args: []driver.Value{owner, name, "TYPE BODY"}, err: errors.New("line view denied")},
+		{queryContains: "SELECT TEXT", args: []driver.Value{owner, name, "TYPE BODY"}, err: errors.New(sourceErr)},
 		{queryContains: "DBMS_METADATA.GET_DDL(:1, :2, :3)", args: []driver.Value{"TYPE_BODY", name, owner}, rows: [][]driver.Value{{ddl}}},
 	})
 	s := newServer()
@@ -2871,7 +2869,6 @@ func TestGetOracleTypeFallsBackAfterDictionaryErrorsWithExactPaddedIdentity(t *t
 	const name = " Mixed Type "
 	const ddl = `CREATE TYPE " Mixed Owner " . " Mixed Type " AS OBJECT ( VALUE NUMBER )`
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
-		{queryContains: "DBMS_XMLGEN.CONVERT", args: []driver.Value{owner, name, "TYPE"}, err: errors.New("ALL_SOURCE denied")},
 		{queryContains: "SELECT TEXT", args: []driver.Value{owner, name, "TYPE"}, err: errors.New("ALL_SOURCE lines denied")},
 		{queryContains: "DBMS_METADATA.GET_DDL(:1, :2, :3)", args: []driver.Value{"TYPE", name, owner}, rows: [][]driver.Value{{ddl}}},
 	})
@@ -4039,13 +4036,19 @@ func TestGetObjectSourcePropagatesMaterializedViewMetadataError(t *testing.T) {
 	}
 }
 
-func TestGetObjectSourceAggregatesProcedureSourceInOracle(t *testing.T) {
+func TestGetObjectSourceReadsProcedureSourceInOracle(t *testing.T) {
 	const source = "PROCEDURE DBX_LARGE_SOURCE AS\nBEGIN\n  -- preserve <xml> & special characters\n  NULL;\nEND;"
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
 		{
-			queryContains: "DBMS_XMLGEN.CONVERT",
+			queryContains: "SELECT TEXT",
 			args:          []driver.Value{"DBX_TEST", "DBX_LARGE_SOURCE", "PROCEDURE"},
-			rows:          [][]driver.Value{{source}},
+			rows: [][]driver.Value{
+				{"PROCEDURE DBX_LARGE_SOURCE AS\n"},
+				{"BEGIN\n"},
+				{"  -- preserve <xml> & special characters\n"},
+				{"  NULL;\n"},
+				{"END;"},
+			},
 		},
 	})
 	s := newServer()
@@ -4070,7 +4073,7 @@ func TestStrictPackageSourceReportsDictionaryOriginAndUsesExactDictionaryKind(t 
 				dictionaryKind := strings.ReplaceAll(kind, "_", " ")
 				source := dictionaryKind + " \"Pkg.With.Dot\" AS END;"
 				db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{{
-					queryContains: "DBMS_XMLGEN.CONVERT",
+					queryContains: "SELECT TEXT",
 					args:          []driver.Value{"DBX_TEST", "Pkg.With.Dot", dictionaryKind},
 					rows:          [][]driver.Value{{source}},
 				}})
@@ -4096,12 +4099,11 @@ func TestStrictPackageSourceReportsDictionaryOriginAndUsesExactDictionaryKind(t 
 	}
 }
 
-func TestGetObjectSourceReturnsEmptyWhenAggregatedSourceIsNull(t *testing.T) {
+func TestGetObjectSourceReturnsEmptyWhenSourceIsMissing(t *testing.T) {
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
 		{
-			queryContains: "DBMS_XMLGEN.CONVERT",
+			queryContains: "SELECT TEXT",
 			args:          []driver.Value{"DBX_TEST", "MISSING_PROC", "PROCEDURE"},
-			rows:          [][]driver.Value{{nil}},
 		},
 	})
 	s := newServer()
@@ -4119,22 +4121,12 @@ func TestGetObjectSourceReturnsEmptyWhenAggregatedSourceIsNull(t *testing.T) {
 	}
 }
 
-func TestGetObjectSourceFallsBackWhenOracleAggregationDropsWhitespace(t *testing.T) {
-	// XMLAGG discards text nodes that are only whitespace, so a blank line inside a
-	// large body disappears from the aggregate without any SQL error. The dictionary's
-	// SUM(LENGTH4(TEXT)) still counts it, and that difference must send the read back
-	// through the row-by-row path instead of returning a shortened definition.
+func TestGetObjectSourcePreservesBlankSourceLines(t *testing.T) {
 	const firstLine = "PROCEDURE DBX_SOURCE_BLANK AS\n"
 	const blankLine = "\n"
 	const lastLine = "BEGIN NULL; END;"
 	const full = firstLine + blankLine + lastLine
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
-		{
-			queryContains: "DBMS_XMLGEN.CONVERT",
-			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_BLANK", "PROCEDURE"},
-			columns:       []string{"SOURCE", "SOURCE_CHARS"},
-			rows:          [][]driver.Value{{firstLine + lastLine, int64(utf8.RuneCountInString(full))}},
-		},
 		{
 			queryContains: "SELECT TEXT",
 			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_BLANK", "PROCEDURE"},
@@ -4150,39 +4142,6 @@ func TestGetObjectSourceFallsBackWhenOracleAggregationDropsWhitespace(t *testing
 	}
 	if result["source"] != full {
 		t.Fatalf("blank line was not restored: %q", result["source"])
-	}
-	if scripted.next != len(scripted.steps) {
-		t.Fatalf("expected %d queries, got %d", len(scripted.steps), scripted.next)
-	}
-}
-
-func TestGetObjectSourceFallsBackWhenAggregateIsNullButDictionaryHasCharacters(t *testing.T) {
-	// An aggregate that comes back NULL while SUM(LENGTH4(TEXT)) still reports
-	// characters means the whole body was lost in the XML path. Returning NULL
-	// would surface an existing object as missing, so it has to fall back.
-	const source = "PROCEDURE DBX_SOURCE_NULL AS\nBEGIN NULL; END;"
-	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
-		{
-			queryContains: "DBMS_XMLGEN.CONVERT",
-			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_NULL", "PROCEDURE"},
-			columns:       []string{"SOURCE", "SOURCE_CHARS"},
-			rows:          [][]driver.Value{{nil, int64(utf8.RuneCountInString(source))}},
-		},
-		{
-			queryContains: "SELECT TEXT",
-			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_NULL", "PROCEDURE"},
-			rows:          [][]driver.Value{{source}},
-		},
-	})
-	s := newServer()
-	s.db = db
-
-	result, err := s.getObjectSource("DBX_TEST", "DBX_SOURCE_NULL", "PROCEDURE")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result["source"] != source {
-		t.Fatalf("source was not recovered from the row path: %q", result["source"])
 	}
 	if scripted.next != len(scripted.steps) {
 		t.Fatalf("expected %d queries, got %d", len(scripted.steps), scripted.next)
@@ -4212,61 +4171,6 @@ func TestLoadObjectSourceTextRowsSkipsNullLines(t *testing.T) {
 	}
 	if want := "PROCEDURE DBX_SOURCE_ROW_NULL AS\nBEGIN NULL; END;"; source != want {
 		t.Fatalf("NULL row was not skipped: %q", source)
-	}
-}
-
-func TestGetObjectSourceKeepsAggregateWhenCharacterCountsAgree(t *testing.T) {
-	const source = "PROCEDURE DBX_SOURCE_EXACT AS\nBEGIN NULL; END;"
-	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
-		{
-			queryContains: "DBMS_XMLGEN.CONVERT",
-			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_EXACT", "PROCEDURE"},
-			columns:       []string{"SOURCE", "SOURCE_CHARS"},
-			rows:          [][]driver.Value{{source, int64(utf8.RuneCountInString(source))}},
-		},
-	})
-	s := newServer()
-	s.db = db
-
-	result, err := s.getObjectSource("DBX_TEST", "DBX_SOURCE_EXACT", "PROCEDURE")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result["source"] != source {
-		t.Fatalf("unexpected aggregated source: %#v", result)
-	}
-	if scripted.next != 1 {
-		t.Fatalf("matching counts must not trigger the row fallback; got %d queries", scripted.next)
-	}
-}
-
-func TestGetObjectSourceFallsBackWhenOracleAggregationFails(t *testing.T) {
-	const firstLine = "PROCEDURE DBX_SOURCE_FALLBACK AS\n"
-	const secondLine = "BEGIN NULL; END;"
-	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
-		{
-			queryContains: "DBMS_XMLGEN.CONVERT",
-			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_FALLBACK", "PROCEDURE"},
-			err:           errors.New("ORA-19011: Character string buffer too small"),
-		},
-		{
-			queryContains: "SELECT TEXT",
-			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_FALLBACK", "PROCEDURE"},
-			rows:          [][]driver.Value{{firstLine}, {secondLine}},
-		},
-	})
-	s := newServer()
-	s.db = db
-
-	result, err := s.getObjectSource("DBX_TEST", "DBX_SOURCE_FALLBACK", "PROCEDURE")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result["source"] != firstLine+secondLine {
-		t.Fatalf("unexpected fallback procedure source: %#v", result)
-	}
-	if scripted.next != len(scripted.steps) {
-		t.Fatalf("expected %d queries, got %d", len(scripted.steps), scripted.next)
 	}
 }
 
@@ -4447,30 +4351,9 @@ func (c *oracleViewSourceConn) QueryContext(
 	if len(columns) == 0 {
 		columns = []string{"SOURCE"}
 	}
-	rows := step.rows
-	if strings.Contains(query, "DBMS_XMLGEN.CONVERT") && len(columns) == 1 {
-		// The aggregate reader also asks for the dictionary's own character count so
-		// it can detect XML whitespace loss. Scripted sources are trusted by default;
-		// a step that wants the mismatch path declares SOURCE_CHARS itself.
-		columns = []string{"SOURCE", "SOURCE_CHARS"}
-		rows = make([][]driver.Value, len(step.rows))
-		for index, row := range step.rows {
-			expanded := append([]driver.Value{}, row...)
-			if len(expanded) == 0 {
-				rows[index] = expanded
-				continue
-			}
-			if text, ok := expanded[0].(string); ok {
-				expanded = append(expanded, int64(utf8.RuneCountInString(text)))
-			} else {
-				expanded = append(expanded, nil)
-			}
-			rows[index] = expanded
-		}
-	}
 	return &oracleViewSourceRows{
 		columns:          columns,
-		values:           rows,
+		values:           step.rows,
 		nextErr:          step.nextErr,
 		nextPanicText:    step.nextPanicText,
 		columnsPanicText: step.columnsPanicText,

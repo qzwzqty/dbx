@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	_ "github.com/sijms/go-ora/v2"
 	go_ora "github.com/sijms/go-ora/v2"
@@ -4058,54 +4057,15 @@ func (s *server) getMetadataObjectSource(schema, name, objectType string) (map[s
 	return nil, lastErr
 }
 
-func (s *server) loadObjectSourceText(schema, name, objectType string) (string, bool, error) {
-	source, found, err := s.loadAggregatedObjectSourceText(schema, name, objectType)
-	if err == nil {
-		return source, found, nil
-	}
-	return s.loadObjectSourceTextRows(schema, name, objectType)
-}
-
-// loadAggregatedObjectSourceText reads the whole source in one round trip.
+// loadObjectSourceText reads a unit's source one ALL_SOURCE row per line.
 //
-// XMLAGG is fast but not faithful: XML whitespace handling drops text nodes that
-// hold only whitespace, so an ALL_SOURCE row whose TEXT is a bare newline (a blank
-// line inside the body) can disappear from the aggregate. The loss is silent and
-// proportional to the source, and a lost blank line changes the stored definition
-// that strict routine readback compares against. The dictionary's own character
-// count travels with the aggregate so the caller can fall back to the row-by-row
-// read instead of returning a shorter source.
-func (s *server) loadAggregatedObjectSourceText(schema, name, objectType string) (string, bool, error) {
-	rows, err := s.queryRows(`
-SELECT DBMS_XMLGEN.CONVERT(
-  XMLAGG(XMLELEMENT(E, TEXT) ORDER BY LINE).EXTRACT('//text()').GETCLOBVAL(),
-  1
-) AS SOURCE, SUM(LENGTH4(TEXT)) AS SOURCE_CHARS
-FROM ALL_SOURCE
-WHERE OWNER = :1 AND NAME = :2 AND TYPE = :3`, []any{schema, name, objectType})
-	if err != nil {
-		return "", false, err
-	}
-	defer s.closeRows(rows)
-	if !rows.Next() {
-		return "", false, rows.Err()
-	}
-	var source sql.NullString
-	var expectedChars sql.NullInt64
-	if err := rows.Scan(&source, &expectedChars); err != nil {
-		return "", false, err
-	}
-	if err := rows.Err(); err != nil {
-		return "", false, err
-	}
-	// The dictionary count is the only independent measure of the source, so a
-	// count that cannot be reconciled with the aggregate — including an aggregate
-	// that came back NULL while the dictionary still reports characters — must
-	// fall back. Returning NULL instead would surface a real object as missing.
-	if expectedChars.Valid && expectedChars.Int64 > 0 && (!source.Valid || int64(utf8.RuneCountInString(source.String)) != expectedChars.Int64) {
-		return "", false, errors.New("aggregated object source lost characters; reading it line by line")
-	}
-	return source.String, source.Valid, nil
+// Do not aggregate in SQL with XMLAGG + DBMS_XMLGEN.CONVERT: on large AL32UTF8
+// sources that CONVERT can replace multi-byte characters with U+FFFD while
+// keeping the character count unchanged (Oracle bug 2210588.1), and XML
+// whitespace handling silently drops blank lines. Reading rows keeps every
+// character and blank line intact.
+func (s *server) loadObjectSourceText(schema, name, objectType string) (string, bool, error) {
+	return s.loadObjectSourceTextRows(schema, name, objectType)
 }
 
 func (s *server) loadObjectSourceTextRows(schema, name, objectType string) (string, bool, error) {

@@ -82,7 +82,7 @@ func TestExactTriggerSourceRPCReadsInvalidErrorsAndRetainsLongSource(t *testing.
 	definition := "TRIGGER \" Trigger \" INSTEAD OF INSERT ON \" Parent Owner \".\" View \"\nBEGIN /* " + strings.Repeat("中文😀", 12_000) + " */ NULL; END;"
 	db, _ := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
 		exactTriggerStep(owner, name, "42"),
-		{queryContains: "XMLAGG", args: []driver.Value{owner, name, "TRIGGER"}, rows: [][]driver.Value{{definition}}},
+		{queryContains: "SELECT TEXT", args: []driver.Value{owner, name, "TRIGGER"}, rows: [][]driver.Value{{definition}}},
 		{queryContains: "FROM ALL_ERRORS", args: []driver.Value{owner, name}, columns: []string{"SEQUENCE", "LINE", "POSITION", "TEXT", "ATTRIBUTE"}, rows: [][]driver.Value{{int64(1), int64(4), int64(7), "Missing procedure", "ERROR"}}},
 		exactTriggerStep(owner, name, "42"),
 	})
@@ -117,7 +117,7 @@ func TestExactTriggerListAndSourceUseTheSameStatement(t *testing.T) {
 				{queryContains: "t.TABLE_OWNER=:1 AND t.TABLE_NAME=:2", args: []driver.Value{" Parent Owner ", " View "},
 					columns: append(append([]string{}, exactTriggerColumns...), "LINE", "TEXT"), rows: [][]driver.Value{row}},
 				before,
-				{queryContains: "XMLAGG", args: []driver.Value{owner, name, "TRIGGER"}, rows: [][]driver.Value{{definition}}},
+				{queryContains: "SELECT TEXT", args: []driver.Value{owner, name, "TRIGGER"}, rows: [][]driver.Value{{definition}}},
 				{queryContains: "FROM ALL_ERRORS", args: []driver.Value{owner, name}},
 				after,
 			})
@@ -156,7 +156,6 @@ func TestExactTriggerSourceKeepsGetDDLFallbackWithoutInventingAListStatement(t *
 	definition := "CREATE TRIGGER \" Trigger \" INSTEAD OF INSERT ON \" Parent Owner \".\" View \" BEGIN NULL; END;"
 	db, _ := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
 		exactTriggerStep(owner, name, "42"),
-		{queryContains: "XMLAGG", args: []driver.Value{owner, name, "TRIGGER"}, err: errors.New("ORA-01031")},
 		{queryContains: "SELECT TEXT", args: []driver.Value{owner, name, "TRIGGER"}, err: errors.New("ORA-01031")},
 		{queryContains: "DBMS_METADATA.GET_DDL", args: []driver.Value{"TRIGGER", name, owner}, rows: [][]driver.Value{{definition}}},
 		{queryContains: "FROM ALL_ERRORS", args: []driver.Value{owner, name}},
@@ -178,7 +177,7 @@ func TestExactTriggerSourceRejectsConcurrentReplacementAndDoesNotHideErrorReadFa
 	owner, name := " Owner ", " Trigger "
 	db, _ := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
 		exactTriggerStep(owner, name, "42"),
-		{queryContains: "XMLAGG", args: []driver.Value{owner, name, "TRIGGER"}, rows: [][]driver.Value{{"TRIGGER draft"}}},
+		{queryContains: "SELECT TEXT", args: []driver.Value{owner, name, "TRIGGER"}, rows: [][]driver.Value{{"TRIGGER draft"}}},
 		{queryContains: "FROM ALL_ERRORS", args: []driver.Value{owner, name}, err: errors.New("ORA-01031: insufficient privileges")},
 		exactTriggerStep(owner, name, "43"),
 	})
@@ -204,7 +203,7 @@ func TestExactTriggerSourceKeepsNonTableScopeAndNoFakeParent(t *testing.T) {
 		step.rows[0][6], step.rows[0][7] = nil, "SCHEMA"
 	}
 	db, _ := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{before,
-		{queryContains: "XMLAGG", args: []driver.Value{owner, name, "TRIGGER"}, rows: [][]driver.Value{{"TRIGGER \" Trigger \" AFTER CREATE ON \" Parent Owner \".SCHEMA BEGIN NULL; END;"}}},
+		{queryContains: "SELECT TEXT", args: []driver.Value{owner, name, "TRIGGER"}, rows: [][]driver.Value{{"TRIGGER \" Trigger \" AFTER CREATE ON \" Parent Owner \".SCHEMA BEGIN NULL; END;"}}},
 		{queryContains: "FROM ALL_ERRORS", args: []driver.Value{owner, name}}, after})
 	s := newServer()
 	s.db = db
@@ -237,7 +236,6 @@ func TestExactTriggerSourceDoesNotPromoteAPartialReadToACompleteDefinition(t *te
 	owner, name := " Owner ", " Trigger "
 	db, _ := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
 		exactTriggerStep(owner, name, "42"),
-		{queryContains: "XMLAGG", args: []driver.Value{owner, name, "TRIGGER"}, err: errors.New("aggregate unavailable")},
 		{queryContains: "SELECT TEXT", args: []driver.Value{owner, name, "TRIGGER"}, rows: [][]driver.Value{{"TRIGGER partial"}}, nextError: errors.New("source stream ended early")},
 		{queryContains: "DBMS_METADATA.GET_DDL", args: []driver.Value{"TRIGGER", name, owner}, err: errors.New("metadata unavailable")},
 		{queryContains: "FROM ALL_ERRORS", args: []driver.Value{owner, name}},
