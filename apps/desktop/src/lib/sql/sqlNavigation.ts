@@ -474,6 +474,20 @@ export function extractIdentifierAt(doc: string, pos: number, dialectId = "gener
 }
 
 /**
+ * Oracle's `(+)` outer-join operator: a parenthesized plus that follows a column
+ * reference (`zb1.matnr(+)`). It must not be mistaken for a routine-call argument list.
+ */
+export function isSqlOuterJoinOperatorAt(doc: string, openIndex: number): boolean {
+  if (doc[openIndex] !== "(") return false;
+  let index = openIndex + 1;
+  while (index < doc.length && /\s/.test(doc[index] ?? "")) index += 1;
+  if (doc[index] !== "+") return false;
+  index += 1;
+  while (index < doc.length && /\s/.test(doc[index] ?? "")) index += 1;
+  return doc[index] === ")";
+}
+
+/**
  * True when the identifier at `pos` is immediately followed by `(` (after optional whitespace).
  * Not sufficient alone for routine navigation — also see {@link isSqlRelationColumnListContext}.
  */
@@ -482,7 +496,7 @@ export function isSqlCallSiteIdentifierAt(doc: string, pos: number, dialectId = 
   if (!located) return false;
   let cursor = located.end;
   while (cursor < doc.length && /\s/.test(doc[cursor] ?? "")) cursor += 1;
-  return doc[cursor] === "(";
+  return doc[cursor] === "(" && !isSqlOuterJoinOperatorAt(doc, cursor);
 }
 
 /**
@@ -512,7 +526,7 @@ export function isSqlRoutineCallNavigationCandidate(doc: string, pos: number, di
   if (!located) return false;
   let cursor = located.end;
   while (cursor < doc.length && /\s/.test(doc[cursor] ?? "")) cursor += 1;
-  if (doc[cursor] !== "(") return false;
+  if (doc[cursor] !== "(" || isSqlOuterJoinOperatorAt(doc, cursor)) return false;
   return !isSqlRelationColumnListContext(doc.slice(0, located.start));
 }
 
@@ -530,7 +544,7 @@ export function resolveSqlObjectNavigationIdentity(doc: string, pos: number, dia
 
   let cursor = located.end;
   while (cursor < doc.length && /\s/.test(doc[cursor] ?? "")) cursor += 1;
-  const followedByParen = doc[cursor] === "(";
+  const followedByParen = doc[cursor] === "(" && !isSqlOuterJoinOperatorAt(doc, cursor);
   const relationColumnList = followedByParen && isSqlRelationColumnListContext(doc.slice(0, located.start));
 
   let role: SqlObjectNavigationRole = "unknown";

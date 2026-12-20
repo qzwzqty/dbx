@@ -1,5 +1,5 @@
 import { sqlSemanticDialectFor, type SqlSemanticDialectAdapter } from "@/lib/sql/semantic/dialect";
-import { findActiveSqlStatementSpan, isSuppressedSqlSemanticContext, tokenIsIdentifier, tokenizeSqlSemantic, unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
+import { findActiveSqlStatementSpan, isOuterJoinOperatorParen, isSuppressedSqlSemanticContext, tokenIsIdentifier, tokenizeSqlSemantic, unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
 import { resolveSqlStatementWindow } from "@/lib/sql/sqlStatementWindow";
 import type {
   SqlSemanticBuildOptions,
@@ -445,7 +445,9 @@ function collectStatementAliasSpans(stmtTokens: readonly SqlSemanticToken[], dia
     const column = stmtTokens[index + 2];
     if (!tokenIsIdentifier(qualifier) || dot?.text !== "." || !column || (column.text !== "*" && !tokenIsIdentifier(column))) continue;
     // Do not mistake schema.table.column or a qualified function call for alias.column.
-    if (stmtTokens[index - 1]?.text === "." || stmtTokens[index + 3]?.text === "." || stmtTokens[index + 3]?.text === "(") continue;
+    // Oracle's `(+)` outer-join marker is not a call parenthesis.
+    const afterColumn = stmtTokens[index + 3];
+    if (stmtTokens[index - 1]?.text === "." || afterColumn?.text === "." || (afterColumn?.text === "(" && !isOuterJoinOperatorParen(stmtTokens, index + 3))) continue;
     if (sourceTokenStarts.has(qualifier.span.start)) continue;
 
     let block: SemanticHighlightAliasBlock | undefined;

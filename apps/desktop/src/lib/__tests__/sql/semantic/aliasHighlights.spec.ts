@@ -60,6 +60,17 @@ describe("sqlAliasHighlightGroups", () => {
     expect(groups).toEqual([]);
   });
 
+  it("treats Oracle (+) outer-join columns as alias references", () => {
+    const sql = "SELECT * FROM orders o, docs d WHERE o.id = d.order_id(+) AND d.matnr = o.matnr";
+    const groups = groupByDeclaration(sql, sqlAliasHighlightGroups(sql, { databaseType: "oracle" }));
+
+    expect(spanTexts(sql, groups.get("d")!.references)).toEqual(["d.order_id", "d.matnr"]);
+    expect(spanTexts(sql, groups.get("o")!.references)).toEqual(["o.id", "o.matnr"]);
+    // A qualified call is still not an alias reference.
+    const call = "SELECT d.calc(x) FROM docs d";
+    expect(groupByDeclaration(call, sqlAliasHighlightGroups(call, { databaseType: "oracle" })).get("d")!.references).toEqual([]);
+  });
+
   it("resolves inner alias references to the shadowing subquery block", () => {
     const sql = "SELECT * FROM users u WHERE u.id IN (SELECT ur.role FROM user_roles ur)";
     const groups = sqlAliasHighlightGroups(sql);

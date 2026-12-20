@@ -701,6 +701,20 @@ describe("sqlSemanticHighlightSpans (#16599)", () => {
     ]);
   });
 
+  it("highlights Oracle (+) outer-join alias qualifiers as aliases", () => {
+    const sql = "SELECT * FROM orders o, docs d WHERE o.id = d.order_id(+) AND d.matnr = o.matnr";
+    expect(highlightPairs(sql, { databaseType: "oracle" })).toEqual([
+      ["table", "orders"],
+      ["alias", "o"],
+      ["table", "docs"],
+      ["alias", "d"],
+      ["alias", "o"],
+      ["alias", "d"],
+      ["alias", "d"],
+      ["alias", "o"],
+    ]);
+  });
+
   it("keeps schema and alias highlighting linear on a 24,000-line Oracle select list", () => {
     const sql = `SELECT\n${Array.from({ length: 23_997 }, (_, index) => `  t.col_${index} AS alias_${index},`).join("\n")}\n  t.final_col\nFROM app.huge_table t`;
     const startedAt = performance.now();

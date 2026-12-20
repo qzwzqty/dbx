@@ -1,6 +1,6 @@
 import { sqlSemanticDialectFor } from "@/lib/sql/semantic/dialect";
 import { sqlSemanticQueryBlockSources, type SqlSemanticGroupedSourceScope } from "@/lib/sql/semantic/model";
-import { tokenizeSqlSemantic, tokenIsIdentifier, unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
+import { isOuterJoinOperatorParen, tokenizeSqlSemantic, tokenIsIdentifier, unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
 import type { SqlSemanticBuildOptions, SqlSemanticSpan, SqlSemanticToken } from "@/lib/sql/semantic/types";
 
 export interface SqlAliasHighlightGroup {
@@ -118,7 +118,9 @@ export function sqlAliasHighlightGroups(sql: string, options: SqlSemanticBuildOp
     const column = tokens[index + 2];
     if (!tokenIsIdentifier(qualifier) || tokens[index + 1].text !== "." || (column.text !== "*" && !tokenIsIdentifier(column))) continue;
     // Do not mistake schema.table.column or a qualified function call for alias.column.
-    if (tokens[index - 1]?.text === "." || tokens[index + 3]?.text === "." || tokens[index + 3]?.text === "(") continue;
+    // Oracle's `(+)` outer-join marker is not a call parenthesis.
+    const afterColumn = tokens[index + 3];
+    if (tokens[index - 1]?.text === "." || afterColumn?.text === "." || (afterColumn?.text === "(" && !isOuterJoinOperatorParen(tokens, index + 3))) continue;
     const block = lastBlock(blocks, (candidate) => candidate.start <= index && index < candidate.end);
     if (!block || block.sources.some((span) => span.start <= qualifier.span.start && column.span.end <= span.end)) continue;
     const key = nameOf(qualifier);
