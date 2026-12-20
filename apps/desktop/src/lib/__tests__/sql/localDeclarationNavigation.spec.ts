@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveLocalDeclarationNavigation } from "@/lib/sql/localDeclarationNavigation";
+import { resolveLocalDeclarationNavigation, resolveLocalRowFieldReference } from "@/lib/sql/localDeclarationNavigation";
 import { resolveSqlObjectNavigationIdentity } from "@/lib/sql/sqlNavigation";
 
 const PACKAGE_BODY = `CREATE OR REPLACE PACKAGE BODY HWFK.PKG_UTIL AS
@@ -164,6 +164,34 @@ END;`;
     expect(resolveAtOrNull(source, "lr_row.attribute1", 0, "oracle", 8)).toBeNull();
     // Clicking the attribute word after `%` is never a local declaration.
     expect(resolveAtOrNull(source, "%ROWTYPE", 0, "oracle", 3)).toBeNull();
+  });
+
+  it("resolves a field click on a %ROWTYPE record to the table and column it mirrors", () => {
+    const source = `CREATE PACKAGE BODY P AS
+  FUNCTION F RETURN NUMBER IS
+    lr_barcode_item_row tc_sql_item%rowtype;
+    lr_row             hmcs.hme_work_order_b%ROWTYPE;
+  BEGIN
+    lr_barcode_item_row.enable_flag := 'Y';
+    lr_row.work_order_status := 'A';
+    RETURN 0;
+  END;
+END;`;
+    const resolveField = (needle: string, offset: number) => {
+      const position = source.indexOf(needle) + offset;
+      const identity = resolveSqlObjectNavigationIdentity(source, position, "oracle")!;
+      return resolveLocalRowFieldReference({ source, position, identity, dialectId: "oracle" });
+    };
+    const field = resolveField("lr_barcode_item_row.enable_flag", 22);
+    expect(field?.rowType).toEqual({ table: "tc_sql_item", tableQuoted: false });
+    expect(field?.field).toEqual({ name: "enable_flag", quoted: false });
+    expect(field?.record.name).toBe("lr_barcode_item_row");
+
+    const qualified = resolveField("lr_row.work_order_status", 8);
+    expect(qualified?.rowType).toEqual({ table: "hme_work_order_b", tableQuoted: false, schema: "hmcs", schemaQuoted: false });
+
+    // The record name itself is not a field reference.
+    expect(resolveField("lr_row.work_order_status", 2)).toBeNull();
   });
 
   it("handles CASE expressions inside declarations and bodies", () => {

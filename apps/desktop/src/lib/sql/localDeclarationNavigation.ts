@@ -10,14 +10,14 @@
  */
 
 import type { SqlObjectNavigationIdentity } from "@/lib/sql/sqlNavigation";
-import { findLocalDeclaration, type LocalDeclarationNavigation, type LocalScope } from "@/lib/sql/localDeclarationModel";
+import { findLocalDeclaration, type LocalDeclarationNavigation, type LocalRowFieldReference, type LocalScope } from "@/lib/sql/localDeclarationModel";
 import { isOracleAttributeReferenceAt, parseOracleLocalDeclarations } from "@/lib/sql/oracleLocalDeclarations";
 import { parseMysqlLocalDeclarations } from "@/lib/sql/mysqlLocalDeclarations";
 import { parseSqlServerLocalDeclarations } from "@/lib/sql/sqlServerLocalDeclarations";
 import { parsePostgresLocalDeclarations } from "@/lib/sql/postgresLocalDeclarations";
 import { parseDb2LocalDeclarations } from "@/lib/sql/db2LocalDeclarations";
 
-export type { LocalDeclaration, LocalDeclarationKind, LocalDeclarationNavigation } from "@/lib/sql/localDeclarationModel";
+export type { LocalDeclaration, LocalDeclarationKind, LocalDeclarationNavigation, LocalRowFieldReference, LocalRowTypeReference } from "@/lib/sql/localDeclarationModel";
 
 const cache = new Map<string, LocalScope[]>();
 const MAX_CACHE_ENTRIES = 6;
@@ -89,4 +89,30 @@ export function resolveLocalDeclarationNavigation(options: { source: string; pos
 
   const scopes = cachedScopes(localDialectId, source);
   return findLocalDeclaration(scopes, position, reference, localDialectId);
+}
+
+/**
+ * Resolve a field click on an Oracle `%ROWTYPE` record (`lr_row.enable_flag`) to the table
+ * whose columns the record mirrors, so the caller can open that column's metadata panel.
+ * Returns null when the base identifier is not a `%ROWTYPE` record or the click is on the
+ * record name itself.
+ */
+export function resolveLocalRowFieldReference(options: { source: string; position: number; identity: SqlObjectNavigationIdentity; dialectId: string }): LocalRowFieldReference | null {
+  const { source, position, identity, dialectId } = options;
+  if (dialectId !== "oracle") return null;
+  if (identity.parts.length !== 2) return null;
+  const [recordPart, fieldPart] = identity.parts;
+  if (!recordPart || !fieldPart) return null;
+  const recordEnd = identity.start + (recordPart.quoted ? recordPart.value.length + 2 : recordPart.value.length);
+  // The click must be on the field part, not on the record name.
+  if (position < recordEnd + 1) return null;
+
+  const scopes = cachedScopes("oracle", source);
+  const navigation = findLocalDeclaration(scopes, position, { name: recordPart.value, quoted: recordPart.quoted }, "oracle");
+  if (!navigation?.declaration.rowType) return null;
+  return {
+    record: navigation.declaration,
+    rowType: navigation.declaration.rowType,
+    field: { name: fieldPart.value, quoted: fieldPart.quoted },
+  };
 }

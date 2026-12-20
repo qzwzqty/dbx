@@ -6,7 +6,7 @@ import { effectiveDatabaseTypeForConnection, objectListSchemaForConnection } fro
 import { findCteColumnResolution, findCteReferenceAt } from "@/lib/sql/semantic/cteNavigation";
 import { resolveOraclePackageMemberNavigation, resolveOraclePackageMemberFromSource } from "@/lib/sql/oraclePackageMemberNavigation";
 import { parseOracleTypeReferenceAt } from "@/lib/sql/oracleTypeReferenceNavigation";
-import { resolveLocalDeclarationNavigation } from "@/lib/sql/localDeclarationNavigation";
+import { resolveLocalDeclarationNavigation, resolveLocalRowFieldReference } from "@/lib/sql/localDeclarationNavigation";
 import { MAX_ALIAS_HIGHLIGHT_SQL_LENGTH, sqlAliasHighlightGroups } from "@/lib/sql/semantic/aliasHighlights";
 import { resolveSqlStatementWindow } from "@/lib/sql/sqlStatementWindow";
 import { extractIdentifierDetailsAt, isSqlKeyword, matchSqlObject, matchTable, resolveSqlObjectNavigationIdentity, sqlObjectNavigationTarget, sqlObjectNavigationTargetFromIdentity, sqlObjectNavigationTypeFromCompletionObjectType, type SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
@@ -243,6 +243,23 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         if (localDeclarationNavigation) {
           const { start, end } = localDeclarationNavigation.nameSpan;
           if (view.value === currentView && currentView.state.doc === clickedDocument) jumpToSqlRange({ from: start, to: end }, { from: start, to: end });
+          return;
+        }
+
+        // 0a-1. Oracle `%ROWTYPE` record field (`lr_row.enable_flag`): the record mirrors a
+        //       table's columns, so a click on a field opens that column's metadata panel.
+        //       The record itself resolves to its declaration in 0a above.
+        const rowField = resolveLocalRowFieldReference({ source: doc, position: pos, identity, dialectId });
+        if (rowField) {
+          const tableName = rowField.rowType.tableQuoted ? rowField.rowType.table : rowField.rowType.table.toUpperCase();
+          const schema = rowField.rowType.schema ? dictionaryName(rowField.rowType.schema, rowField.rowType.schemaQuoted) : preferredTableSchema;
+          emit("clickColumn", [
+            {
+              name: dictionaryName(rowField.field.name, rowField.field.quoted),
+              table: tableName,
+              schema,
+            },
+          ]);
           return;
         }
 
