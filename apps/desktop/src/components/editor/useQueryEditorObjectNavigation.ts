@@ -4,6 +4,7 @@ import { resolveSqlDialectId, sqlSemanticDialectFor } from "@/lib/sql/semantic/d
 import { effectiveDatabaseTypeForConnection, objectListSchemaForConnection } from "@/lib/database/jdbcDialect";
 import { findCteColumnResolution, findCteReferenceAt } from "@/lib/sql/semantic/cteNavigation";
 import { resolveOraclePackageMemberNavigation } from "@/lib/sql/oraclePackageMemberNavigation";
+import { resolveLocalDeclarationNavigation } from "@/lib/sql/localDeclarationNavigation";
 import { MAX_ALIAS_HIGHLIGHT_SQL_LENGTH, sqlAliasHighlightGroups } from "@/lib/sql/semantic/aliasHighlights";
 import { resolveSqlStatementWindow } from "@/lib/sql/sqlStatementWindow";
 import { extractIdentifierDetailsAt, isSqlKeyword, matchSqlObject, matchTable, resolveSqlObjectNavigationIdentity, sqlObjectNavigationTarget, sqlObjectNavigationTargetFromIdentity, sqlObjectNavigationTypeFromCompletionObjectType, type SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
@@ -226,6 +227,16 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           } catch (error) {
             console.warn("[DBX] CTE ctrl+click resolution failed:", error);
           }
+        }
+
+        // 0a. Oracle PL/SQL local declarations (parameters, variables, cursors, exceptions):
+        //     a local name shadows package members and table/column metadata, so resolve it
+        //     inside the current document before asking the package or the dictionary.
+        const localDeclarationNavigation = resolveLocalDeclarationNavigation({ source: doc, position: pos, identity, dialectId });
+        if (localDeclarationNavigation) {
+          const { start, end } = localDeclarationNavigation.nameSpan;
+          if (view.value === currentView && currentView.state.doc === clickedDocument) jumpToSqlRange({ from: start, to: end }, { from: start, to: end });
+          return;
         }
 
         // 0b. Oracle 包源码：包里的名字先问这个包自己。包头的 `PROCEDURE X(...);` 是声明、
