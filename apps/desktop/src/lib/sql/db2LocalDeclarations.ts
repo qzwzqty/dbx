@@ -7,7 +7,7 @@
 
 import type { SqlSemanticToken } from "@/lib/sql/semantic/types";
 import { tokenIsIdentifier, tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
-import { identifierDeclaration, type LocalDeclaration, type LocalDeclarationKind, type LocalScope } from "@/lib/sql/localDeclarationModel";
+import { identifierDeclaration, normalizeLocalName, readTableReference, type LocalDeclaration, type LocalDeclarationKind, type LocalScope } from "@/lib/sql/localDeclarationModel";
 
 type ScopeKind = "script" | "routine" | "block" | "loop" | "case";
 
@@ -144,9 +144,37 @@ function parseDeclareStatement(tokens: readonly SqlSemanticToken[], declareIndex
   if (typeWord === "cursor") kind = "cursor";
   else if (typeWord === "condition") kind = "exception";
   if (names.length > 0 && (kind === "variable" || names.length === 1)) {
-    for (const name of names) scope.declarations.push(identifierDeclaration(name, kind));
+    // `DECLARE rec ANCHOR ROW OF table;` / `ANCHOR DATA TYPE TO ROW OF table`.
+    const rowType = kind === "variable" ? readDb2AnchorRow(tokens, index, scope) : undefined;
+    for (const name of names) {
+      const declaration = identifierDeclaration(name, kind);
+      if (rowType) declaration.rowType = rowType;
+      scope.declarations.push(declaration);
+    }
   }
   return skipToSemicolon(tokens, index);
+}
+
+/**
+ * `ANCHOR ROW [OF] [schema.]table` or `ANCHOR DATA TYPE TO ROW [OF] [schema.]table`
+ * starting at `index`. Column anchors (`ANCHOR DATA TYPE TO table.column`) are not row types.
+ */
+function readDb2AnchorRow(tokens: readonly SqlSemanticToken[], index: number, scope: Scope): LocalDeclaration["rowType"] {
+  const word = (offset: number) => {
+    const token = tokens[index + offset];
+    return token?.kind === "word" ? token.normalized : "";
+  };
+  if (word(0) !== "anchor") return undefined;
+  let cursor = 1;
+  if (word(1) === "data" && word(2) === "type" && word(3) === "to") cursor = 4;
+  if (word(cursor) !== "row") return undefined;
+  cursor += 1;
+  if (word(cursor) === "of") cursor += 1;
+  const reference = readTableReference(tokens, index + cursor);
+  if (!reference) return undefined;
+  // `ANCHOR ROW OF cursor` mirrors a cursor, not a table.
+  const cursorTarget = scope.declarations.some((declaration) => declaration.kind === "cursor" && normalizeLocalName(declaration.name, declaration.quoted, "db2") === normalizeLocalName(reference.reference.table, reference.reference.tableQuoted, "db2") && !reference.reference.schema);
+  return cursorTarget ? undefined : reference.reference;
 }
 
 export function parseDb2LocalDeclarations(source: string): LocalScope[] {

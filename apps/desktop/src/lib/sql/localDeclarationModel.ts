@@ -1,5 +1,5 @@
 import type { SqlSemanticToken } from "@/lib/sql/semantic/types";
-import { unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
+import { tokenIsIdentifier, unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
 
 export type LocalDeclarationKind = "parameter" | "variable" | "constant" | "cursor" | "exception" | "type" | "subprogram" | "label" | "loop_variable" | "self";
 
@@ -57,6 +57,46 @@ export function identifierDeclaration(token: SqlSemanticToken, kind: LocalDeclar
   };
 }
 
+/**
+ * Read `[schema.]table` at `startIndex` (at most two parts). Returns the table identity and
+ * the index just past it, so callers can inspect a dialect-specific type anchor.
+ */
+export function readTableReference(tokens: readonly SqlSemanticToken[], startIndex: number): { reference: LocalRowTypeReference; next: number } | undefined {
+  const parts: SqlSemanticToken[] = [];
+  let index = startIndex;
+  const first = tokens[index];
+  if (!tokenIsIdentifier(first)) return undefined;
+  parts.push(first);
+  index += 1;
+  if (tokens[index]?.text === "." && tokenIsIdentifier(tokens[index + 1])) {
+    parts.push(tokens[index + 1]!);
+    index += 2;
+  }
+  const table = parts[parts.length - 1]!;
+  const schema = parts.length === 2 ? parts[0]! : undefined;
+  return {
+    reference: {
+      table: identifierName(table),
+      tableQuoted: table.kind === "quoted_identifier",
+      ...(schema ? { schema: identifierName(schema), schemaQuoted: schema.kind === "quoted_identifier" } : {}),
+    },
+    next: index,
+  };
+}
+
+/**
+ * Read `[schema.]table%ROWTYPE` starting at `startIndex` (Oracle, PostgreSQL PL/pgSQL).
+ * Returns the table identity so a field click on the record can resolve column metadata.
+ */
+export function readRowTypeReference(tokens: readonly SqlSemanticToken[], startIndex: number): LocalRowTypeReference | undefined {
+  const parsed = readTableReference(tokens, startIndex);
+  if (!parsed) return undefined;
+  if (tokens[parsed.next]?.text !== "%") return undefined;
+  const attribute = tokens[parsed.next + 1];
+  if (attribute?.kind !== "word" || attribute.normalized !== "rowtype") return undefined;
+  return parsed.reference;
+}
+
 export function containsPosition(span: { start: number; end: number }, position: number): boolean {
   return position >= span.start && position <= span.end;
 }
@@ -65,6 +105,17 @@ export function normalizeLocalName(name: string, quoted: boolean, dialectId: str
   if (dialectId === "oracle" || dialectId === "db2") return quoted ? name : name.toUpperCase();
   if (dialectId === "postgres") return quoted ? name : name.toLowerCase();
   return name.toLowerCase();
+}
+
+/**
+ * DB2 has no semantic dialect adapter of its own and resolves to "generic"; pick its
+ * local-declaration parser from the connection's database type instead. OSCAR and Xugu
+ * also resolve to "generic" but use Oracle-compatible PL/SQL.
+ */
+export function localDeclarationDialectId(dialectId: string, databaseType?: string): string {
+  if (databaseType === "db2") return "db2";
+  if (databaseType === "oscar" || databaseType === "xugu") return "oracle";
+  return dialectId;
 }
 
 export function findLocalDeclaration(scopes: readonly LocalScope[], position: number, reference: { name: string; quoted: boolean }, dialectId: string): LocalDeclarationNavigation | null {

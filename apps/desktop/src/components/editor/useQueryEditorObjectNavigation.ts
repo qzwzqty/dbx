@@ -5,7 +5,7 @@ import { resolveSqlDialectId, sqlSemanticDialectFor } from "@/lib/sql/semantic/d
 import { effectiveDatabaseTypeForConnection, objectListSchemaForConnection } from "@/lib/database/jdbcDialect";
 import { findCteColumnResolution, findCteReferenceAt } from "@/lib/sql/semantic/cteNavigation";
 import { resolveOraclePackageMemberNavigation, resolveOraclePackageMemberFromSource } from "@/lib/sql/oraclePackageMemberNavigation";
-import { parseOracleTypeReferenceAt } from "@/lib/sql/oracleTypeReferenceNavigation";
+import { parseAnchoredTypeReferenceAt } from "@/lib/sql/oracleTypeReferenceNavigation";
 import { resolveLocalDeclarationNavigation, resolveLocalRowFieldReference } from "@/lib/sql/localDeclarationNavigation";
 import { MAX_ALIAS_HIGHLIGHT_SQL_LENGTH, sqlAliasHighlightGroups } from "@/lib/sql/semantic/aliasHighlights";
 import { resolveSqlStatementWindow } from "@/lib/sql/sqlStatementWindow";
@@ -179,8 +179,10 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         // Oracle-family dictionary lookups (ALL_PROCEDURES / ALL_OBJECTS / DBMS_METADATA) compare
         // names case-sensitively: unquoted source identifiers are stored uppercase, quoted
         // mixed-case ones keep their written case. Normalize before any metadata request.
-        const oracleFamily = effectiveDatabaseType === "oracle" || effectiveDatabaseType === "oceanbase-oracle" || effectiveDatabaseType === "dameng";
-        const dictionaryName = (value: string, quoted?: boolean) => (oracleFamily && !quoted ? value.toUpperCase() : value);
+        const oracleFamily = effectiveDatabaseType === "oracle" || effectiveDatabaseType === "oceanbase-oracle" || effectiveDatabaseType === "dameng" || effectiveDatabaseType === "yashandb" || effectiveDatabaseType === "oscar" || effectiveDatabaseType === "xugu";
+        const upperFoldingDictionary = oracleFamily || effectiveDatabaseType === "db2";
+        const dictionaryName = (value: string, quoted?: boolean) => (upperFoldingDictionary && !quoted ? value.toUpperCase() : value);
+        const metadataName = (value: string, quoted?: boolean) => dictionaryName(sqlSemanticDialectFor({ databaseType: effectiveDatabaseType }).normalizeIdentifier(value, quoted), quoted);
         const damengLoginSchema = objectListSchemaForConnection(connectionConfig) || undefined;
         const preferredTableSchema = props.schema ?? damengLoginSchema;
         const tableLookup = resolveHoverTableLookupTarget({
@@ -236,9 +238,10 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           }
         }
 
-        // 0a. Oracle PL/SQL local declarations (parameters, variables, cursors, exceptions):
-        //     a local name shadows package members and table/column metadata, so resolve it
-        //     inside the current document before asking the package or the dictionary.
+        // 0a. Local declarations (parameters, variables, cursors, exceptions, labels,
+        //     loop variables) in Oracle PL/SQL, PostgreSQL PL/pgSQL, MySQL/MariaDB,
+        //     SQL Server and DB2 SQL PL: a local name shadows package members and
+        //     table/column metadata, so resolve it inside the current document first.
         const localDeclarationNavigation = resolveLocalDeclarationNavigation({ source: doc, position: pos, identity, dialectId, databaseType: effectiveDatabaseType });
         if (localDeclarationNavigation) {
           const { start, end } = localDeclarationNavigation.nameSpan;
@@ -246,16 +249,16 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           return;
         }
 
-        // 0a-1. Oracle `%ROWTYPE` record field (`lr_row.enable_flag`): the record mirrors a
-        //       table's columns, so a click on a field opens that column's metadata panel.
-        //       The record itself resolves to its declaration in 0a above.
-        const rowField = resolveLocalRowFieldReference({ source: doc, position: pos, identity, dialectId });
+        // 0a-1. `%ROWTYPE` record field (`lr_row.enable_flag`, PostgreSQL `r_order.status`):
+        //       the record mirrors a table's columns, so a click on a field opens that
+        //       column's metadata panel. The record itself resolves to its declaration in 0a.
+        const rowField = resolveLocalRowFieldReference({ source: doc, position: pos, identity, dialectId, databaseType: effectiveDatabaseType });
         if (rowField) {
-          const tableName = rowField.rowType.tableQuoted ? rowField.rowType.table : rowField.rowType.table.toUpperCase();
+          const tableName = metadataName(rowField.rowType.table, rowField.rowType.tableQuoted);
           const schema = rowField.rowType.schema ? dictionaryName(rowField.rowType.schema, rowField.rowType.schemaQuoted) : preferredTableSchema;
           emit("clickColumn", [
             {
-              name: dictionaryName(rowField.field.name, rowField.field.quoted),
+              name: metadataName(rowField.field.name, rowField.field.quoted),
               table: tableName,
               schema,
             },
@@ -263,21 +266,27 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           return;
         }
 
-        // 0a-2. Oracle `table.column%TYPE` / `schema.table.column%TYPE` in a PL/SQL declaration
-        //       section: there is no SQL statement here for the completion parser to find a
-        //       referenced table in, so the click only sees `qualifier.name`. Resolve the table
-        //       (jump to its data/DDL like a normal table click) or the column (column panel).
-        const typeReference = parseOracleTypeReferenceAt({ source: doc, position: pos, identity, dialectId });
+        // 0a-2. Anchored column types (`table.column%TYPE` in Oracle/PostgreSQL, MariaDB
+        //       `TYPE OF table.column`, DB2 `ANCHOR DATA TYPE TO table.column`) in a
+        //       declaration section: there is no SQL statement here for the completion
+        //       parser to find a referenced table in, so the click only sees
+        //       `qualifier.name`. Resolve the table (jump to its data/DDL like a normal
+        //       table click) or the column (column panel).
+        const typeReference = parseAnchoredTypeReferenceAt({ source: doc, position: pos, identity, dialectId, databaseType: effectiveDatabaseType });
         if (typeReference) {
+          // `record.field%TYPE` where `record` is a local variable/parameter names a field
+          // of that record, not a table column; a local declaration shadows the table name.
+          const localBase = identity.parts.length === 2 ? resolveLocalDeclarationNavigation({ source: doc, position: identity.start, identity, dialectId, databaseType: effectiveDatabaseType }) : null;
+          if (localBase) return;
           if (typeReference.clicked === "column") {
             const schema = typeReference.table.schema ? dictionaryName(typeReference.table.schema, typeReference.table.schemaQuoted) : preferredTableSchema;
             // The column panel matches `col.name === matchedCol.name` against dictionary
-            // metadata, which stores unquoted Oracle identifiers uppercase; the source
-            // reference is usually lowercase. Send the dictionary spelling.
+            // metadata, which stores unquoted identifiers folded per dialect; the source
+            // reference may use another case. Send the dictionary spelling.
             emit("clickColumn", [
               {
-                name: dictionaryName(typeReference.column.name, typeReference.column.quoted),
-                table: typeReference.table.quoted ? typeReference.table.name : typeReference.table.name.toUpperCase(),
+                name: metadataName(typeReference.column.name, typeReference.column.quoted),
+                table: metadataName(typeReference.table.name, typeReference.table.quoted),
                 schema,
               },
             ]);
@@ -300,7 +309,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
             emit(
               "clickTable",
               sqlObjectNavigationTarget({
-                name: matched?.name ?? (typeReference.table.quoted ? typeReference.table.name : typeReference.table.name.toUpperCase()),
+                name: matched?.name ?? metadataName(typeReference.table.name, typeReference.table.quoted),
                 database: props.database,
                 schema: matched?.schema ?? schema ?? preferredTableSchema,
                 ...(matched?.type ? { type: matched.type } : {}),

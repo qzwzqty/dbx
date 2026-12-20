@@ -10,7 +10,7 @@
 
 import type { SqlSemanticToken } from "@/lib/sql/semantic/types";
 import { tokenIsIdentifier, tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
-import { identifierDeclaration, identifierName, type LocalDeclaration, type LocalDeclarationKind, type LocalRowTypeReference, type LocalScope } from "@/lib/sql/localDeclarationModel";
+import { identifierDeclaration, identifierName, readRowTypeReference, type LocalDeclaration, type LocalDeclarationKind, type LocalScope } from "@/lib/sql/localDeclarationModel";
 
 type ScopeKind = "script" | "package" | "type_body" | "routine" | "block" | "trigger" | "cursor" | "case" | "loop";
 type ScopeState = "declaration" | "body";
@@ -64,35 +64,6 @@ function skipToSemicolonOrBoundary(tokens: readonly SqlSemanticToken[], startInd
     }
   }
   return { next: tokens.length, found: false };
-}
-
-/**
- * Read `[schema.]table%ROWTYPE` starting at `startIndex`. Returns the table identity so a
- * field click on the record can resolve the table's column metadata.
- */
-function readRowTypeReference(tokens: readonly SqlSemanticToken[], startIndex: number): LocalRowTypeReference | undefined {
-  const parts: SqlSemanticToken[] = [];
-  let index = startIndex;
-  const first = tokens[index];
-  if (!tokenIsIdentifier(first)) return undefined;
-  parts.push(first);
-  index += 1;
-  while (tokens[index]?.text === "." && tokenIsIdentifier(tokens[index + 1])) {
-    parts.push(tokens[index + 1]!);
-    index += 2;
-  }
-  if (parts.length > 2) return undefined;
-  if (tokens[index]?.text !== "%") return undefined;
-  const attribute = tokens[index + 1];
-  if (attribute?.kind !== "word" || attribute.normalized !== "rowtype") return undefined;
-
-  const table = parts[parts.length - 1]!;
-  const schema = parts.length === 2 ? parts[0]! : undefined;
-  return {
-    table: identifierName(table),
-    tableQuoted: table.kind === "quoted_identifier",
-    ...(schema ? { schema: identifierName(schema), schemaQuoted: schema.kind === "quoted_identifier" } : {}),
-  };
 }
 
 /** Read `name [IN|OUT|IN OUT|NOCOPY] type ...` items until the matching `)`. */

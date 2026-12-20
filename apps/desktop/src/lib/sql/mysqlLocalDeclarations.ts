@@ -7,7 +7,7 @@
 
 import type { SqlSemanticToken } from "@/lib/sql/semantic/types";
 import { tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
-import { identifierDeclaration, type LocalDeclaration, type LocalDeclarationKind, type LocalScope } from "@/lib/sql/localDeclarationModel";
+import { identifierDeclaration, normalizeLocalName, readTableReference, type LocalDeclaration, type LocalDeclarationKind, type LocalScope } from "@/lib/sql/localDeclarationModel";
 import { splitSqlStatementRanges } from "@/lib/sql/sqlStatementRanges";
 
 type ScopeKind = "script" | "routine" | "block" | "case";
@@ -107,9 +107,30 @@ function parseDeclareStatement(tokens: readonly SqlSemanticToken[], declareIndex
   if (typeWord === "cursor") kind = "cursor";
   else if (typeWord === "condition") kind = "exception";
   if (names.length > 0 && (kind === "variable" || names.length === 1)) {
-    for (const name of names) scope.declarations.push(identifierDeclaration(name, kind));
+    // MariaDB `DECLARE rec ROW TYPE OF table;` — the record mirrors the table's columns.
+    // `ROW TYPE OF cursor` mirrors a cursor, not a table, so it carries no column metadata.
+    const rowType = kind === "variable" ? readMariadbRowType(tokens, index, scope) : undefined;
+    for (const name of names) {
+      const declaration = identifierDeclaration(name, kind);
+      if (rowType) declaration.rowType = rowType;
+      scope.declarations.push(declaration);
+    }
   }
   return skipToSemicolon(tokens, index);
+}
+
+/** `ROW TYPE OF [schema.]table` starting at `index` (MariaDB 10.3+). */
+function readMariadbRowType(tokens: readonly SqlSemanticToken[], index: number, scope: Scope): LocalDeclaration["rowType"] {
+  const row = tokens[index];
+  const type = tokens[index + 1];
+  const of = tokens[index + 2];
+  if (row?.kind !== "word" || row.normalized !== "row") return undefined;
+  if (type?.kind !== "word" || type.normalized !== "type") return undefined;
+  if (of?.kind !== "word" || of.normalized !== "of") return undefined;
+  const reference = readTableReference(tokens, index + 3);
+  if (!reference) return undefined;
+  const cursorTarget = scope.declarations.some((declaration) => declaration.kind === "cursor" && normalizeLocalName(declaration.name, declaration.quoted, "mysql") === normalizeLocalName(reference.reference.table, reference.reference.tableQuoted, "mysql") && !reference.reference.schema);
+  return cursorTarget ? undefined : reference.reference;
 }
 
 function parseRoutineTokens(tokens: readonly SqlSemanticToken[], start: number, end: number): LocalScope[] {

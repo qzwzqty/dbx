@@ -68,17 +68,19 @@ function parseRoutineParameters(tokens: readonly SqlSemanticToken[], declaration
       continue;
     }
 
-    // Procedure: parameters follow the name up to AS.
+    // Procedure: parameters follow the routine name up to AS. Skip `[schema.]name`
+    // first — the name may be schema-qualified (`dbo.find_customer`) or bare.
     let parameterIndex = routineIndex + 1;
+    if (!tokens[parameterIndex] || (tokens[parameterIndex]!.kind !== "word" && tokens[parameterIndex]!.kind !== "quoted_identifier")) continue;
+    parameterIndex += 1;
+    if (tokens[parameterIndex]?.text === ".") {
+      parameterIndex += 1;
+      if (!tokens[parameterIndex] || (tokens[parameterIndex]!.kind !== "word" && tokens[parameterIndex]!.kind !== "quoted_identifier")) continue;
+      parameterIndex += 1;
+    }
     if (isVariableToken(tokens[parameterIndex])) {
       declarations.push(identifierDeclaration(tokens[parameterIndex]!, "parameter"));
       parameterIndex += 1;
-    } else if (tokens[parameterIndex]?.text === "." || tokens[parameterIndex]?.kind === "quoted_identifier") {
-      parameterIndex += 2;
-      if (isVariableToken(tokens[parameterIndex])) {
-        declarations.push(identifierDeclaration(tokens[parameterIndex]!, "parameter"));
-        parameterIndex += 1;
-      }
     }
     let expectParameter = false;
     for (; parameterIndex < tokens.length; parameterIndex += 1) {

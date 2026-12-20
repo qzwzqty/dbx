@@ -2,12 +2,13 @@
  * PostgreSQL PL/pgSQL local declaration scopes.
  *
  * Function/procedure parameters and `DECLARE` blocks inside dollar-quoted (or plain
- * string) routine bodies. Positions are absolute document offsets.
+ * string) routine bodies. Positions are absolute document offsets. `table%ROWTYPE`
+ * records carry their table identity so field clicks can open column metadata.
  */
 
 import type { SqlSemanticToken } from "@/lib/sql/semantic/types";
 import { tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
-import { identifierDeclaration, type LocalDeclaration, type LocalScope } from "@/lib/sql/localDeclarationModel";
+import { identifierDeclaration, readRowTypeReference, type LocalDeclaration, type LocalScope } from "@/lib/sql/localDeclarationModel";
 
 const ROUTINE_KEYWORDS = new Set(["function", "procedure"]);
 
@@ -70,7 +71,12 @@ function parseDeclarationSection(tokens: readonly SqlSemanticToken[], startIndex
       const next = tokens[index + 1];
       if (next && isIdentifierToken(next)) {
         const isConstant = next.kind === "word" && next.normalized === "constant";
-        scope.declarations.push(identifierDeclaration(token, isConstant ? "constant" : "variable"));
+        const declaration = identifierDeclaration(token, isConstant ? "constant" : "variable");
+        // `r_row table%ROWTYPE;` — remember the table so `r_row.column` can resolve metadata.
+        const typeStart = isConstant ? index + 2 : index + 1;
+        const rowType = readRowTypeReference(tokens, typeStart);
+        if (rowType) declaration.rowType = rowType;
+        scope.declarations.push(declaration);
         index = skipToSemicolon(tokens, index + 1);
         continue;
       }
@@ -131,13 +137,24 @@ function parseBlockBody(tokens: readonly SqlSemanticToken[], startIndex: number,
   return index;
 }
 
-function findDollarQuoteBody(token: SqlSemanticToken | undefined): { content: string; offset: number } | null {
-  if (!token || token.kind !== "string" || !token.quote?.startsWith("$")) return null;
-  const marker = token.quote;
-  const contentStart = token.span.start + marker.length;
-  const contentEnd = token.span.end - marker.length;
-  if (contentEnd < contentStart) return null;
-  return { content: token.text.slice(marker.length, token.text.length - marker.length), offset: contentStart };
+function findQuotedBody(token: SqlSemanticToken | undefined): { content: string; offset: number } | null {
+  if (!token || token.kind !== "string") return null;
+  // Dollar-quoted bodies: `$$ ... $$` / `$tag$ ... $tag$`.
+  if (token.quote?.startsWith("$")) {
+    const marker = token.quote;
+    const contentStart = token.span.start + marker.length;
+    const contentEnd = token.span.end - marker.length;
+    if (contentEnd < contentStart) return null;
+    return { content: token.text.slice(marker.length, token.text.length - marker.length), offset: contentStart };
+  }
+  // Single-quoted bodies: `AS ' ... '` — read the inner content verbatim.
+  if (token.quote === "'") {
+    const contentStart = token.span.start + 1;
+    const contentEnd = token.span.end - 1;
+    if (contentEnd < contentStart) return null;
+    return { content: token.text.slice(1, -1).replaceAll("''", "'"), offset: contentStart };
+  }
+  return null;
 }
 
 function parseRoutineBody(token: SqlSemanticToken, bodyToken: SqlSemanticToken, bodyOffset: number, bodyContent: string, parameters: LocalDeclaration[], scopes: LocalScope[]): void {
@@ -220,7 +237,7 @@ export function parsePostgresLocalDeclarations(source: string): LocalScope[] {
       if (current.depth === 0 && current.text === ";") break;
     }
 
-    const dollarBody = findDollarQuoteBody(bodyToken);
+    const dollarBody = findQuotedBody(bodyToken);
     if (!dollarBody) continue;
     parseRoutineBody(token, bodyToken!, dollarBody.offset, dollarBody.content, parameters, scopes);
   }

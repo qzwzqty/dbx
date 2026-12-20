@@ -10,7 +10,7 @@
  */
 
 import type { SqlObjectNavigationIdentity } from "@/lib/sql/sqlNavigation";
-import { findLocalDeclaration, type LocalDeclarationNavigation, type LocalRowFieldReference, type LocalScope } from "@/lib/sql/localDeclarationModel";
+import { findLocalDeclaration, localDeclarationDialectId, type LocalDeclarationNavigation, type LocalRowFieldReference, type LocalScope } from "@/lib/sql/localDeclarationModel";
 import { isOracleAttributeReferenceAt, parseOracleLocalDeclarations } from "@/lib/sql/oracleLocalDeclarations";
 import { parseMysqlLocalDeclarations } from "@/lib/sql/mysqlLocalDeclarations";
 import { parseSqlServerLocalDeclarations } from "@/lib/sql/sqlServerLocalDeclarations";
@@ -79,11 +79,9 @@ function localReferenceNameAt(position: number, identity: SqlObjectNavigationIde
  */
 export function resolveLocalDeclarationNavigation(options: { source: string; position: number; identity: SqlObjectNavigationIdentity; dialectId: string; databaseType?: string }): LocalDeclarationNavigation | null {
   const { source, position, identity, dialectId, databaseType } = options;
-  // DB2 has no semantic dialect adapter of its own and resolves to "generic"; pick its
-  // parser from the connection's database type instead.
-  const localDialectId = databaseType === "db2" ? "db2" : dialectId;
+  const localDialectId = localDeclarationDialectId(dialectId, databaseType);
   if (localDialectId !== "oracle" && localDialectId !== "mysql" && localDialectId !== "sqlserver" && localDialectId !== "postgres" && localDialectId !== "db2") return null;
-  if (localDialectId === "oracle" && isOracleAttributeReferenceAt(source, position)) return null;
+  if ((localDialectId === "oracle" || localDialectId === "postgres") && isOracleAttributeReferenceAt(source, position)) return null;
   const reference = localReferenceNameAt(position, identity);
   if (!reference) return null;
 
@@ -92,14 +90,15 @@ export function resolveLocalDeclarationNavigation(options: { source: string; pos
 }
 
 /**
- * Resolve a field click on an Oracle `%ROWTYPE` record (`lr_row.enable_flag`) to the table
- * whose columns the record mirrors, so the caller can open that column's metadata panel.
- * Returns null when the base identifier is not a `%ROWTYPE` record or the click is on the
- * record name itself.
+ * Resolve a field click on a `%ROWTYPE` record (`lr_row.enable_flag`, PostgreSQL
+ * `r_order.status`) to the table whose columns the record mirrors, so the caller can
+ * open that column's metadata panel. Returns null when the base identifier is not a
+ * `%ROWTYPE` record or the click is on the record name itself.
  */
-export function resolveLocalRowFieldReference(options: { source: string; position: number; identity: SqlObjectNavigationIdentity; dialectId: string }): LocalRowFieldReference | null {
-  const { source, position, identity, dialectId } = options;
-  if (dialectId !== "oracle") return null;
+export function resolveLocalRowFieldReference(options: { source: string; position: number; identity: SqlObjectNavigationIdentity; dialectId: string; databaseType?: string }): LocalRowFieldReference | null {
+  const { source, position, identity, dialectId, databaseType } = options;
+  const localDialectId = localDeclarationDialectId(dialectId, databaseType);
+  if (localDialectId !== "oracle" && localDialectId !== "postgres" && localDialectId !== "mysql" && localDialectId !== "db2") return null;
   if (identity.parts.length !== 2) return null;
   const [recordPart, fieldPart] = identity.parts;
   if (!recordPart || !fieldPart) return null;
@@ -107,8 +106,8 @@ export function resolveLocalRowFieldReference(options: { source: string; positio
   // The click must be on the field part, not on the record name.
   if (position < recordEnd + 1) return null;
 
-  const scopes = cachedScopes("oracle", source);
-  const navigation = findLocalDeclaration(scopes, position, { name: recordPart.value, quoted: recordPart.quoted }, "oracle");
+  const scopes = cachedScopes(localDialectId, source);
+  const navigation = findLocalDeclaration(scopes, position, { name: recordPart.value, quoted: recordPart.quoted }, localDialectId);
   if (!navigation?.declaration.rowType) return null;
   return {
     record: navigation.declaration,

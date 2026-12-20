@@ -286,4 +286,65 @@ $$;`;
     expect(resolveAt(source, "v_count FROM", 0, "postgres", 2)?.nameSpan.start).toBe(source.indexOf("v_count int"));
     expect(resolveAt(source, "v_inner := 1", 0, "postgres", 2)?.nameSpan.start).toBe(source.indexOf("v_inner int"));
   });
+
+  it("resolves PostgreSQL single-quoted bodies, %TYPE and %ROWTYPE record fields", () => {
+    const source = `CREATE OR REPLACE FUNCTION f(p_in int) RETURNS void LANGUAGE plpgsql AS '
+DECLARE
+  v_status orders.status%TYPE;
+  r_order orders%ROWTYPE;
+BEGIN
+  r_order.status := v_status + p_in;
+END;
+';`;
+    expect(resolveAt(source, "p_in;", 0, "postgres", 1)?.declaration.kind).toBe("parameter");
+    expect(resolveAt(source, "v_status +", 0, "postgres", 2)?.nameSpan.start).toBe(source.indexOf("v_status orders"));
+    expect(resolveAt(source, "r_order.status", 0, "postgres", 2)?.nameSpan.start).toBe(source.indexOf("r_order orders"));
+    const fieldPosition = source.indexOf("r_order.status") + 9;
+    const fieldIdentity = resolveSqlObjectNavigationIdentity(source, fieldPosition, "postgres")!;
+    const rowField = resolveLocalRowFieldReference({ source, position: fieldPosition, identity: fieldIdentity, dialectId: "postgres" });
+    expect(rowField?.rowType).toEqual({ table: "orders", tableQuoted: false });
+    expect(rowField?.field).toEqual({ name: "status", quoted: false });
+  });
+
+  it("resolves MariaDB ROW TYPE OF record declarations and fields", () => {
+    const source = `CREATE PROCEDURE p()
+BEGIN
+  DECLARE rec ROW TYPE OF orders;
+  SET rec.status = 'A';
+END;`;
+    expect(resolveAt(source, "rec.status", 0, "mysql", 2)?.nameSpan.start).toBe(source.indexOf("rec ROW TYPE"));
+    const fieldPosition = source.indexOf("rec.status") + 5;
+    const fieldIdentity = resolveSqlObjectNavigationIdentity(source, fieldPosition, "mysql")!;
+    const rowField = resolveLocalRowFieldReference({ source, position: fieldPosition, identity: fieldIdentity, dialectId: "mysql" });
+    expect(rowField?.rowType).toEqual({ table: "orders", tableQuoted: false });
+    expect(rowField?.field).toEqual({ name: "status", quoted: false });
+  });
+
+  it("resolves DB2 ANCHOR ROW OF record declarations and fields", () => {
+    const source = `CREATE PROCEDURE P()
+BEGIN
+  DECLARE rec ANCHOR ROW OF orders;
+  SET rec.status = 'A';
+END;`;
+    expect(resolveAt(source, "rec.status", 0, "db2", 2)?.nameSpan.start).toBe(source.indexOf("rec ANCHOR"));
+    const fieldPosition = source.indexOf("rec.status") + 5;
+    const fieldIdentity = resolveSqlObjectNavigationIdentity(source, fieldPosition, "db2")!;
+    const rowField = resolveLocalRowFieldReference({ source, position: fieldPosition, identity: fieldIdentity, dialectId: "db2" });
+    expect(rowField?.rowType).toEqual({ table: "orders", tableQuoted: false });
+    expect(rowField?.field).toEqual({ name: "status", quoted: false });
+  });
+
+  it("selects the Oracle parser for OSCAR/Xugu connections resolving to the generic dialect", () => {
+    const source = `CREATE OR REPLACE PROCEDURE p AS
+  v_total NUMBER;
+BEGIN
+  v_total := 1;
+END;`;
+    const position = source.indexOf("v_total := 1") + 2;
+    const identity = resolveSqlObjectNavigationIdentity(source, position, "generic")!;
+    for (const databaseType of ["oscar", "xugu"] as const) {
+      const resolved = resolveLocalDeclarationNavigation({ source, position, identity, dialectId: "generic", databaseType });
+      expect(resolved?.nameSpan.start).toBe(source.indexOf("v_total NUMBER"));
+    }
+  });
 });
