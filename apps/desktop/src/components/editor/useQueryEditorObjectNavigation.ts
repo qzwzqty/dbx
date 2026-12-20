@@ -175,6 +175,11 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         const isRelationColumnList = identity.role === "relation_column_list";
         const connectionConfig = connectionStore.getConfig(props.connectionId!);
         const effectiveDatabaseType = (props.databaseType && props.databaseType !== "jdbc" ? props.databaseType : effectiveDatabaseTypeForConnection(connectionConfig)) ?? props.databaseType;
+        // Oracle-family dictionary lookups (ALL_PROCEDURES / ALL_OBJECTS / DBMS_METADATA) compare
+        // names case-sensitively: unquoted source identifiers are stored uppercase, quoted
+        // mixed-case ones keep their written case. Normalize before any metadata request.
+        const oracleFamily = effectiveDatabaseType === "oracle" || effectiveDatabaseType === "oceanbase-oracle" || effectiveDatabaseType === "dameng";
+        const dictionaryName = (value: string, quoted?: boolean) => (oracleFamily && !quoted ? value.toUpperCase() : value);
         const damengLoginSchema = objectListSchemaForConnection(connectionConfig) || undefined;
         const preferredTableSchema = props.schema ?? damengLoginSchema;
         const tableLookup = resolveHoverTableLookupTarget({
@@ -305,6 +310,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           const unqualifiedObjectSchema = tableLookup.preferGlobalFirst ? undefined : (tableLookup.schema ?? props.schema);
 
           if (identity.parts.length === 2 && identity.qualifier) {
+            const qualifierName = dictionaryName(identity.qualifier, identity.qualifierQuoted);
             const localObjects = connectionStore.lookupLocalCompletionObjects(props.connectionId!, props.database!, objectNameFilter, MAX_COMPLETION_TABLES, props.schema);
             let matchedObject = matchNavigationObject(localObjects);
             if (matchedObject && openMatchedObject(matchedObject)) return true;
@@ -312,12 +318,12 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
             if (!usesLocalOnlyCompletionMetadata()) {
               try {
                 // Prefer package.member under session schema (Oracle common: PKG.MEMBER()).
-                const packageObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, props.schema, identity.qualifier, false, props.schema, ["routine"]);
+                const packageObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, props.schema, qualifierName, false, props.schema, ["routine"]);
                 matchedObject = matchSqlObject(identifier, packageObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
 
                 // Then schema.routine with qualifier as owner.
-                const schemaObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, identity.qualifier, undefined, false, props.schema, ["routine"]);
+                const schemaObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, qualifierName, undefined, false, props.schema, ["routine"]);
                 matchedObject = matchSqlObject(identifier, schemaObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
               } catch (error) {
@@ -328,13 +334,15 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           }
 
           if (identity.parts.length >= 3) {
-            const localObjects = connectionStore.lookupLocalCompletionObjects(props.connectionId!, props.database!, objectNameFilter, MAX_COMPLETION_TABLES, objectSchemaHint);
+            const parentName = objectParentHint ? dictionaryName(objectParentHint, identity.qualifierQuoted) : undefined;
+            const schemaName = objectSchemaHint ? dictionaryName(objectSchemaHint, identity.schemaQuoted) : undefined;
+            const localObjects = connectionStore.lookupLocalCompletionObjects(props.connectionId!, props.database!, objectNameFilter, MAX_COMPLETION_TABLES, schemaName);
             let matchedObject = matchNavigationObject(localObjects);
             if (matchedObject && openMatchedObject(matchedObject)) return true;
 
             if (!usesLocalOnlyCompletionMetadata()) {
               try {
-                const scopedObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, objectSchemaHint, objectParentHint, false, props.schema, ["routine"]);
+                const scopedObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, schemaName, parentName, false, props.schema, ["routine"]);
                 matchedObject = matchSqlObject(identifier, scopedObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
               } catch (error) {
@@ -423,15 +431,17 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           if (effectiveDatabaseType === "oracle" || effectiveDatabaseType === "oceanbase-oracle" || effectiveDatabaseType === "dameng") {
             const qualifierLower = identity.qualifier.toLowerCase();
             const localObjects = connectionStore.lookupLocalCompletionObjects(props.connectionId!, props.database!, identity.qualifier, MAX_COMPLETION_TABLES, props.schema);
-            const qualifierIsKnownPackage = localObjects.some((object) => object.type === "package" && object.name.toLowerCase() === qualifierLower);
-            if (qualifierIsKnownPackage || localObjects.length === 0) {
+            const qualifierExact = localObjects.filter((object) => object.name.toLowerCase() === qualifierLower);
+            const qualifierIsKnownPackage = qualifierExact.some((object) => object.type === "package");
+            if (qualifierIsKnownPackage || qualifierExact.length === 0) {
               try {
-                const packageSchema = props.schema || props.database || "";
+                const packageSchema = (props.schema || props.database || "").toUpperCase();
+                const packageName = dictionaryName(identity.qualifier, identity.qualifierQuoted);
                 await connectionStore.ensureConnected(props.connectionId!);
                 for (const objectType of ["PACKAGE_BODY", "PACKAGE"] as const) {
                   let sourceText = "";
                   try {
-                    const source = await api.getObjectSource(props.connectionId!, props.database!, packageSchema, identity.qualifier, objectType, undefined, undefined, props.catalog ? { catalog: props.catalog } : undefined);
+                    const source = await api.getObjectSource(props.connectionId!, props.database!, packageSchema, packageName, objectType, undefined, undefined, props.catalog ? { catalog: props.catalog } : undefined);
                     sourceText = source?.source ?? "";
                   } catch {
                     // Try the next owning source kind; a package without a body only has PACKAGE.
@@ -441,7 +451,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
                   const target = resolveOraclePackageMemberFromSource({
                     source: sourceText,
                     schema: packageSchema,
-                    packageName: identity.qualifier,
+                    packageName,
                     sourceObjectType: objectType,
                     name: identity.name,
                     nameQuoted: identity.nameQuoted,

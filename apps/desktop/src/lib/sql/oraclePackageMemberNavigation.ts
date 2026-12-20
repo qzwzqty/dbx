@@ -66,10 +66,10 @@ export function resolveOraclePackageMemberNavigation(options: { source: string; 
   const header = parts === 1 ? oraclePackageMemberHeaderAt(source, position) : null;
   const wanted = identity.name;
 
-  // 子程序：点在头上或调用点。裸名但既不是头也不是调用点时，可能只是包级变量/常量/
-  // 类型/异常/游标引用（例如 `IF v_flag THEN`），继续往下找声明，避免 `FROM` 后面
-  // 同名的独立表被抢走时还要靠调用点判断。
-  if (header || identity.role === "routine_call") {
+  // 子程序：点在头上、调用点，或限定到本包的 `PKG.X`（如无括号的 `pkg.reset;`）。
+  // 裸名且既不是头也不是调用点时，可能只是包级变量/常量/类型/异常/游标引用（例如
+  // `IF v_flag THEN`），继续往下找声明，避免 `FROM` 后面同名的独立表被抢走。
+  if (header || parts === 2 || identity.role === "routine_call") {
     // 点在头上时那个头就是答案；否则按名字在本文件里找。调用点没有签名可用，重载同名时
     // {@link findOraclePackageMember} 会返回 null —— 这里不再强行挑一个「第一个实现」，
     // 否则 Ctrl/Cmd+点击会悄悄跳到错误的重载。拿不准就交回元数据解析链。
