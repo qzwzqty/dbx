@@ -413,13 +413,40 @@ function containsPosition(span: { start: number; end: number }, position: number
 }
 
 /**
- * Resolve a bare identifier click to a PL/SQL local declaration in the current document.
- * Returns null for non-Oracle dialects, qualified names, and clicks on a declaration itself.
+ * `%TYPE` / `%ROWTYPE` / `%FOUND` and the like are Oracle attribute references: the word
+ * after `%` names an attribute, never a local declaration. A click on the base identifier
+ * before `%` (e.g. `cur%FOUND` on `cur`) is still a normal cursor reference.
+ */
+function isAttributeReferenceAt(source: string, position: number): boolean {
+  let index = position;
+  while (index > 0 && /[A-Za-z0-9_$#\p{ID_Continue}]/u.test(source[index - 1] ?? "")) index -= 1;
+  return source[index - 1] === "%";
+}
+
+/**
+ * The base identifier of a qualified name at `position`: for `lr_row.attribute1` a click on
+ * `lr_row` resolves to the local record variable, while a click on the field itself does not.
+ */
+function localReferenceNameAt(source: string, position: number, identity: SqlObjectNavigationIdentity): { name: string; quoted: boolean } | null {
+  if (identity.parts.length === 1) return { name: identity.name, quoted: identity.nameQuoted };
+  const first = identity.parts[0];
+  if (!first) return null;
+  const firstEnd = identity.start + (first.quoted ? first.value.length + 2 : first.value.length);
+  if (position >= identity.start && position < firstEnd) return { name: first.value, quoted: first.quoted };
+  return null;
+}
+
+/**
+ * Resolve a bare or qualified local identifier click to a PL/SQL local declaration in the
+ * current document. Returns null for non-Oracle dialects, attribute references (`x%ROWTYPE`),
+ * record-field clicks and clicks on a declaration itself.
  */
 export function resolveLocalDeclarationNavigation(options: { source: string; position: number; identity: SqlObjectNavigationIdentity; dialectId: string }): LocalDeclarationNavigation | null {
   const { source, position, identity, dialectId } = options;
   if (dialectId !== "oracle") return null;
-  if (identity.parts.length !== 1) return null;
+  if (isAttributeReferenceAt(source, position)) return null;
+  const reference = localReferenceNameAt(source, position, identity);
+  if (!reference) return null;
 
   const scopes = cachedLocalDeclarations(source);
   let innermost: Scope | undefined;
@@ -429,7 +456,7 @@ export function resolveLocalDeclarationNavigation(options: { source: string; pos
   }
   if (!innermost) return null;
 
-  const referenceName = identity.nameQuoted ? identity.name : identity.name.toUpperCase();
+  const referenceName = reference.quoted ? reference.name : reference.name.toUpperCase();
   for (let scope: Scope | undefined = innermost; scope; scope = scope.parent) {
     for (const declaration of scope.declarations) {
       const storedName = declaration.quoted ? declaration.name : declaration.name.toUpperCase();

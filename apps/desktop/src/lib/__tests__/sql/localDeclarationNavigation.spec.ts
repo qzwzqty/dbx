@@ -25,14 +25,20 @@ const PACKAGE_BODY = `CREATE OR REPLACE PACKAGE BODY HWFK.PKG_UTIL AS
   END GET_RETURN_TYPE;
 END PKG_UTIL;`;
 
-function resolveAt(source: string, needle: string, occurrence = 0, dialectId = "oracle", clickOffset = 2) {
+function resolveAtOrNull(source: string, needle: string, occurrence = 0, dialectId = "oracle", clickOffset = 2) {
   let found = -1;
   for (let count = 0; count <= occurrence; count += 1) found = source.indexOf(needle, found + 1);
   expect(found).toBeGreaterThan(-1);
   const position = found + Math.min(clickOffset, needle.length - 1);
   const identity = resolveSqlObjectNavigationIdentity(source, position, dialectId);
-  expect(identity).not.toBeNull();
-  return resolveLocalDeclarationNavigation({ source, position, identity: identity!, dialectId });
+  if (!identity) return null;
+  return resolveLocalDeclarationNavigation({ source, position, identity, dialectId });
+}
+
+function resolveAt(source: string, needle: string, occurrence = 0, dialectId = "oracle", clickOffset = 2) {
+  const resolved = resolveAtOrNull(source, needle, occurrence, dialectId, clickOffset);
+  expect(resolved).not.toBeNull();
+  return resolved;
 }
 
 describe("resolveLocalDeclarationNavigation", () => {
@@ -61,7 +67,7 @@ describe("resolveLocalDeclarationNavigation", () => {
   });
 
   it("ignores non-Oracle dialects and qualified names", () => {
-    expect(resolveAt(PACKAGE_BODY, "lv_result\n", 0, "mysql")).toBeNull();
+    expect(resolveAtOrNull(PACKAGE_BODY, "lv_result\n", 0, "mysql")).toBeNull();
     const qualified = "SELECT pkg.lv_result FROM dual;";
     const position = qualified.indexOf("lv_result");
     const identity = resolveSqlObjectNavigationIdentity(qualified, position, "oracle");
@@ -96,7 +102,7 @@ BEGIN
   inner_only := 2;
 END;`;
     expect(resolveAt(source, "inner_only := 1")?.nameSpan.start).toBe(source.indexOf("inner_only"));
-    expect(resolveAt(source, "inner_only := 2")).toBeNull();
+    expect(resolveAtOrNull(source, "inner_only := 2")).toBeNull();
   });
 
   it("resolves constants, cursors, exceptions and local types", () => {
@@ -134,6 +140,30 @@ END;`;
   g_shared NUMBER;
 END P;`;
     expect(resolveAt(source, "g_shared := 1")?.nameSpan.start).toBe(source.indexOf("g_shared NUMBER"));
+  });
+
+  it("resolves %ROWTYPE record variables from field access, assignment and the type base", () => {
+    const source = `CREATE PACKAGE BODY HWFK.PKG_UTIL AS
+  FUNCTION F(p_text VARCHAR2, p_order_by IN OUT NUMBER) RETURN NUMBER IS
+    lr_row    bmw_machine_export_excel_tmp%ROWTYPE;
+    lr_desc_array ARRAY := ARRAY();
+  BEGIN
+    lr_row.attribute1 := '';
+    lr_row.order_by := p_order_by;
+    INSERT INTO bmw_machine_export_excel_tmp VALUES lr_row;
+    lr_row := NULL;
+    lr_desc_array := system_api_pkg.split(p_text => p_text, p_separator => ',');
+    RETURN 0;
+  END;
+END;`;
+    expect(resolveAt(source, "lr_row.attribute1")?.nameSpan.start).toBe(source.indexOf("lr_row    bmw_machine"));
+    expect(resolveAt(source, "lr_row.order_by")?.nameSpan.start).toBe(source.indexOf("lr_row    bmw_machine"));
+    expect(resolveAt(source, "VALUES lr_row", 0, "oracle", 9)?.nameSpan.start).toBe(source.indexOf("lr_row    bmw_machine"));
+    expect(resolveAt(source, "lr_row := NULL")?.nameSpan.start).toBe(source.indexOf("lr_row    bmw_machine"));
+    // Clicking the field name itself is not a local declaration reference.
+    expect(resolveAtOrNull(source, "lr_row.attribute1", 0, "oracle", 8)).toBeNull();
+    // Clicking the attribute word after `%` is never a local declaration.
+    expect(resolveAtOrNull(source, "%ROWTYPE", 0, "oracle", 3)).toBeNull();
   });
 
   it("handles CASE expressions inside declarations and bodies", () => {
