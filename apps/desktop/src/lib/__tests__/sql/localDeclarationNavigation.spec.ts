@@ -182,3 +182,80 @@ END;`;
     expect(resolveAt(source, "v_flag = 1 THEN", 1)?.nameSpan.start).toBe(source.indexOf("v_flag NUMBER"));
   });
 });
+
+describe("resolveLocalDeclarationNavigation (other dialects)", () => {
+  it("resolves MySQL parameters, DECLARE variables and nested block variables", () => {
+    const source = `DELIMITER $$
+CREATE PROCEDURE db.p(IN p_input INT, OUT p_output INT)
+BEGIN
+  DECLARE v_total INT DEFAULT 0;
+  DECLARE v_first, v_second VARCHAR(10);
+  BEGIN
+    DECLARE v_inner INT;
+    SET v_inner = p_input;
+  END;
+  SET v_total = v_total + p_input;
+END$$
+DELIMITER ;`;
+    expect(resolveAt(source, "p_input;", 0, "mysql", 2)?.declaration.kind).toBe("parameter");
+    expect(resolveAt(source, "v_total +", 0, "mysql", 2)?.nameSpan.start).toBe(source.indexOf("v_total INT"));
+    expect(resolveAtOrNull(source, "v_first,", 0, "mysql", 2)).toBeNull();
+    expect(resolveAtOrNull(source, "v_second VARCHAR", 0, "mysql", 2)).toBeNull();
+    expect(resolveAtOrNull(source, "v_second VARCHAR", 0, "mysql", 10)).toBeNull();
+    expect(resolveAt(source, "SET v_total", 0, "mysql", 4)?.nameSpan.start).toBe(source.indexOf("v_total INT"));
+    expect(resolveAt(source, "v_inner = p_input", 0, "mysql", 2)?.nameSpan.start).toBe(source.indexOf("v_inner INT"));
+    expect(resolveAt(source, "v_total = v_total", 0, "mysql", 10)?.nameSpan.start).toBe(source.indexOf("v_total INT"));
+    expect(resolveAt(source, "v_total = v_total", 0, "mysql", 22)?.nameSpan.start).toBe(source.indexOf("v_total INT"));
+    // `p_input` at the end of the SET statement
+    expect(resolveAt(source, "+ p_input;", 0, "mysql", 2)?.declaration.kind).toBe("parameter");
+  });
+
+  it("does not leak MySQL block variables out of their block", () => {
+    const source = `CREATE PROCEDURE p()
+BEGIN
+  BEGIN
+    DECLARE v_inner INT;
+  END;
+  SET v_inner = 1;
+END;`;
+    expect(resolveAtOrNull(source, "v_inner = 1", 0, "mysql", 2)).toBeNull();
+  });
+
+  it("resolves SQL Server @variables and parameters within the current batch", () => {
+    const source = `CREATE PROCEDURE dbo.find_customer
+  @customer_id INT,
+  @name NVARCHAR(50)
+AS
+BEGIN
+  DECLARE @row_id INT;
+  DECLARE @count INT = 0, @extra INT;
+  SELECT @count = COUNT(*) FROM t WHERE id = @row_id AND name = @name;
+END
+GO
+SELECT @row_id;`;
+    expect(resolveAt(source, "@row_id AND", 0, "sqlserver", 1)?.nameSpan.start).toBe(source.indexOf("@row_id INT"));
+    expect(resolveAt(source, "@name;", 0, "sqlserver", 1)?.declaration.kind).toBe("parameter");
+    expect(resolveAt(source, "@count = COUNT", 0, "sqlserver", 1)?.nameSpan.start).toBe(source.indexOf("@count INT"));
+    expect(resolveAtOrNull(source, "SELECT @row_id;", 0, "sqlserver", 8)).toBeNull();
+  });
+
+  it("resolves PostgreSQL PL/pgSQL parameters and DECLARE variables in dollar-quoted bodies", () => {
+    const source = `CREATE OR REPLACE FUNCTION public.f(p_user text, p_limit int DEFAULT 10) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_count int := 0;
+  v_name text;
+BEGIN
+  DECLARE
+    v_inner int;
+  BEGIN
+    v_inner := 1;
+  END;
+  SELECT count(*) INTO v_count FROM users WHERE name = p_user;
+END;
+$$;`;
+    expect(resolveAt(source, "p_user;", 0, "postgres", 2)?.declaration.kind).toBe("parameter");
+    expect(resolveAt(source, "v_count FROM", 0, "postgres", 2)?.nameSpan.start).toBe(source.indexOf("v_count int"));
+    expect(resolveAt(source, "v_inner := 1", 0, "postgres", 2)?.nameSpan.start).toBe(source.indexOf("v_inner int"));
+  });
+});
