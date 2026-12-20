@@ -232,7 +232,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         // 0a. Oracle PL/SQL local declarations (parameters, variables, cursors, exceptions):
         //     a local name shadows package members and table/column metadata, so resolve it
         //     inside the current document before asking the package or the dictionary.
-        const localDeclarationNavigation = resolveLocalDeclarationNavigation({ source: doc, position: pos, identity, dialectId });
+        const localDeclarationNavigation = resolveLocalDeclarationNavigation({ source: doc, position: pos, identity, dialectId, databaseType: effectiveDatabaseType });
         if (localDeclarationNavigation) {
           const { start, end } = localDeclarationNavigation.nameSpan;
           if (view.value === currentView && currentView.state.doc === clickedDocument) jumpToSqlRange({ from: start, to: end }, { from: start, to: end });

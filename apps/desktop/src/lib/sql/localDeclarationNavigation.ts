@@ -15,11 +15,12 @@ import { isOracleAttributeReferenceAt, parseOracleLocalDeclarations } from "@/li
 import { parseMysqlLocalDeclarations } from "@/lib/sql/mysqlLocalDeclarations";
 import { parseSqlServerLocalDeclarations } from "@/lib/sql/sqlServerLocalDeclarations";
 import { parsePostgresLocalDeclarations } from "@/lib/sql/postgresLocalDeclarations";
+import { parseDb2LocalDeclarations } from "@/lib/sql/db2LocalDeclarations";
 
 export type { LocalDeclaration, LocalDeclarationKind, LocalDeclarationNavigation } from "@/lib/sql/localDeclarationModel";
 
 const cache = new Map<string, LocalScope[]>();
-const MAX_CACHE_ENTRIES = 4;
+const MAX_CACHE_ENTRIES = 6;
 
 function cachedScopes(dialectId: string, source: string): LocalScope[] {
   const key = `${dialectId}:${source}`;
@@ -42,6 +43,9 @@ function cachedScopes(dialectId: string, source: string): LocalScope[] {
       break;
     case "postgres":
       scopes = parsePostgresLocalDeclarations(source);
+      break;
+    case "db2":
+      scopes = parseDb2LocalDeclarations(source);
       break;
     default:
       scopes = [];
@@ -73,13 +77,16 @@ function localReferenceNameAt(position: number, identity: SqlObjectNavigationIde
  * current document. Returns null for unsupported dialects, attribute references
  * (`x%ROWTYPE`), record-field clicks and clicks on a declaration itself.
  */
-export function resolveLocalDeclarationNavigation(options: { source: string; position: number; identity: SqlObjectNavigationIdentity; dialectId: string }): LocalDeclarationNavigation | null {
-  const { source, position, identity, dialectId } = options;
-  if (dialectId !== "oracle" && dialectId !== "mysql" && dialectId !== "sqlserver" && dialectId !== "postgres") return null;
-  if (dialectId === "oracle" && isOracleAttributeReferenceAt(source, position)) return null;
+export function resolveLocalDeclarationNavigation(options: { source: string; position: number; identity: SqlObjectNavigationIdentity; dialectId: string; databaseType?: string }): LocalDeclarationNavigation | null {
+  const { source, position, identity, dialectId, databaseType } = options;
+  // DB2 has no semantic dialect adapter of its own and resolves to "generic"; pick its
+  // parser from the connection's database type instead.
+  const localDialectId = databaseType === "db2" ? "db2" : dialectId;
+  if (localDialectId !== "oracle" && localDialectId !== "mysql" && localDialectId !== "sqlserver" && localDialectId !== "postgres" && localDialectId !== "db2") return null;
+  if (localDialectId === "oracle" && isOracleAttributeReferenceAt(source, position)) return null;
   const reference = localReferenceNameAt(position, identity);
   if (!reference) return null;
 
-  const scopes = cachedScopes(dialectId, source);
-  return findLocalDeclaration(scopes, position, reference, dialectId);
+  const scopes = cachedScopes(localDialectId, source);
+  return findLocalDeclaration(scopes, position, reference, localDialectId);
 }

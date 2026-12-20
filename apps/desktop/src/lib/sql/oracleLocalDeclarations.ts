@@ -1,15 +1,18 @@
 /**
  * PL/SQL (Oracle and Oracle-compatible) local declaration scopes.
  *
- * One token pass builds the scope tree (package / routine / block / trigger / cursor)
- * and records each declaration with its name span.
+ * One token pass builds the scope tree (package / type body / routine / block / trigger /
+ * cursor / loop / case) and records each declaration with its name span: parameters,
+ * variables, constants, cursors, exceptions, local types, nested subprograms, labels,
+ * implicit FOR-loop variables, trigger REFERENCING aliases and the implicit SELF of a
+ * type-body member routine.
  */
 
 import type { SqlSemanticToken } from "@/lib/sql/semantic/types";
 import { tokenIsIdentifier, tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
-import { identifierDeclaration, type LocalDeclaration, type LocalDeclarationKind, type LocalScope } from "@/lib/sql/localDeclarationModel";
+import { identifierDeclaration, identifierName, type LocalDeclaration, type LocalDeclarationKind, type LocalScope } from "@/lib/sql/localDeclarationModel";
 
-type ScopeKind = "script" | "package" | "routine" | "block" | "trigger" | "cursor" | "case";
+type ScopeKind = "script" | "package" | "type_body" | "routine" | "block" | "trigger" | "cursor" | "case" | "loop";
 type ScopeState = "declaration" | "body";
 
 interface Scope extends LocalScope {
@@ -23,7 +26,7 @@ interface ScopeFrame {
 }
 
 const DECLARATION_MODIFIERS = new Set(["member", "static", "constructor", "overriding", "map", "order", "final", "instantiable"]);
-const ROUTINE_HEADER_KEYWORDS = new Set(["is", "as", "authid", "return", "deterministic", "pipelined", "result_cache", "parallel_enable", "sharing", "accessible", "language", "external", "mle", "default", "using", "aggregate"]);
+const ROUTINE_HEADER_KEYWORDS = new Set(["is", "as", "authid", "return", "deterministic", "pipelined", "result_cache", "parallel_enable", "sharing", "accessible", "language", "external", "mle", "default", "using", "aggregate", "relies_on"]);
 const EXTERNAL_BODY_KEYWORDS = new Set(["language", "external", "mle"]);
 
 /**
@@ -84,7 +87,7 @@ function parseParameterList(tokens: readonly SqlSemanticToken[], openIndex: numb
   return index;
 }
 
-type RoutineHeaderResult = { kind: "invalid" } | { kind: "forward"; next: number } | { kind: "implemented"; next: number; parameters: LocalDeclaration[] };
+type RoutineHeaderResult = { kind: "invalid" } | { kind: "forward"; next: number; nameToken: SqlSemanticToken } | { kind: "implemented"; next: number; nameToken: SqlSemanticToken; parameters: LocalDeclaration[] };
 
 function parseRoutineHeader(tokens: readonly SqlSemanticToken[], startIndex: number): RoutineHeaderResult {
   let index = startIndex + 1;
@@ -108,21 +111,26 @@ function parseRoutineHeader(tokens: readonly SqlSemanticToken[], startIndex: num
     const token = tokens[index]!;
     if (token.depth === 0) {
       if (token.kind === "word" && (token.normalized === "is" || token.normalized === "as")) {
+        // `RETURN SELF AS RESULT` is a constructor header clause, not the body opener.
+        const afterKeyword = tokens[index + 1];
+        if (afterKeyword?.kind === "word" && afterKeyword.normalized === "result") {
+          index += 2;
+          continue;
+        }
         index += 1;
         const bodyWord = tokens[index];
         if (bodyWord?.kind === "word" && EXTERNAL_BODY_KEYWORDS.has(bodyWord.normalized)) {
           const end = skipToSemicolonOrBoundary(tokens, index);
-          return { kind: "forward", next: end.found ? end.next : end.next + 1 };
+          return { kind: "forward", next: end.found ? end.next : end.next + 1, nameToken: name };
         }
-        return { kind: "implemented", next: index, parameters };
+        return { kind: "implemented", next: index, nameToken: name, parameters };
       }
-      if (token.text === ";") return { kind: "forward", next: index + 1 };
+      if (token.text === ";") return { kind: "forward", next: index + 1, nameToken: name };
     }
     index += 1;
   }
   return { kind: "invalid" };
 }
-
 /** `PACKAGE [BODY] name ... IS|AS` → index after IS/AS, or null when this is not a package header. */
 function parsePackageHeader(tokens: readonly SqlSemanticToken[], startIndex: number): number | null {
   let index = startIndex + 1;
@@ -141,17 +149,115 @@ function parsePackageHeader(tokens: readonly SqlSemanticToken[], startIndex: num
   return null;
 }
 
-/** `TRIGGER name ... DECLARE|BEGIN` → state and index after the body opener, or null. */
-function parseTriggerHeader(tokens: readonly SqlSemanticToken[], startIndex: number): { next: number; state: ScopeState } | null {
+/** `TYPE BODY name IS|AS` → name (database-folded) and index after IS/AS. */
+function parseTypeBodyHeader(tokens: readonly SqlSemanticToken[], startIndex: number): { next: number; typeName: string } | null {
+  let index = startIndex + 1;
+  if (!(tokens[index]?.kind === "word" && tokens[index]!.normalized === "body")) return null;
+  index += 1;
+  const name = tokens[index];
+  if (!tokenIsIdentifier(name)) return null;
+  index += 1;
+  if (tokens[index]?.text === "." && tokenIsIdentifier(tokens[index + 1])) index += 2;
+  const typeName = name.kind === "quoted_identifier" ? identifierName(name) : identifierName(name).toUpperCase();
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    if (token.depth === 0) {
+      if (token.kind === "word" && (token.normalized === "is" || token.normalized === "as")) return { next: index + 1, typeName };
+      if (token.text === ";") return null;
+    }
+    index += 1;
+  }
+  return null;
+}
+
+/** `TYPE name AS OBJECT (attr type, ...)` → object attributes (not member methods). */
+function parseTypeSpecAttributes(tokens: readonly SqlSemanticToken[], startIndex: number): { typeName: string; declarations: LocalDeclaration[] } | null {
+  let index = startIndex + 1;
+  if (!tokenIsIdentifier(tokens[index])) return null;
+  if (tokens[index]!.kind === "word" && tokens[index]!.normalized === "body") return null;
+  const name = tokens[index]!;
+  index += 1;
+  if (tokens[index]?.text === "." && tokenIsIdentifier(tokens[index + 1])) index += 2;
+  let isObject = false;
+  let openIndex = -1;
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    if (token.depth === 0) {
+      if (token.kind === "word" && (token.normalized === "is" || token.normalized === "as")) {
+        index += 1;
+        continue;
+      }
+      if (token.kind === "word" && token.normalized === "object") {
+        isObject = true;
+        index += 1;
+        continue;
+      }
+      if (isObject && token.text === "(") {
+        openIndex = index;
+        break;
+      }
+      if (token.text === ";") return null;
+    }
+    index += 1;
+  }
+  if (openIndex < 0) return null;
+  const openDepth = tokens[openIndex]!.depth;
+  const declarations: LocalDeclaration[] = [];
+  let expectItemStart = true;
+  let skipMemberRoutine = false;
+  for (let cursor = openIndex + 1; cursor < tokens.length; cursor += 1) {
+    const token = tokens[cursor]!;
+    if (token.depth === openDepth && token.text === ")") break;
+    if (token.depth !== openDepth + 1) continue;
+    if (token.text === ",") {
+      expectItemStart = true;
+      skipMemberRoutine = false;
+      continue;
+    }
+    if (skipMemberRoutine) continue;
+    if (token.kind === "word" && ["member", "static", "constructor", "overriding", "map", "order", "final", "pragma", "not", "instantiable"].includes(token.normalized)) {
+      // A member method declaration owns no attribute; skip it up to the next comma.
+      if (token.normalized === "member" || token.normalized === "static" || token.normalized === "constructor" || token.normalized === "overriding" || token.normalized === "map" || token.normalized === "order") {
+        skipMemberRoutine = true;
+      }
+      continue;
+    }
+    if (!expectItemStart) continue;
+    expectItemStart = false;
+    if (tokenIsIdentifier(token)) declarations.push(identifierDeclaration(token, "variable"));
+  }
+  const typeName = name.kind === "quoted_identifier" ? identifierName(name) : identifierName(name).toUpperCase();
+  return { typeName, declarations };
+}
+
+/** `TRIGGER name ... [REFERENCING NEW AS alias OLD AS alias] ... DECLARE|BEGIN` */
+function parseTriggerHeader(tokens: readonly SqlSemanticToken[], startIndex: number): { next: number; state: ScopeState; declarations: LocalDeclaration[] } | null {
   let index = startIndex + 1;
   if (!tokenIsIdentifier(tokens[index])) return null;
   index += 1;
   if (tokens[index]?.text === "." && tokenIsIdentifier(tokens[index + 1])) index += 2;
+  const declarations: LocalDeclaration[] = [];
+  let referencing = false;
   while (index < tokens.length) {
     const token = tokens[index]!;
     if (token.depth === 0 && token.kind === "word") {
-      if (token.normalized === "declare") return { next: index + 1, state: "declaration" };
-      if (token.normalized === "begin") return { next: index + 1, state: "body" };
+      if (token.normalized === "declare") return { next: index + 1, state: "declaration", declarations };
+      if (token.normalized === "begin") return { next: index + 1, state: "body", declarations };
+      if (token.normalized === "referencing") {
+        referencing = true;
+        index += 1;
+        continue;
+      }
+      if (referencing && (token.normalized === "new" || token.normalized === "old")) {
+        let cursor = index + 1;
+        if (tokens[cursor]?.kind === "word" && tokens[cursor]!.normalized === "as") cursor += 1;
+        const alias = tokens[cursor];
+        if (tokenIsIdentifier(alias)) {
+          declarations.push(identifierDeclaration(alias, "variable"));
+          index = cursor + 1;
+          continue;
+        }
+      }
     }
     if (token.depth === 0 && token.text === ";") return null;
     index += 1;
@@ -164,6 +270,16 @@ export function parseOracleLocalDeclarations(source: string): LocalScope[] {
   const scopes: Scope[] = [];
   const rootScope: Scope = { kind: "script", start: 0, end: source.length, declarations: [] };
   const stack: ScopeFrame[] = [{ scope: rootScope, state: "body" }];
+
+  // Collect object type attributes up front so a type body in the same document can
+  // resolve unqualified attribute references in its member methods.
+  const typeAttributes = new Map<string, LocalDeclaration[]>();
+  for (let scan = 0; scan < tokens.length; scan += 1) {
+    const token = tokens[scan]!;
+    if (token.depth !== 0 || token.kind !== "word" || token.normalized !== "type") continue;
+    const spec = parseTypeSpecAttributes(tokens, scan);
+    if (spec) typeAttributes.set(spec.typeName, spec.declarations);
+  }
 
   const currentDeclarationScope = (): Scope => {
     for (let index = stack.length - 1; index >= 0; index -= 1) {
@@ -184,10 +300,35 @@ export function parseOracleLocalDeclarations(source: string): LocalScope[] {
     stack.push({ scope, state: "body" });
   };
 
+  const pushRoutine = (start: number, header: Extract<RoutineHeaderResult, { kind: "implemented" } | { kind: "forward" }>, parent: Scope) => {
+    // Nested subprograms are local names of their enclosing routine/block/type body.
+    // Package members are left to the package navigation (spec declaration opens the body).
+    if (parent.kind !== "package" && parent.kind !== "script") {
+      parent.declarations.push(identifierDeclaration(header.nameToken, "subprogram"));
+    }
+    if (header.kind !== "implemented") return;
+    const declarations = [...header.parameters];
+    if (parent.kind === "type_body") {
+      declarations.push({ name: "SELF", quoted: false, kind: "self", nameSpan: header.nameToken.span });
+    }
+    pushScope("routine", "declaration", start, declarations);
+  };
+
   const handleEnd = (index: number): number => {
     const next = tokens[index + 1];
     const nextWord = next?.kind === "word" ? next.normalized : "";
-    if (nextWord === "if" || nextWord === "loop") return index + 2;
+    if (nextWord === "if") return index + 2;
+    if (nextWord === "loop") {
+      let cursor = index + 2;
+      if (tokenIsIdentifier(tokens[cursor]) && tokens[cursor + 1]?.text === ";") cursor += 2;
+      else if (tokens[cursor]?.text === ";") cursor += 1;
+      const top = stack[stack.length - 1]!;
+      if (top.scope.kind === "loop") {
+        top.scope.end = tokens[cursor - 1]?.span.end ?? tokens[index]!.span.end;
+        stack.pop();
+      }
+      return cursor;
+    }
     const top = stack[stack.length - 1]!;
     if (nextWord === "case") {
       if (top.scope.kind === "case") {
@@ -211,6 +352,7 @@ export function parseOracleLocalDeclarations(source: string): LocalScope[] {
     return cursor;
   };
 
+  let pendingLoopVar: SqlSemanticToken | undefined;
   let index = 0;
   while (index < tokens.length) {
     const token = tokens[index]!;
@@ -220,6 +362,13 @@ export function parseOracleLocalDeclarations(source: string): LocalScope[] {
     }
     const top = stack[stack.length - 1]!;
     const word = token.kind === "word" ? token.normalized : "";
+
+    // `<<label>>` precedes a block or loop and is visible inside it.
+    if (token.text === "<" && tokens[index + 1]?.text === "<" && tokenIsIdentifier(tokens[index + 2]) && tokens[index + 3]?.text === ">" && tokens[index + 4]?.text === ">") {
+      top.scope.declarations.push(identifierDeclaration(tokens[index + 2]!, "label"));
+      index += 5;
+      continue;
+    }
 
     if (word === "case") {
       pushCase(token);
@@ -254,6 +403,13 @@ export function parseOracleLocalDeclarations(source: string): LocalScope[] {
           index = next;
           continue;
         }
+      } else if (word === "type") {
+        const body = parseTypeBodyHeader(tokens, index);
+        if (body) {
+          pushScope("type_body", "declaration", token.span.start, typeAttributes.get(body.typeName) ?? []);
+          index = body.next;
+          continue;
+        }
       } else if (word === "procedure" || word === "function") {
         const header = parseRoutineHeader(tokens, index);
         if (header.kind === "implemented") {
@@ -268,7 +424,7 @@ export function parseOracleLocalDeclarations(source: string): LocalScope[] {
       } else if (word === "trigger") {
         const trigger = parseTriggerHeader(tokens, index);
         if (trigger) {
-          pushScope("trigger", trigger.state, token.span.start);
+          pushScope("trigger", trigger.state, token.span.start, trigger.declarations);
           index = trigger.next;
           continue;
         }
@@ -280,12 +436,8 @@ export function parseOracleLocalDeclarations(source: string): LocalScope[] {
     if (top.state === "declaration") {
       if (word === "procedure" || word === "function") {
         const header = parseRoutineHeader(tokens, index);
-        if (header.kind === "implemented") {
-          pushScope("routine", "declaration", token.span.start, header.parameters);
-          index = header.next;
-          continue;
-        }
-        if (header.kind === "forward") {
+        if (header.kind === "implemented" || header.kind === "forward") {
+          pushRoutine(token.span.start, header, top.scope);
           index = header.next;
           continue;
         }
@@ -355,6 +507,29 @@ export function parseOracleLocalDeclarations(source: string): LocalScope[] {
         index = skipped.next;
         continue;
       }
+    }
+
+    // Body: implicit FOR-loop variable (`FOR i IN 1..10 LOOP`, `FOR rec IN cursor LOOP`)
+    // and FORALL loop variable (`FORALL i IN ...`).
+    if ((word === "for" || word === "forall") && top.state === "body") {
+      const variable = tokens[index + 1];
+      const inKeyword = tokens[index + 2];
+      if (tokenIsIdentifier(variable) && inKeyword?.kind === "word" && inKeyword.normalized === "in") {
+        if (word === "forall") {
+          top.scope.declarations.push(identifierDeclaration(variable, "loop_variable"));
+        } else {
+          pendingLoopVar = variable;
+        }
+      }
+      index += 1;
+      continue;
+    }
+    if (word === "loop" && top.state === "body") {
+      const declarations = pendingLoopVar ? [identifierDeclaration(pendingLoopVar, "loop_variable")] : [];
+      pendingLoopVar = undefined;
+      pushScope("loop", "body", token.span.start, declarations);
+      index += 1;
+      continue;
     }
 
     index += 1;

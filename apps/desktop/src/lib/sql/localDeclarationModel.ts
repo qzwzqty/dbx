@@ -1,7 +1,7 @@
 import type { SqlSemanticToken } from "@/lib/sql/semantic/types";
 import { unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
 
-export type LocalDeclarationKind = "parameter" | "variable" | "constant" | "cursor" | "exception" | "type";
+export type LocalDeclarationKind = "parameter" | "variable" | "constant" | "cursor" | "exception" | "type" | "subprogram" | "label" | "loop_variable" | "self";
 
 export interface LocalDeclaration {
   /** Unquoted identifier text, case preserved. */
@@ -43,7 +43,7 @@ export function containsPosition(span: { start: number; end: number }, position:
 }
 
 export function normalizeLocalName(name: string, quoted: boolean, dialectId: string): string {
-  if (dialectId === "oracle") return quoted ? name : name.toUpperCase();
+  if (dialectId === "oracle" || dialectId === "db2") return quoted ? name : name.toUpperCase();
   if (dialectId === "postgres") return quoted ? name : name.toLowerCase();
   return name.toLowerCase();
 }
