@@ -254,7 +254,16 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         if (typeReference) {
           if (typeReference.clicked === "column") {
             const schema = typeReference.table.schema ? dictionaryName(typeReference.table.schema, typeReference.table.schemaQuoted) : preferredTableSchema;
-            emit("clickColumn", [{ name: typeReference.column.name, table: typeReference.table.name, schema }]);
+            // The column panel matches `col.name === matchedCol.name` against dictionary
+            // metadata, which stores unquoted Oracle identifiers uppercase; the source
+            // reference is usually lowercase. Send the dictionary spelling.
+            emit("clickColumn", [
+              {
+                name: dictionaryName(typeReference.column.name, typeReference.column.quoted),
+                table: typeReference.table.quoted ? typeReference.table.name : typeReference.table.name.toUpperCase(),
+                schema,
+              },
+            ]);
             return;
           }
           if (typeReference.clicked === "table") {
