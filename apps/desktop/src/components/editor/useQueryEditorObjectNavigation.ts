@@ -1,18 +1,21 @@
 import type { EditorView as EditorViewType } from "@codemirror/view";
+import * as api from "@/lib/backend/api";
 import { getSqlCompletionContext } from "@/lib/sql/sqlCompletion";
 import { resolveSqlDialectId, sqlSemanticDialectFor } from "@/lib/sql/semantic/dialect";
 import { effectiveDatabaseTypeForConnection, objectListSchemaForConnection } from "@/lib/database/jdbcDialect";
 import { findCteColumnResolution, findCteReferenceAt } from "@/lib/sql/semantic/cteNavigation";
-import { resolveOraclePackageMemberNavigation } from "@/lib/sql/oraclePackageMemberNavigation";
+import { resolveOraclePackageMemberNavigation, resolveOraclePackageMemberFromSource } from "@/lib/sql/oraclePackageMemberNavigation";
+import { parseAnchoredTypeReferenceAt } from "@/lib/sql/oracleTypeReferenceNavigation";
+import { resolveLocalDeclarationNavigation, resolveLocalRowFieldReference } from "@/lib/sql/localDeclarationNavigation";
 import { MAX_ALIAS_HIGHLIGHT_SQL_LENGTH, sqlAliasHighlightGroups } from "@/lib/sql/semantic/aliasHighlights";
 import { resolveSqlStatementWindow } from "@/lib/sql/sqlStatementWindow";
 import { extractIdentifierDetailsAt, isSqlKeyword, matchSqlObject, matchTable, resolveSqlObjectNavigationIdentity, sqlObjectNavigationTarget, sqlObjectNavigationTargetFromIdentity, sqlObjectNavigationTypeFromCompletionObjectType, type SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
-import { matchHoverTableCandidates, pickHoverObjectMatch, resolveHoverTableLookupTarget } from "@/lib/editor/hoverTableLookup";
+import { matchHoverTableCandidates, pickHoverObjectMatch, pickHoverTableMatch, resolveHoverTableLookupTarget } from "@/lib/editor/hoverTableLookup";
 import { stabilizeUnfocusedQueryEditorPointerDown } from "@/lib/editor/queryEditorUnfocusedPointer";
 import { usesQueryEditorObjectNavigationModifier } from "@/lib/editor/queryEditorPointerSelection";
 import { queryTableCandidateAtSqlPosition, queryTableNavigationTargetAtSqlPosition } from "@/lib/sql/queryCursorTableTarget";
 import type { SqlCompletionObject, SqlCompletionReferencedTable, SqlCompletionTable } from "@/lib/sql/sqlCompletion";
-import type { Ref, ShallowRef } from "vue";
+import { ref, type Ref, type ShallowRef } from "vue";
 import type { QueryEditorProps } from "./queryEditorTypes";
 import type { useConnectionStore } from "@/stores/connectionStore";
 import type { useSettingsStore } from "@/stores/settingsStore";
@@ -46,6 +49,29 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
   const SEMANTIC_SQL_COMPLETION_ENABLED = options.semanticCompletionEnabled;
   const MAX_COMPLETION_TABLES = options.maxCompletionTables;
   const tableNavigationHoverClass = "query-editor--table-navigation-hover";
+  const objectNavigationPendingClass = "query-editor--object-navigation-pending";
+  const objectNavigationPending = ref(false);
+  const objectNavigationPendingPoint = ref<{ x: number; y: number } | null>(null);
+  let objectNavigationSequence = 0;
+
+  function setObjectNavigationPending(active: boolean) {
+    objectNavigationPending.value = active;
+    editorRef.value?.classList.toggle(objectNavigationPendingClass, active);
+  }
+
+  function beginObjectNavigationPending(event: MouseEvent): number {
+    const sequence = ++objectNavigationSequence;
+    const rect = editorRef.value?.getBoundingClientRect();
+    objectNavigationPendingPoint.value = rect ? { x: event.clientX - rect.left, y: event.clientY - rect.top } : null;
+    setObjectNavigationPending(true);
+    return sequence;
+  }
+
+  function finishObjectNavigationPending(sequence: number) {
+    if (sequence !== objectNavigationSequence) return;
+    setObjectNavigationPending(false);
+    objectNavigationPendingPoint.value = null;
+  }
 
   function jumpToSqlRange(target: { from: number; to: number }, highlight: { from: number; to: number }) {
     const currentView = view.value;
@@ -141,6 +167,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
     endNativeSelectionDrag();
     event.preventDefault();
     setTimeout(async () => {
+      const pendingSequence = beginObjectNavigationPending(event);
       try {
         // A click on the qualifier jumps to its declaration. A click on the
         // field continues through the existing CTE/column navigation.
@@ -173,6 +200,13 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         const isRelationColumnList = identity.role === "relation_column_list";
         const connectionConfig = connectionStore.getConfig(props.connectionId!);
         const effectiveDatabaseType = (props.databaseType && props.databaseType !== "jdbc" ? props.databaseType : effectiveDatabaseTypeForConnection(connectionConfig)) ?? props.databaseType;
+        // Oracle-family dictionary lookups (ALL_PROCEDURES / ALL_OBJECTS / DBMS_METADATA) compare
+        // names case-sensitively: unquoted source identifiers are stored uppercase, quoted
+        // mixed-case ones keep their written case. Normalize before any metadata request.
+        const oracleFamily = effectiveDatabaseType === "oracle" || effectiveDatabaseType === "oceanbase-oracle" || effectiveDatabaseType === "dameng" || effectiveDatabaseType === "yashandb" || effectiveDatabaseType === "oscar" || effectiveDatabaseType === "xugu";
+        const upperFoldingDictionary = oracleFamily || effectiveDatabaseType === "db2";
+        const dictionaryName = (value: string, quoted?: boolean) => (upperFoldingDictionary && !quoted ? value.toUpperCase() : value);
+        const metadataName = (value: string, quoted?: boolean) => dictionaryName(sqlSemanticDialectFor({ databaseType: effectiveDatabaseType }).normalizeIdentifier(value, quoted), quoted);
         const damengLoginSchema = objectListSchemaForConnection(connectionConfig) || undefined;
         const preferredTableSchema = props.schema ?? damengLoginSchema;
         const tableLookup = resolveHoverTableLookupTarget({
@@ -225,6 +259,89 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
             }
           } catch (error) {
             console.warn("[DBX] CTE ctrl+click resolution failed:", error);
+          }
+        }
+
+        // 0a. Local declarations (parameters, variables, cursors, exceptions, labels,
+        //     loop variables) in Oracle PL/SQL, PostgreSQL PL/pgSQL, MySQL/MariaDB,
+        //     SQL Server and DB2 SQL PL: a local name shadows package members and
+        //     table/column metadata, so resolve it inside the current document first.
+        const localDeclarationNavigation = resolveLocalDeclarationNavigation({ source: doc, position: pos, identity, dialectId, databaseType: effectiveDatabaseType });
+        if (localDeclarationNavigation) {
+          const { start, end } = localDeclarationNavigation.nameSpan;
+          if (view.value === currentView && currentView.state.doc === clickedDocument) jumpToSqlRange({ from: start, to: end }, { from: start, to: end });
+          return;
+        }
+
+        // 0a-1. `%ROWTYPE` record field (`lr_row.enable_flag`, PostgreSQL `r_order.status`):
+        //       the record mirrors a table's columns, so a click on a field opens that
+        //       column's metadata panel. The record itself resolves to its declaration in 0a.
+        const rowField = resolveLocalRowFieldReference({ source: doc, position: pos, identity, dialectId, databaseType: effectiveDatabaseType });
+        if (rowField) {
+          const tableName = metadataName(rowField.rowType.table, rowField.rowType.tableQuoted);
+          const schema = rowField.rowType.schema ? dictionaryName(rowField.rowType.schema, rowField.rowType.schemaQuoted) : preferredTableSchema;
+          emit("clickColumn", [
+            {
+              name: metadataName(rowField.field.name, rowField.field.quoted),
+              table: tableName,
+              schema,
+            },
+          ]);
+          return;
+        }
+
+        // 0a-2. Anchored column types (`table.column%TYPE` in Oracle/PostgreSQL, MariaDB
+        //       `TYPE OF table.column`, DB2 `ANCHOR DATA TYPE TO table.column`) in a
+        //       declaration section: there is no SQL statement here for the completion
+        //       parser to find a referenced table in, so the click only sees
+        //       `qualifier.name`. Resolve the table (jump to its data/DDL like a normal
+        //       table click) or the column (column panel).
+        const typeReference = parseAnchoredTypeReferenceAt({ source: doc, position: pos, identity, dialectId, databaseType: effectiveDatabaseType });
+        if (typeReference) {
+          // `record.field%TYPE` where `record` is a local variable/parameter names a field
+          // of that record, not a table column; a local declaration shadows the table name.
+          const localBase = identity.parts.length === 2 ? resolveLocalDeclarationNavigation({ source: doc, position: identity.start, identity, dialectId, databaseType: effectiveDatabaseType }) : null;
+          if (localBase) return;
+          if (typeReference.clicked === "column") {
+            const schema = typeReference.table.schema ? dictionaryName(typeReference.table.schema, typeReference.table.schemaQuoted) : preferredTableSchema;
+            // The column panel matches `col.name === matchedCol.name` against dictionary
+            // metadata, which stores unquoted identifiers folded per dialect; the source
+            // reference may use another case. Send the dictionary spelling.
+            emit("clickColumn", [
+              {
+                name: metadataName(typeReference.column.name, typeReference.column.quoted),
+                table: metadataName(typeReference.table.name, typeReference.table.quoted),
+                schema,
+              },
+            ]);
+            return;
+          }
+          if (typeReference.clicked === "table") {
+            const schema = typeReference.table.schema ? dictionaryName(typeReference.table.schema, typeReference.table.schemaQuoted) : undefined;
+            const cachedTables = connectionStore.lookupLocalCompletionTables(props.connectionId!, props.database!, typeReference.table.name, MAX_COMPLETION_TABLES, schema ?? preferredTableSchema, props.catalog);
+            const cached = pickHoverTableMatch(typeReference.table.name, cachedTables, schema ?? preferredTableSchema);
+            let matched = cached ?? null;
+            if (!matched && !usesLocalOnlyCompletionMetadata()) {
+              try {
+                const remoteTables = await connectionStore.listCompletionTables(props.connectionId!, props.database!, typeReference.table.name, 20, schema ?? preferredTableSchema, !schema, props.schema, props.catalog);
+                completionMetadata.cachedTables = mergeCompletionTables(remoteTables, completionMetadata.cachedTables);
+                matched = pickHoverTableMatch(typeReference.table.name, remoteTables, schema ?? preferredTableSchema);
+              } catch (error) {
+                console.warn("[DBX] %TYPE table ctrl+click lookup failed:", error);
+              }
+            }
+            emit(
+              "clickTable",
+              sqlObjectNavigationTarget({
+                name: matched?.name ?? metadataName(typeReference.table.name, typeReference.table.quoted),
+                database: props.database,
+                schema: matched?.schema ?? schema ?? preferredTableSchema,
+                ...(matched?.type ? { type: matched.type } : {}),
+                ...(typeReference.table.quoted ? { nameQuoted: true } : {}),
+                ...(typeReference.table.schemaQuoted ? { schemaQuoted: true } : {}),
+              }),
+            );
+            return;
           }
         }
 
@@ -293,6 +410,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           const unqualifiedObjectSchema = tableLookup.preferGlobalFirst ? undefined : (tableLookup.schema ?? props.schema);
 
           if (identity.parts.length === 2 && identity.qualifier) {
+            const qualifierName = dictionaryName(identity.qualifier, identity.qualifierQuoted);
             const localObjects = connectionStore.lookupLocalCompletionObjects(props.connectionId!, props.database!, objectNameFilter, MAX_COMPLETION_TABLES, props.schema);
             let matchedObject = matchNavigationObject(localObjects);
             if (matchedObject && openMatchedObject(matchedObject)) return true;
@@ -300,12 +418,12 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
             if (!usesLocalOnlyCompletionMetadata()) {
               try {
                 // Prefer package.member under session schema (Oracle common: PKG.MEMBER()).
-                const packageObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, props.schema, identity.qualifier, false, props.schema, ["routine"]);
+                const packageObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, props.schema, qualifierName, false, props.schema, ["routine"]);
                 matchedObject = matchSqlObject(identifier, packageObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
 
                 // Then schema.routine with qualifier as owner.
-                const schemaObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, identity.qualifier, undefined, false, props.schema, ["routine"]);
+                const schemaObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, qualifierName, undefined, false, props.schema, ["routine"]);
                 matchedObject = matchSqlObject(identifier, schemaObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
               } catch (error) {
@@ -316,13 +434,15 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           }
 
           if (identity.parts.length >= 3) {
-            const localObjects = connectionStore.lookupLocalCompletionObjects(props.connectionId!, props.database!, objectNameFilter, MAX_COMPLETION_TABLES, objectSchemaHint);
+            const parentName = objectParentHint ? dictionaryName(objectParentHint, identity.qualifierQuoted) : undefined;
+            const schemaName = objectSchemaHint ? dictionaryName(objectSchemaHint, identity.schemaQuoted) : undefined;
+            const localObjects = connectionStore.lookupLocalCompletionObjects(props.connectionId!, props.database!, objectNameFilter, MAX_COMPLETION_TABLES, schemaName);
             let matchedObject = matchNavigationObject(localObjects);
             if (matchedObject && openMatchedObject(matchedObject)) return true;
 
             if (!usesLocalOnlyCompletionMetadata()) {
               try {
-                const scopedObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, objectSchemaHint, objectParentHint, false, props.schema, ["routine"]);
+                const scopedObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, schemaName, parentName, false, props.schema, ["routine"]);
                 matchedObject = matchSqlObject(identifier, scopedObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
               } catch (error) {
@@ -402,6 +522,52 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           if (!isRelationColumnList && (await tryOpenMatchingRoutine())) return;
         }
 
+        // 1c-2. Oracle 跨包引用 `PKG.MEMBER`（例如 system_api_pkg.success）：成员可能是
+        //       包级常量/变量/类型/异常/游标，不是独立对象，数据字典和 completion 都查不到。
+        //       表/例程元数据都没命中后，取 owning 包源码（包体优先，退回包头）定位声明。
+        //       只对看起来是包名的限定名尝试（本地 completion 里该名字是 package，或缓存尚未填充），
+        //       避免对 `alias.column` 之类引用做无谓的取源往返。
+        if (identity.role !== "routine_call" && identity.parts.length === 2 && identity.qualifier && !usesLocalOnlyCompletionMetadata()) {
+          if (effectiveDatabaseType === "oracle" || effectiveDatabaseType === "oceanbase-oracle" || effectiveDatabaseType === "dameng") {
+            const qualifierLower = identity.qualifier.toLowerCase();
+            const localObjects = connectionStore.lookupLocalCompletionObjects(props.connectionId!, props.database!, identity.qualifier, MAX_COMPLETION_TABLES, props.schema);
+            const qualifierExact = localObjects.filter((object) => object.name.toLowerCase() === qualifierLower);
+            const qualifierIsKnownPackage = qualifierExact.some((object) => object.type === "package");
+            if (qualifierIsKnownPackage || qualifierExact.length === 0) {
+              try {
+                const packageSchema = (props.schema || props.database || "").toUpperCase();
+                const packageName = dictionaryName(identity.qualifier, identity.qualifierQuoted);
+                await connectionStore.ensureConnected(props.connectionId!);
+                for (const objectType of ["PACKAGE_BODY", "PACKAGE"] as const) {
+                  let sourceText = "";
+                  try {
+                    const source = await api.getObjectSource(props.connectionId!, props.database!, packageSchema, packageName, objectType, undefined, undefined, props.catalog ? { catalog: props.catalog } : undefined);
+                    sourceText = source?.source ?? "";
+                  } catch {
+                    // Try the next owning source kind; a package without a body only has PACKAGE.
+                    continue;
+                  }
+                  if (!sourceText.trim()) continue;
+                  const target = resolveOraclePackageMemberFromSource({
+                    source: sourceText,
+                    schema: packageSchema,
+                    packageName,
+                    sourceObjectType: objectType,
+                    name: identity.name,
+                    nameQuoted: identity.nameQuoted,
+                  });
+                  if (target) {
+                    emit("openObjectSource", target, false);
+                    return;
+                  }
+                }
+              } catch (error) {
+                console.warn("[DBX] Package member ctrl+click source lookup failed:", error);
+              }
+            }
+          }
+        }
+
         // 1d. Optimistic routine open only for confirmed call sites after metadata + table checks.
         if (isRoutineCall) {
           const optimistic = sqlObjectNavigationTargetFromIdentity(identity, {
@@ -470,8 +636,16 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         if (referencedTables.length === 0) {
           return;
         }
-        // 3. Fetch columns — if qualifier, only check matching table; otherwise check all
-        const tablesToCheck = qualifier ? referencedTables.filter((rt) => rt.alias?.toLowerCase() === qualifier.toLowerCase() || rt.name.toLowerCase() === qualifier.toLowerCase()) : referencedTables;
+        // 3. Fetch columns — if qualifier, only check matching table; otherwise check all.
+        // The same table can legitimately appear multiple times in the extracted references
+        // (e.g. both UNION branches of a large PL/SQL query), so dedupe before fetching.
+        const seenTables = new Set<string>();
+        const tablesToCheck = (qualifier ? referencedTables.filter((rt) => rt.alias?.toLowerCase() === qualifier.toLowerCase() || rt.name.toLowerCase() === qualifier.toLowerCase()) : referencedTables).filter((rt) => {
+          const key = `${(rt.schema ?? "").toLowerCase()}\u0000${rt.name.toLowerCase()}\u0000${(rt.alias ?? "").toLowerCase()}`;
+          if (seenTables.has(key)) return false;
+          seenTables.add(key);
+          return true;
+        });
 
         if (tablesToCheck.length === 0 && qualifier) {
           return;
@@ -482,6 +656,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           table: string;
           schema?: string;
         }> = [];
+        const seenColumns = new Set<string>();
 
         for (const refTable of tablesToCheck) {
           const cacheKey = completionCacheKey(refTable);
@@ -500,10 +675,14 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           }
           for (const col of cols) {
             if (col.name.toLowerCase() === colLower) {
+              const schema = col.schema || refTable.schema;
+              const columnKey = `${(schema ?? "").toLowerCase()}\u0000${refTable.name.toLowerCase()}\u0000${col.name.toLowerCase()}`;
+              if (seenColumns.has(columnKey)) continue;
+              seenColumns.add(columnKey);
               matchedCols.push({
                 name: col.name,
                 table: refTable.name,
-                schema: col.schema || refTable.schema,
+                schema,
               });
             }
           }
@@ -514,6 +693,8 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         }
       } catch (e) {
         console.error("[DBX] Ctrl+click error:", e);
+      } finally {
+        finishObjectNavigationPending(pendingSequence);
       }
     }, 0);
     return true;
@@ -527,7 +708,10 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
   function dispose() {
     window.removeEventListener("keyup", clearTableNavigationHoverOnModifierRelease);
     window.removeEventListener("blur", clearTableNavigationHover);
+    objectNavigationSequence += 1;
+    setObjectNavigationPending(false);
+    objectNavigationPendingPoint.value = null;
   }
 
-  return { clearTableNavigationHover, updateTableNavigationHover, onEditorMouseDown, attach, dispose };
+  return { clearTableNavigationHover, updateTableNavigationHover, onEditorMouseDown, attach, dispose, objectNavigationPending, objectNavigationPendingPoint };
 }

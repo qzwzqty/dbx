@@ -36,7 +36,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { DatabaseType, ObjectSourceKind, OracleTriggerMetadata, PackageMemberFocus } from "@/types/database";
-import { findOraclePackageMember } from "@/lib/sql/oraclePackageMembers";
+import { findOraclePackageFocus } from "@/lib/sql/oraclePackageMembers";
 const OracleInvalidObjectsDialog = defineAsyncComponent(() => import("@/components/objects/OracleInvalidObjectsDialog.vue"));
 
 const props = withDefaults(
@@ -227,7 +227,7 @@ watch(
 function revealFocusMember(displayed: string) {
   const focus = props.focusMember;
   if (!focus || !displayed) return;
-  const member = findOraclePackageMember(displayed, focus);
+  const member = findOraclePackageFocus(displayed, focus);
   if (!member) return;
   sourceRevealRequest.value = { id: ++sourceRevealSequence, line: member.line, column: 1 };
 }

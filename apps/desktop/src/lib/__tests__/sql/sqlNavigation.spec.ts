@@ -271,6 +271,21 @@ describe("call-site navigation helpers", () => {
     expect(resolveSqlObjectNavigationIdentity(sql, pos)?.role).toBe("relation_column_list");
   });
 
+  it("does not treat Oracle (+) outer-join columns as routine calls", () => {
+    const sql = "SELECT * FROM orders o, docs d WHERE o.id = d.order_id(+) AND d.matnr = o.matnr";
+    const pos = sql.indexOf("d.order_id") + 2;
+    expect(isSqlCallSiteIdentifierAt(sql, pos, "oracle")).toBe(false);
+    expect(isSqlRoutineCallNavigationCandidate(sql, pos, "oracle")).toBe(false);
+    const identity = resolveSqlObjectNavigationIdentity(sql, pos, "oracle");
+    expect(identity?.role).toBe("unknown");
+    expect(identity?.followedByParen).toBe(false);
+    expect(identity?.twoPartAmbiguous).toBe(false);
+    expect(identity?.identifier).toBe("d.order_id");
+    // A real routine call still classifies as routine_call.
+    const call = "BEGIN PAYROLL.CALC_TAX(); END;";
+    expect(resolveSqlObjectNavigationIdentity(call, call.indexOf("CALC_TAX"), "oracle")?.role).toBe("routine_call");
+  });
+
   it("builds optimistic targets preferring package.member for ambiguous two-part calls", () => {
     const sql = "BEGIN\n  PAYROLL.CALC_TAX();\nEND;";
     const identity = resolveSqlObjectNavigationIdentity(sql, sql.indexOf("CALC_TAX"));

@@ -1204,12 +1204,12 @@ export interface ObjectStatistics {
 export type ObjectSourceKind = "VIEW" | "MATERIALIZED_VIEW" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT" | "SEQUENCE" | "SYNONYM" | "JOB" | "PACKAGE" | "PACKAGE_BODY" | "TYPE" | "TYPE_BODY";
 
 /**
- * 包内某个子程序的身份：打开包源码后用它把光标定位到该子程序上。
+ * 包内某个成员的身份：打开包源码后用它把光标定位到该成员上。
  * `signature` 是数据字典给出的形参文本，仅用于重载消歧。
  */
 export interface PackageMemberFocus {
   name: string;
-  kind: "procedure" | "function";
+  kind: "procedure" | "function" | "variable" | "constant" | "type" | "exception" | "cursor";
   signature?: string;
 }
 

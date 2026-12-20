@@ -136,7 +136,7 @@ export interface ExtractedSqlIdentifierPart {
   quoted: boolean;
 }
 
-export type SqlObjectNavigationType = "table" | "view" | "materialized_view" | "procedure" | "function" | "package" | "package_body" | "sequence" | "synonym" | "trigger" | "index";
+export type SqlObjectNavigationType = "table" | "view" | "materialized_view" | "procedure" | "function" | "package" | "package_body" | "sequence" | "synonym" | "trigger" | "index" | "variable" | "constant" | "type" | "exception" | "cursor";
 
 /**
  * Semantic role of a Ctrl/Cmd+clicked identifier for navigation.
@@ -157,6 +157,8 @@ export interface SqlObjectNavigationTarget {
   /** Owning package/type name for Oracle package members (or trigger parent table). */
   parentName?: string;
   parentSchema?: string;
+  /** Explicit owning-source kind for package members (spec vs body); routines default to PACKAGE_BODY. */
+  packageMemberSource?: Extract<ObjectSourceKind, "PACKAGE" | "PACKAGE_BODY">;
   /** Quote metadata so Oracle keeps mixed-case identities (`"MiXeDProc"`). */
   nameQuoted?: boolean;
   schemaQuoted?: boolean;
@@ -215,6 +217,7 @@ export function sqlObjectNavigationTarget(table: SqlObjectNavigationTarget): Sql
     ...(table.signature ? { signature: table.signature } : {}),
     ...(table.parentName ? { parentName: table.parentName } : {}),
     ...(table.parentSchema ? { parentSchema: table.parentSchema } : {}),
+    ...(table.packageMemberSource ? { packageMemberSource: table.packageMemberSource } : {}),
     ...(table.nameQuoted ? { nameQuoted: true } : {}),
     ...(table.schemaQuoted ? { schemaQuoted: true } : {}),
     ...(table.parentNameQuoted ? { parentNameQuoted: true } : {}),
@@ -224,6 +227,13 @@ export function sqlObjectNavigationTarget(table: SqlObjectNavigationTarget): Sql
 
 export function isSqlObjectNavigationRoutineType(type?: SqlObjectNavigationType): boolean {
   return type === "procedure" || type === "function" || type === "package" || type === "package_body" || type === "sequence" || type === "synonym" || type === "trigger";
+}
+
+const PACKAGE_MEMBER_TYPES = new Set<SqlObjectNavigationType>(["procedure", "function", "variable", "constant", "type", "exception", "cursor"]);
+
+/** True for navigation targets that are a member inside an Oracle package (routine or package-level declaration). */
+export function isSqlObjectNavigationPackageMemberType(type?: SqlObjectNavigationType): boolean {
+  return !!type && PACKAGE_MEMBER_TYPES.has(type);
 }
 
 export function sqlObjectHoverDetail(table: SqlObjectNavigationTarget): string {
@@ -247,8 +257,8 @@ export function sqlObjectNavigationTableType(table: SqlObjectNavigationTarget): 
  * ALL_SOURCE can load the owning package body rather than a missing standalone routine.
  */
 export function sqlObjectNavigationSourceKind(table: SqlObjectNavigationTarget): ObjectSourceKind | undefined {
-  if (table.parentName && (table.type === "procedure" || table.type === "function")) {
-    return "PACKAGE_BODY";
+  if (table.parentName && isSqlObjectNavigationPackageMemberType(table.type)) {
+    return table.packageMemberSource ?? "PACKAGE_BODY";
   }
   switch (table.type) {
     case "view":
@@ -281,13 +291,13 @@ export function sqlObjectNavigationSourceKind(table: SqlObjectNavigationTarget):
  * member inside it, so the cursor can land on the implementation rather than line 1.
  */
 export function sqlObjectNavigationPackageMember(table: SqlObjectNavigationTarget): PackageMemberFocus | null {
-  if (!table.parentName || (table.type !== "procedure" && table.type !== "function") || !table.name) return null;
-  return { name: table.name, kind: table.type, ...(table.signature ? { signature: table.signature } : {}) };
+  if (!table.parentName || !isSqlObjectNavigationPackageMemberType(table.type) || !table.name) return null;
+  return { name: table.name, kind: table.type as PackageMemberFocus["kind"], ...(table.signature ? { signature: table.signature } : {}) };
 }
 
 /** Object name to pass to getObjectSource (package body uses the package name). */
 export function sqlObjectNavigationSourceName(table: SqlObjectNavigationTarget): string {
-  if (table.parentName && (table.type === "procedure" || table.type === "function")) {
+  if (table.parentName && isSqlObjectNavigationPackageMemberType(table.type)) {
     return table.parentName;
   }
   return table.name;
@@ -295,7 +305,7 @@ export function sqlObjectNavigationSourceName(table: SqlObjectNavigationTarget):
 
 /** Schema/owner for getObjectSource. */
 export function sqlObjectNavigationSourceSchema(table: SqlObjectNavigationTarget, fallbackSchema?: string): string | undefined {
-  if (table.parentName && (table.type === "procedure" || table.type === "function")) {
+  if (table.parentName && isSqlObjectNavigationPackageMemberType(table.type)) {
     return table.parentSchema || table.schema || fallbackSchema;
   }
   return table.schema || fallbackSchema;
@@ -464,6 +474,20 @@ export function extractIdentifierAt(doc: string, pos: number, dialectId = "gener
 }
 
 /**
+ * Oracle's `(+)` outer-join operator: a parenthesized plus that follows a column
+ * reference (`zb1.matnr(+)`). It must not be mistaken for a routine-call argument list.
+ */
+export function isSqlOuterJoinOperatorAt(doc: string, openIndex: number): boolean {
+  if (doc[openIndex] !== "(") return false;
+  let index = openIndex + 1;
+  while (index < doc.length && /\s/.test(doc[index] ?? "")) index += 1;
+  if (doc[index] !== "+") return false;
+  index += 1;
+  while (index < doc.length && /\s/.test(doc[index] ?? "")) index += 1;
+  return doc[index] === ")";
+}
+
+/**
  * True when the identifier at `pos` is immediately followed by `(` (after optional whitespace).
  * Not sufficient alone for routine navigation — also see {@link isSqlRelationColumnListContext}.
  */
@@ -472,7 +496,7 @@ export function isSqlCallSiteIdentifierAt(doc: string, pos: number, dialectId = 
   if (!located) return false;
   let cursor = located.end;
   while (cursor < doc.length && /\s/.test(doc[cursor] ?? "")) cursor += 1;
-  return doc[cursor] === "(";
+  return doc[cursor] === "(" && !isSqlOuterJoinOperatorAt(doc, cursor);
 }
 
 /**
@@ -502,7 +526,7 @@ export function isSqlRoutineCallNavigationCandidate(doc: string, pos: number, di
   if (!located) return false;
   let cursor = located.end;
   while (cursor < doc.length && /\s/.test(doc[cursor] ?? "")) cursor += 1;
-  if (doc[cursor] !== "(") return false;
+  if (doc[cursor] !== "(" || isSqlOuterJoinOperatorAt(doc, cursor)) return false;
   return !isSqlRelationColumnListContext(doc.slice(0, located.start));
 }
 
@@ -520,7 +544,7 @@ export function resolveSqlObjectNavigationIdentity(doc: string, pos: number, dia
 
   let cursor = located.end;
   while (cursor < doc.length && /\s/.test(doc[cursor] ?? "")) cursor += 1;
-  const followedByParen = doc[cursor] === "(";
+  const followedByParen = doc[cursor] === "(" && !isSqlOuterJoinOperatorAt(doc, cursor);
   const relationColumnList = followedByParen && isSqlRelationColumnListContext(doc.slice(0, located.start));
 
   let role: SqlObjectNavigationRole = "unknown";

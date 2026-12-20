@@ -1,5 +1,6 @@
 import type { SqlSemanticToken } from "@/lib/sql/semantic/types";
 import { tokenizeSqlSemantic, tokenIsIdentifier, unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
+import { oraclePackageDeclarations } from "@/lib/sql/oracleLocalDeclarations";
 
 /**
  * Oracle 包源码里的一个子程序头。
@@ -32,10 +33,25 @@ export interface OraclePackageMemberEntry {
 /** 要定位的成员身份。`signature` 用于重载消歧，取数据字典给出的形参文本。 */
 export interface OraclePackageMemberQuery {
   name: string;
-  kind?: "procedure" | "function";
+  kind?: "procedure" | "function" | "variable" | "constant" | "type" | "exception" | "cursor";
   signature?: string;
   /** 源码里这个名字是带引号写的：Oracle 下引号标识符大小写敏感，不能再退回大小写不敏感匹配。 */
   nameQuoted?: boolean;
+}
+
+export type OraclePackageDeclarationKind = "variable" | "constant" | "type" | "exception" | "cursor";
+
+/** A package-level variable, constant, type, exception or cursor declaration. */
+export interface OraclePackageDeclarationEntry {
+  name: string;
+  databaseName: string;
+  kind: OraclePackageDeclarationKind;
+  /** Character offset of the declaration name (for editor navigation). */
+  offset: number;
+  nameStart: number;
+  nameEnd: number;
+  /** 1-based line number. */
+  line: number;
 }
 
 function unquoteIdentifierText(raw: string): string {
@@ -224,4 +240,52 @@ export function findOraclePackageMember(source: string, query: OraclePackageMemb
  */
 export function oraclePackageMemberHeaderAt(source: string, position: number): OraclePackageMemberEntry | null {
   return oraclePackageMemberEntries(source).find((entry) => position >= entry.nameStart && position <= entry.nameEnd) ?? null;
+}
+
+const DECLARATION_KINDS = new Set<OraclePackageDeclarationKind>(["variable", "constant", "type", "exception", "cursor"]);
+
+function lineNumberAt(source: string, offset: number): number {
+  let line = 1;
+  let lineEnd = source.indexOf("\n");
+  while (lineEnd !== -1 && lineEnd < offset) {
+    line += 1;
+    lineEnd = source.indexOf("\n", lineEnd + 1);
+  }
+  return line;
+}
+
+/** Package-level variable/constant/type/exception/cursor declarations, in source order. */
+export function oraclePackageDeclarationEntries(source: string): readonly OraclePackageDeclarationEntry[] {
+  const entries: OraclePackageDeclarationEntry[] = [];
+  for (const declaration of oraclePackageDeclarations(source)) {
+    if (!DECLARATION_KINDS.has(declaration.kind as OraclePackageDeclarationKind)) continue;
+    entries.push({
+      name: declaration.name,
+      databaseName: declaration.quoted ? declaration.name : declaration.name.toUpperCase(),
+      kind: declaration.kind as OraclePackageDeclarationKind,
+      offset: declaration.nameSpan.start,
+      nameStart: declaration.nameSpan.start,
+      nameEnd: declaration.nameSpan.end,
+      line: lineNumberAt(source, declaration.nameSpan.start),
+    });
+  }
+  return entries;
+}
+
+/** Locate a package-level variable/constant/type/exception/cursor declaration. */
+export function findOraclePackageDeclaration(source: string, query: OraclePackageMemberQuery): OraclePackageDeclarationEntry | null {
+  const wanted = unquoteIdentifierText(query.name);
+  if (!wanted) return null;
+  const all = oraclePackageDeclarationEntries(source).filter((entry) => !query.kind || entry.kind === query.kind);
+  const exact = all.filter((entry) => entry.name === wanted);
+  if (exact.length) return exact[0]!;
+  if (query.nameQuoted) return null;
+  return all.find((entry) => entry.name.toUpperCase() === wanted.toUpperCase()) ?? null;
+}
+
+/** Locate any package-level member (subprogram or declaration) for a focus request. */
+export function findOraclePackageFocus(source: string, focus: OraclePackageMemberQuery): { line: number } | null {
+  if (focus.kind === "procedure" || focus.kind === "function") return findOraclePackageMember(source, focus);
+  if (focus.kind) return findOraclePackageDeclaration(source, focus);
+  return findOraclePackageMember(source, focus) ?? findOraclePackageDeclaration(source, focus);
 }

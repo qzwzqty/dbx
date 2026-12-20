@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { oraclePackageMemberSourceRequest, resolveOraclePackageMemberNavigation, type OraclePackageSourceContext } from "@/lib/sql/oraclePackageMemberNavigation";
+import { oraclePackageMemberSourceRequest, resolveOraclePackageMemberFromSource, resolveOraclePackageMemberNavigation, type OraclePackageSourceContext } from "@/lib/sql/oraclePackageMemberNavigation";
 import { resolveSqlObjectNavigationIdentity } from "@/lib/sql/sqlNavigation";
 
 const SPEC = `CREATE OR REPLACE PACKAGE LLMES.BZ_EM_PRO AS
@@ -231,5 +231,94 @@ describe("oraclePackageMemberSourceRequest", () => {
   it("ignores targets that are not package members", () => {
     expect(oraclePackageMemberSourceRequest({ name: "STANDALONE", type: "procedure" })).toBeNull();
     expect(oraclePackageMemberSourceRequest({ name: "SOME_PKG", type: "package" })).toBeNull();
+  });
+});
+
+describe("package-level declaration navigation", () => {
+  const PACKAGE_WITH_CONSTANTS = `CREATE OR REPLACE PACKAGE SYSTEM_API_PKG AS
+  SUCCESS CONSTANT NUMBER := 1;
+  FAILURE CONSTANT NUMBER := 0;
+  g_counter NUMBER := 0;
+  TYPE t_ids IS TABLE OF NUMBER;
+  e_custom EXCEPTION;
+  CURSOR c_all IS SELECT id FROM items;
+  PROCEDURE do_work(p_id NUMBER);
+END SYSTEM_API_PKG;`;
+
+  const BODY_WITH_CONSTANTS = `CREATE OR REPLACE PACKAGE BODY SYSTEM_API_PKG AS
+  SUCCESS CONSTANT NUMBER := 1;
+  FAILURE CONSTANT NUMBER := 0;
+  g_counter NUMBER := 0;
+
+  PROCEDURE do_work(p_id NUMBER) IS
+  BEGIN
+    IF p_id > 0 THEN
+      g_counter := SUCCESS;
+    END IF;
+  END do_work;
+END SYSTEM_API_PKG;`;
+
+  it("jumps to a package-level constant declaration inside the package body", () => {
+    const resolved = resolveAt(BODY_WITH_CONSTANTS, bodyContext, "g_counter := SUCCESS", 13);
+    expect(resolved?.kind).toBe("document");
+    expect(resolved?.entry.kind).toBe("constant");
+    expect(resolved?.entry.name).toBe("SUCCESS");
+    expect(resolved?.entry.line).toBe(2);
+  });
+
+  it("returns a declaration target from a package body so a query tab can open and focus it", () => {
+    const resolved = resolveAt(BODY_WITH_CONSTANTS, bodyContext, "g_counter := SUCCESS", 0);
+    expect(resolved?.kind).toBe("document");
+    expect(resolved?.entry.kind).toBe("variable");
+    expect(resolved?.entry.name).toBe("g_counter");
+  });
+
+  it("jumps to a package-level constant declaration from a reference in the package spec", () => {
+    const source = `CREATE OR REPLACE PACKAGE SYSTEM_API_PKG AS
+  SUCCESS CONSTANT NUMBER := 1;
+  c_default NUMBER := SUCCESS;
+END SYSTEM_API_PKG;`;
+    const resolved = resolveAt(source, specContext, ":= SUCCESS", 3);
+    expect(resolved?.kind).toBe("document");
+    expect(resolved?.entry.kind).toBe("constant");
+    expect(resolved?.entry.line).toBe(2);
+    // The declaration name itself is not a navigation target.
+    expect(resolveAt(source, specContext, "SUCCESS CONSTANT")).toBeNull();
+  });
+
+  it("resolves a cross-package declaration target for a query-tab reference", () => {
+    const target = resolveOraclePackageMemberFromSource({
+      source: PACKAGE_WITH_CONSTANTS,
+      schema: "HMCS",
+      packageName: "SYSTEM_API_PKG",
+      sourceObjectType: "PACKAGE",
+      name: "success",
+    });
+    expect(target).toEqual({
+      name: "SUCCESS",
+      type: "constant",
+      schema: "HMCS",
+      parentName: "SYSTEM_API_PKG",
+      parentSchema: "HMCS",
+      packageMemberSource: "PACKAGE",
+    });
+    expect(oraclePackageMemberSourceRequest(target!)).toEqual({
+      name: "SYSTEM_API_PKG",
+      objectType: "PACKAGE",
+      schema: "HMCS",
+      focusMember: { name: "SUCCESS", kind: "constant" },
+    });
+  });
+
+  it("prefers the package body when the same declaration exists in both spec and body", () => {
+    const target = resolveOraclePackageMemberFromSource({
+      source: BODY_WITH_CONSTANTS,
+      schema: "HMCS",
+      packageName: "SYSTEM_API_PKG",
+      sourceObjectType: "PACKAGE_BODY",
+      name: "g_counter",
+    });
+    expect(target?.packageMemberSource).toBe("PACKAGE_BODY");
+    expect(target?.type).toBe("variable");
   });
 });

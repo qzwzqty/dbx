@@ -299,3 +299,11 @@ export function unquoteSqlSemanticIdentifier(tokenValue: SqlSemanticToken): stri
 export function tokenIsIdentifier(tokenValue: SqlSemanticToken | undefined): tokenValue is SqlSemanticToken {
   return !!tokenValue && (tokenValue.kind === "word" || tokenValue.kind === "quoted_identifier");
 }
+
+/**
+ * Oracle's `(+)` outer-join operator: a parenthesized plus that follows a column
+ * reference (`zb1.matnr(+)`). It must not be mistaken for a routine-call argument list.
+ */
+export function isOuterJoinOperatorParen(tokens: readonly SqlSemanticToken[], openIndex: number): boolean {
+  return tokens[openIndex]?.text === "(" && tokens[openIndex + 1]?.text === "+" && tokens[openIndex + 2]?.text === ")";
+}

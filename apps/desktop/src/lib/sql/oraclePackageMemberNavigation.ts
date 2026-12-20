@@ -8,7 +8,7 @@
 
 import { normalizeOracleNavigationTarget, sqlObjectNavigationPackageMember, sqlObjectNavigationSourceKind, sqlObjectNavigationSourceName, sqlObjectNavigationSourceSchema, sqlObjectNavigationTarget, type SqlObjectNavigationIdentity, type SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
 import type { ObjectSourceKind, PackageMemberFocus } from "@/types/database";
-import { findOraclePackageMember, oraclePackageMemberHeaderAt, type OraclePackageMemberEntry } from "@/lib/sql/oraclePackageMembers";
+import { findOraclePackageDeclaration, findOraclePackageMember, oraclePackageMemberHeaderAt, type OraclePackageDeclarationEntry, type OraclePackageMemberEntry } from "@/lib/sql/oraclePackageMembers";
 
 /** 当前源码 tab 正在显示的包（包头或包体）。 */
 export interface OraclePackageSourceContext {
@@ -19,9 +19,9 @@ export interface OraclePackageSourceContext {
 
 export type OraclePackageMemberNavigation =
   /** 实现就在当前文档里：在编辑器内跳过去，不要另开 tab。 */
-  | { kind: "document"; entry: OraclePackageMemberEntry }
+  | { kind: "document"; entry: OraclePackageMemberEntry | OraclePackageDeclarationEntry }
   /** 当前显示的是包头：打开同名包体，并把光标落在成员实现上。 */
-  | { kind: "packageBody"; entry: OraclePackageMemberEntry; target: SqlObjectNavigationTarget };
+  | { kind: "packageBody"; entry: OraclePackageMemberEntry | OraclePackageDeclarationEntry; target: SqlObjectNavigationTarget };
 
 /** 元数据名按库里存的样子来；混合大小写说明是带引号建的，不能再被 Oracle 规范化成全大写。 */
 function preserveOracleStoreCase(value?: string): boolean {
@@ -64,14 +64,96 @@ export function resolveOraclePackageMemberNavigation(options: { source: string; 
   if (parts === 2 && !referencesSameIdentifier(identity.qualifier ?? "", identity.qualifierQuoted, context.name)) return null;
 
   const header = parts === 1 ? oraclePackageMemberHeaderAt(source, position) : null;
-  if (parts === 1 && !header && identity.role !== "routine_call") return null;
-
   const wanted = identity.name;
-  // 点在头上时那个头就是答案；否则按名字在本文件里找。调用点没有签名可用，重载同名时
-  // {@link findOraclePackageMember} 会返回 null —— 这里不再强行挑一个「第一个实现」，
-  // 否则 Ctrl/Cmd+点击会悄悄跳到错误的重载。拿不准就交回元数据解析链。
-  const found = header ?? findOraclePackageMember(source, { name: wanted, nameQuoted: identity.nameQuoted });
-  if (!found) return null;
+
+  // 子程序：点在头上、调用点，或限定到本包的 `PKG.X`（如无括号的 `pkg.reset;`）。
+  // 裸名且既不是头也不是调用点时，可能只是包级变量/常量/类型/异常/游标引用（例如
+  // `IF v_flag THEN`），继续往下找声明，避免 `FROM` 后面同名的独立表被抢走。
+  if (header || parts === 2 || identity.role === "routine_call") {
+    // 点在头上时那个头就是答案；否则按名字在本文件里找。调用点没有签名可用，重载同名时
+    // {@link findOraclePackageMember} 会返回 null —— 这里不再强行挑一个「第一个实现」，
+    // 否则 Ctrl/Cmd+点击会悄悄跳到错误的重载。拿不准就交回元数据解析链。
+    const found = header ?? findOraclePackageMember(source, { name: wanted, nameQuoted: identity.nameQuoted });
+    if (found) return routineNavigation(source, found, identity, context);
+    if (identity.role === "routine_call") return null;
+  }
+
+  // 包级变量/常量/类型/异常/游标不是独立对象：声明就在当前包源码里，直接跳过去。
+  const declaration = findOraclePackageDeclaration(source, { name: wanted, nameQuoted: identity.nameQuoted });
+  if (!declaration) return null;
+  if (declaration.databaseName !== dictionaryName(wanted, identity.nameQuoted)) return null;
+  // 点在声明名字本身不跳。
+  if (position >= declaration.nameStart && position <= declaration.nameEnd) return null;
+  return { kind: "document", entry: declaration };
+}
+
+/**
+ * 从别处（查询页签或另一个包）引用 `PKG.MEMBER` 时，把包源码里找到的包级声明折成一个
+ * 导航目标：打开 owning 源码（包体优先，只有包头时用包头）并定位到声明行。
+ */
+export function oraclePackageDeclarationTarget(options: {
+  declaration: OraclePackageDeclarationEntry;
+  schema?: string;
+  packageName: string;
+  sourceObjectType: Extract<ObjectSourceKind, "PACKAGE" | "PACKAGE_BODY">;
+  referenceNameQuoted?: boolean;
+  referenceQualifierQuoted?: boolean;
+  referenceSchemaQuoted?: boolean;
+  packageNameQuoted?: boolean;
+}): SqlObjectNavigationTarget {
+  const { declaration, schema, packageName, sourceObjectType } = options;
+  return sqlObjectNavigationTarget({
+    name: declaration.name,
+    type: declaration.kind,
+    schema,
+    parentName: packageName,
+    parentSchema: schema,
+    packageMemberSource: sourceObjectType,
+    nameQuoted: options.referenceNameQuoted || preserveOracleStoreCase(declaration.name),
+    ...(schema ? { schemaQuoted: options.referenceSchemaQuoted || preserveOracleStoreCase(schema), parentSchemaQuoted: preserveOracleStoreCase(schema) } : {}),
+    parentNameQuoted: options.referenceQualifierQuoted || options.packageNameQuoted || preserveOracleStoreCase(packageName),
+  });
+}
+
+/**
+ * 把包源码里找到的成员折成导航目标：打开 owning 源码并定位到该成员。
+ * 供跨包引用（`PKG.MEMBER`）在数据字典查不到时使用。
+ */
+export function resolveOraclePackageMemberFromSource(options: { source: string; schema?: string; packageName: string; sourceObjectType: Extract<ObjectSourceKind, "PACKAGE" | "PACKAGE_BODY">; name: string; nameQuoted?: boolean }): SqlObjectNavigationTarget | null {
+  const { source, schema, packageName, sourceObjectType, name, nameQuoted } = options;
+  if (!source.trim() || !name) return null;
+
+  const declaration = findOraclePackageDeclaration(source, { name, nameQuoted });
+  if (declaration) {
+    return oraclePackageDeclarationTarget({
+      declaration,
+      schema,
+      packageName,
+      sourceObjectType,
+      referenceNameQuoted: nameQuoted,
+      packageNameQuoted: preserveOracleStoreCase(packageName),
+    });
+  }
+
+  const member = findOraclePackageMember(source, { name, nameQuoted });
+  if (!member) return null;
+  const signature = memberSignature(member);
+  return sqlObjectNavigationTarget({
+    name: member.name,
+    type: member.isFunction ? "function" : "procedure",
+    schema,
+    parentName: packageName,
+    parentSchema: schema,
+    packageMemberSource: sourceObjectType,
+    ...(signature ? { signature } : {}),
+    nameQuoted: nameQuoted || preserveOracleStoreCase(member.name),
+    ...(schema ? { schemaQuoted: preserveOracleStoreCase(schema), parentSchemaQuoted: preserveOracleStoreCase(schema) } : {}),
+    parentNameQuoted: preserveOracleStoreCase(packageName),
+  });
+}
+
+function routineNavigation(source: string, found: OraclePackageMemberEntry, identity: SqlObjectNavigationIdentity, context: OraclePackageSourceContext): OraclePackageMemberNavigation | null {
+  const wanted = identity.name;
   // 成员名也按引用方式折叠后再比：找回来的成员必须正是这个引用在 Oracle 里指向的那个。
   if (found.databaseName !== dictionaryName(wanted, identity.nameQuoted)) return null;
 
@@ -106,9 +188,10 @@ export function resolveOraclePackageMemberNavigation(options: { source: string; 
  *
  * 成员的签名不属于包体的取源身份 —— 混进去会让后端按重载去匹配一个并不存在的独立子程序。
  */
-export function oraclePackageMemberSourceRequest(target: SqlObjectNavigationTarget, fallbackSchema?: string): { name: string; objectType: Extract<ObjectSourceKind, "PACKAGE_BODY">; schema?: string; focusMember: PackageMemberFocus } | null {
+export function oraclePackageMemberSourceRequest(target: SqlObjectNavigationTarget, fallbackSchema?: string): { name: string; objectType: Extract<ObjectSourceKind, "PACKAGE" | "PACKAGE_BODY">; schema?: string; focusMember: PackageMemberFocus } | null {
   const normalized = normalizeOracleNavigationTarget(target);
   const focusMember = sqlObjectNavigationPackageMember(normalized);
-  if (!focusMember || sqlObjectNavigationSourceKind(normalized) !== "PACKAGE_BODY") return null;
-  return { name: sqlObjectNavigationSourceName(normalized), objectType: "PACKAGE_BODY", schema: sqlObjectNavigationSourceSchema(normalized, fallbackSchema), focusMember };
+  const objectType = sqlObjectNavigationSourceKind(normalized);
+  if (!focusMember || (objectType !== "PACKAGE_BODY" && objectType !== "PACKAGE")) return null;
+  return { name: sqlObjectNavigationSourceName(normalized), objectType, schema: sqlObjectNavigationSourceSchema(normalized, fallbackSchema), focusMember };
 }

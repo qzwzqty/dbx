@@ -114,7 +114,7 @@ import { loadVirtualRowIdentifier } from "@/lib/table/virtualRowIdentifier";
 import { loadObjectDdl } from "@/lib/metadata/objectDdlCache";
 import { MetadataTaskLimiter } from "@/lib/metadata/metadataTaskLimiter";
 import { formatDdlForDisplay } from "@/lib/sql/ddlDisplay";
-import { findOraclePackageMember } from "@/lib/sql/oraclePackageMembers";
+import { findOraclePackageFocus } from "@/lib/sql/oraclePackageMembers";
 import { createIndexTable } from "@/lib/sql/sqlMetadataRefresh";
 import { tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
 import { foldUnquotedTableIdentifier, tableStructureIdentifierComparisonKey } from "@/lib/table/tableStructureEditorState";
@@ -3816,8 +3816,8 @@ export const useQueryStore = defineStore("query", () => {
     const focus = tab?.objectSourceFocusMember;
     if (!tab || !focus || !tab.sql) return;
     tab.objectSourceFocusMember = undefined;
-    const member = findOraclePackageMember(tab.sql, focus);
-    // 包里没有这个子程序（例如只拿到了包头、或者包体里是另一个重载）：停在文件
+    const member = findOraclePackageFocus(tab.sql, focus);
+    // 包里没有这个成员（例如只拿到了包头、或者包体里是另一个重载）：停在文件
     // 开头，不要把光标丢到一个猜出来的位置上——跳错比不跳更难发现。
     if (!member) return;
     tab.editorRevealRequest = { id: ++contentRevealSeq, line: member.line, column: 1 };
