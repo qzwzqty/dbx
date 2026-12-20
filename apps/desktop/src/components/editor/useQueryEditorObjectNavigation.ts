@@ -5,11 +5,12 @@ import { resolveSqlDialectId, sqlSemanticDialectFor } from "@/lib/sql/semantic/d
 import { effectiveDatabaseTypeForConnection, objectListSchemaForConnection } from "@/lib/database/jdbcDialect";
 import { findCteColumnResolution, findCteReferenceAt } from "@/lib/sql/semantic/cteNavigation";
 import { resolveOraclePackageMemberNavigation, resolveOraclePackageMemberFromSource } from "@/lib/sql/oraclePackageMemberNavigation";
+import { parseOracleTypeReferenceAt } from "@/lib/sql/oracleTypeReferenceNavigation";
 import { resolveLocalDeclarationNavigation } from "@/lib/sql/localDeclarationNavigation";
 import { MAX_ALIAS_HIGHLIGHT_SQL_LENGTH, sqlAliasHighlightGroups } from "@/lib/sql/semantic/aliasHighlights";
 import { resolveSqlStatementWindow } from "@/lib/sql/sqlStatementWindow";
 import { extractIdentifierDetailsAt, isSqlKeyword, matchSqlObject, matchTable, resolveSqlObjectNavigationIdentity, sqlObjectNavigationTarget, sqlObjectNavigationTargetFromIdentity, sqlObjectNavigationTypeFromCompletionObjectType, type SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
-import { matchHoverTableCandidates, pickHoverObjectMatch, resolveHoverTableLookupTarget } from "@/lib/editor/hoverTableLookup";
+import { matchHoverTableCandidates, pickHoverObjectMatch, pickHoverTableMatch, resolveHoverTableLookupTarget } from "@/lib/editor/hoverTableLookup";
 import { stabilizeUnfocusedQueryEditorPointerDown } from "@/lib/editor/queryEditorUnfocusedPointer";
 import { usesQueryEditorObjectNavigationModifier } from "@/lib/editor/queryEditorPointerSelection";
 import { queryTableCandidateAtSqlPosition, queryTableNavigationTargetAtSqlPosition } from "@/lib/sql/queryCursorTableTarget";
@@ -243,6 +244,46 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           const { start, end } = localDeclarationNavigation.nameSpan;
           if (view.value === currentView && currentView.state.doc === clickedDocument) jumpToSqlRange({ from: start, to: end }, { from: start, to: end });
           return;
+        }
+
+        // 0a-2. Oracle `table.column%TYPE` / `schema.table.column%TYPE` in a PL/SQL declaration
+        //       section: there is no SQL statement here for the completion parser to find a
+        //       referenced table in, so the click only sees `qualifier.name`. Resolve the table
+        //       (jump to its data/DDL like a normal table click) or the column (column panel).
+        const typeReference = parseOracleTypeReferenceAt({ source: doc, position: pos, identity, dialectId });
+        if (typeReference) {
+          if (typeReference.clicked === "column") {
+            const schema = typeReference.table.schema ? dictionaryName(typeReference.table.schema, typeReference.table.schemaQuoted) : preferredTableSchema;
+            emit("clickColumn", [{ name: typeReference.column.name, table: typeReference.table.name, schema }]);
+            return;
+          }
+          if (typeReference.clicked === "table") {
+            const schema = typeReference.table.schema ? dictionaryName(typeReference.table.schema, typeReference.table.schemaQuoted) : undefined;
+            const cachedTables = connectionStore.lookupLocalCompletionTables(props.connectionId!, props.database!, typeReference.table.name, MAX_COMPLETION_TABLES, schema ?? preferredTableSchema, props.catalog);
+            const cached = pickHoverTableMatch(typeReference.table.name, cachedTables, schema ?? preferredTableSchema);
+            let matched = cached ?? null;
+            if (!matched && !usesLocalOnlyCompletionMetadata()) {
+              try {
+                const remoteTables = await connectionStore.listCompletionTables(props.connectionId!, props.database!, typeReference.table.name, 20, schema ?? preferredTableSchema, !schema, props.schema, props.catalog);
+                completionMetadata.cachedTables = mergeCompletionTables(remoteTables, completionMetadata.cachedTables);
+                matched = pickHoverTableMatch(typeReference.table.name, remoteTables, schema ?? preferredTableSchema);
+              } catch (error) {
+                console.warn("[DBX] %TYPE table ctrl+click lookup failed:", error);
+              }
+            }
+            emit(
+              "clickTable",
+              sqlObjectNavigationTarget({
+                name: matched?.name ?? (typeReference.table.quoted ? typeReference.table.name : typeReference.table.name.toUpperCase()),
+                database: props.database,
+                schema: matched?.schema ?? schema ?? preferredTableSchema,
+                ...(matched?.type ? { type: matched.type } : {}),
+                ...(typeReference.table.quoted ? { nameQuoted: true } : {}),
+                ...(typeReference.table.schemaQuoted ? { schemaQuoted: true } : {}),
+              }),
+            );
+            return;
+          }
         }
 
         // 0b. Oracle 包源码：包里的名字先问这个包自己。包头的 `PROCEDURE X(...);` 是声明、
