@@ -33,6 +33,7 @@ import { useQueryEditorCompletion } from "./useQueryEditorCompletion";
 import { useQueryEditorCompletionMetadata } from "./useQueryEditorCompletionMetadata";
 import { ref, onMounted, onBeforeUnmount, onActivated, onDeactivated, watch, shallowRef, computed, nextTick } from "vue";
 import { useI18n } from "vue-i18n";
+import { Loader2 } from "@lucide/vue";
 
 import { EditorState as CodeMirrorEditorState, Transaction } from "@codemirror/state";
 import type { Text } from "@codemirror/state";
@@ -711,7 +712,7 @@ const objectNavigation = useQueryEditorObjectNavigation({
   endNativeSelectionDrag,
   emit,
 });
-const { clearTableNavigationHover, updateTableNavigationHover, onEditorMouseDown } = objectNavigation;
+const { clearTableNavigationHover, updateTableNavigationHover, onEditorMouseDown, objectNavigationPending, objectNavigationPendingPoint } = objectNavigation;
 
 const zoomCommitScheduler = createEditorZoomCommitScheduler((fontSize) => {
   if (settingsStore.editorSettings.fontSize === fontSize) return;
@@ -3666,6 +3667,11 @@ defineExpose({
         />
       </QueryEditorContextMenu>
       <div v-show="queryEditorDropCaret" data-query-editor-drop-caret class="pointer-events-none absolute z-20 w-0.5 rounded-full bg-primary/70" :style="queryEditorDropCaretStyle" />
+      <div v-if="objectNavigationPending" class="pointer-events-none absolute z-30 translate-x-2 translate-y-2" :style="{ left: `${objectNavigationPendingPoint?.x ?? 0}px`, top: `${objectNavigationPendingPoint?.y ?? 0}px` }" aria-hidden="true">
+        <span class="flex h-5 w-5 items-center justify-center rounded-full bg-background/90 shadow-sm ring-1 ring-border">
+          <Loader2 class="h-3.5 w-3.5 animate-spin text-primary" />
+        </span>
+      </div>
       <EditorGotoLinePanel ref="gotoLinePanelRef" :view="view" @open="searchPanelRef?.closeSearch()" />
     </div>
     <SqlExecutionTargetPicker v-if="pickerVisible" :candidates="pickerCandidates" :active-index="pickerActiveIndex" :anchor="pickerAnchor" @update:active-index="onPickerActiveIndexChange" @confirm="onPickerConfirm" @cancel="closePicker" />
@@ -3751,6 +3757,11 @@ defineExpose({
 .query-editor--table-navigation-hover :deep(.cm-content),
 .query-editor--table-navigation-hover :deep(.cm-line) {
   cursor: pointer;
+}
+
+.query-editor--object-navigation-pending :deep(.cm-content),
+.query-editor--object-navigation-pending :deep(.cm-line) {
+  cursor: progress;
 }
 
 :deep(.cm-db-execution-preview) {

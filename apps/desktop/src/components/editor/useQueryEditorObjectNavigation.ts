@@ -15,7 +15,7 @@ import { stabilizeUnfocusedQueryEditorPointerDown } from "@/lib/editor/queryEdit
 import { usesQueryEditorObjectNavigationModifier } from "@/lib/editor/queryEditorPointerSelection";
 import { queryTableCandidateAtSqlPosition, queryTableNavigationTargetAtSqlPosition } from "@/lib/sql/queryCursorTableTarget";
 import type { SqlCompletionObject, SqlCompletionReferencedTable, SqlCompletionTable } from "@/lib/sql/sqlCompletion";
-import type { Ref, ShallowRef } from "vue";
+import { ref, type Ref, type ShallowRef } from "vue";
 import type { QueryEditorProps } from "./queryEditorTypes";
 import type { useConnectionStore } from "@/stores/connectionStore";
 import type { useSettingsStore } from "@/stores/settingsStore";
@@ -49,6 +49,29 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
   const SEMANTIC_SQL_COMPLETION_ENABLED = options.semanticCompletionEnabled;
   const MAX_COMPLETION_TABLES = options.maxCompletionTables;
   const tableNavigationHoverClass = "query-editor--table-navigation-hover";
+  const objectNavigationPendingClass = "query-editor--object-navigation-pending";
+  const objectNavigationPending = ref(false);
+  const objectNavigationPendingPoint = ref<{ x: number; y: number } | null>(null);
+  let objectNavigationSequence = 0;
+
+  function setObjectNavigationPending(active: boolean) {
+    objectNavigationPending.value = active;
+    editorRef.value?.classList.toggle(objectNavigationPendingClass, active);
+  }
+
+  function beginObjectNavigationPending(event: MouseEvent): number {
+    const sequence = ++objectNavigationSequence;
+    const rect = editorRef.value?.getBoundingClientRect();
+    objectNavigationPendingPoint.value = rect ? { x: event.clientX - rect.left, y: event.clientY - rect.top } : null;
+    setObjectNavigationPending(true);
+    return sequence;
+  }
+
+  function finishObjectNavigationPending(sequence: number) {
+    if (sequence !== objectNavigationSequence) return;
+    setObjectNavigationPending(false);
+    objectNavigationPendingPoint.value = null;
+  }
 
   function jumpToSqlRange(target: { from: number; to: number }, highlight: { from: number; to: number }) {
     const currentView = view.value;
@@ -144,6 +167,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
     endNativeSelectionDrag();
     event.preventDefault();
     setTimeout(async () => {
+      const pendingSequence = beginObjectNavigationPending(event);
       try {
         // A click on the qualifier jumps to its declaration. A click on the
         // field continues through the existing CTE/column navigation.
@@ -656,6 +680,8 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         }
       } catch (e) {
         console.error("[DBX] Ctrl+click error:", e);
+      } finally {
+        finishObjectNavigationPending(pendingSequence);
       }
     }, 0);
     return true;
@@ -669,7 +695,10 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
   function dispose() {
     window.removeEventListener("keyup", clearTableNavigationHoverOnModifierRelease);
     window.removeEventListener("blur", clearTableNavigationHover);
+    objectNavigationSequence += 1;
+    setObjectNavigationPending(false);
+    objectNavigationPendingPoint.value = null;
   }
 
-  return { clearTableNavigationHover, updateTableNavigationHover, onEditorMouseDown, attach, dispose };
+  return { clearTableNavigationHover, updateTableNavigationHover, onEditorMouseDown, attach, dispose, objectNavigationPending, objectNavigationPendingPoint };
 }
