@@ -539,6 +539,23 @@ export function parseOracleLocalDeclarations(source: string): LocalScope[] {
 }
 
 /**
+ * Package-level declarations (variables, constants, types, exceptions, cursors) from a
+ * package specification or body. Nested routine locals and subprogram headers are excluded.
+ */
+export function oraclePackageDeclarations(source: string): LocalDeclaration[] {
+  const scopes = parseOracleLocalDeclarations(source);
+  const declarations: LocalDeclaration[] = [];
+  for (const scope of scopes) {
+    if (scope.kind !== "package") continue;
+    for (const declaration of scope.declarations) {
+      if (declaration.kind === "subprogram") continue;
+      declarations.push(declaration);
+    }
+  }
+  return declarations;
+}
+
+/**
  * `%TYPE` / `%ROWTYPE` / `%FOUND` and the like are Oracle attribute references: the word
  * after `%` names an attribute, never a local declaration. A click on the base identifier
  * before `%` (e.g. `cur%FOUND` on `cur`) is still a normal cursor reference.

@@ -12,6 +12,8 @@ export interface LocalDeclaration {
 }
 
 export interface LocalScope {
+  /** Scope flavour (routine, block, package, ...), dialect-specific. */
+  kind?: string;
   start: number;
   end: number;
   parent?: LocalScope;

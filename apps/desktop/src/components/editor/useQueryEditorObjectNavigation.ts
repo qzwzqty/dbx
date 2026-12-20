@@ -1,9 +1,10 @@
 import type { EditorView as EditorViewType } from "@codemirror/view";
+import * as api from "@/lib/backend/api";
 import { getSqlCompletionContext } from "@/lib/sql/sqlCompletion";
 import { resolveSqlDialectId, sqlSemanticDialectFor } from "@/lib/sql/semantic/dialect";
 import { effectiveDatabaseTypeForConnection, objectListSchemaForConnection } from "@/lib/database/jdbcDialect";
 import { findCteColumnResolution, findCteReferenceAt } from "@/lib/sql/semantic/cteNavigation";
-import { resolveOraclePackageMemberNavigation } from "@/lib/sql/oraclePackageMemberNavigation";
+import { resolveOraclePackageMemberNavigation, resolveOraclePackageMemberFromSource } from "@/lib/sql/oraclePackageMemberNavigation";
 import { resolveLocalDeclarationNavigation } from "@/lib/sql/localDeclarationNavigation";
 import { MAX_ALIAS_HIGHLIGHT_SQL_LENGTH, sqlAliasHighlightGroups } from "@/lib/sql/semantic/aliasHighlights";
 import { resolveSqlStatementWindow } from "@/lib/sql/sqlStatementWindow";
@@ -411,6 +412,50 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         } else {
           if (await tryOpenRemoteTable(MAX_COMPLETION_TABLES)) return;
           if (!isRelationColumnList && (await tryOpenMatchingRoutine())) return;
+        }
+
+        // 1c-2. Oracle 跨包引用 `PKG.MEMBER`（例如 system_api_pkg.success）：成员可能是
+        //       包级常量/变量/类型/异常/游标，不是独立对象，数据字典和 completion 都查不到。
+        //       表/例程元数据都没命中后，取 owning 包源码（包体优先，退回包头）定位声明。
+        //       只对看起来是包名的限定名尝试（本地 completion 里该名字是 package，或缓存尚未填充），
+        //       避免对 `alias.column` 之类引用做无谓的取源往返。
+        if (identity.role !== "routine_call" && identity.parts.length === 2 && identity.qualifier && !usesLocalOnlyCompletionMetadata()) {
+          if (effectiveDatabaseType === "oracle" || effectiveDatabaseType === "oceanbase-oracle" || effectiveDatabaseType === "dameng") {
+            const qualifierLower = identity.qualifier.toLowerCase();
+            const localObjects = connectionStore.lookupLocalCompletionObjects(props.connectionId!, props.database!, identity.qualifier, MAX_COMPLETION_TABLES, props.schema);
+            const qualifierIsKnownPackage = localObjects.some((object) => object.type === "package" && object.name.toLowerCase() === qualifierLower);
+            if (qualifierIsKnownPackage || localObjects.length === 0) {
+              try {
+                const packageSchema = props.schema || props.database || "";
+                await connectionStore.ensureConnected(props.connectionId!);
+                for (const objectType of ["PACKAGE_BODY", "PACKAGE"] as const) {
+                  let sourceText = "";
+                  try {
+                    const source = await api.getObjectSource(props.connectionId!, props.database!, packageSchema, identity.qualifier, objectType, undefined, undefined, props.catalog ? { catalog: props.catalog } : undefined);
+                    sourceText = source?.source ?? "";
+                  } catch {
+                    // Try the next owning source kind; a package without a body only has PACKAGE.
+                    continue;
+                  }
+                  if (!sourceText.trim()) continue;
+                  const target = resolveOraclePackageMemberFromSource({
+                    source: sourceText,
+                    schema: packageSchema,
+                    packageName: identity.qualifier,
+                    sourceObjectType: objectType,
+                    name: identity.name,
+                    nameQuoted: identity.nameQuoted,
+                  });
+                  if (target) {
+                    emit("openObjectSource", target, false);
+                    return;
+                  }
+                }
+              } catch (error) {
+                console.warn("[DBX] Package member ctrl+click source lookup failed:", error);
+              }
+            }
+          }
         }
 
         // 1d. Optimistic routine open only for confirmed call sites after metadata + table checks.
