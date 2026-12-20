@@ -636,8 +636,16 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         if (referencedTables.length === 0) {
           return;
         }
-        // 3. Fetch columns — if qualifier, only check matching table; otherwise check all
-        const tablesToCheck = qualifier ? referencedTables.filter((rt) => rt.alias?.toLowerCase() === qualifier.toLowerCase() || rt.name.toLowerCase() === qualifier.toLowerCase()) : referencedTables;
+        // 3. Fetch columns — if qualifier, only check matching table; otherwise check all.
+        // The same table can legitimately appear multiple times in the extracted references
+        // (e.g. both UNION branches of a large PL/SQL query), so dedupe before fetching.
+        const seenTables = new Set<string>();
+        const tablesToCheck = (qualifier ? referencedTables.filter((rt) => rt.alias?.toLowerCase() === qualifier.toLowerCase() || rt.name.toLowerCase() === qualifier.toLowerCase()) : referencedTables).filter((rt) => {
+          const key = `${(rt.schema ?? "").toLowerCase()}\u0000${rt.name.toLowerCase()}\u0000${(rt.alias ?? "").toLowerCase()}`;
+          if (seenTables.has(key)) return false;
+          seenTables.add(key);
+          return true;
+        });
 
         if (tablesToCheck.length === 0 && qualifier) {
           return;
@@ -648,6 +656,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           table: string;
           schema?: string;
         }> = [];
+        const seenColumns = new Set<string>();
 
         for (const refTable of tablesToCheck) {
           const cacheKey = completionCacheKey(refTable);
@@ -666,10 +675,14 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           }
           for (const col of cols) {
             if (col.name.toLowerCase() === colLower) {
+              const schema = col.schema || refTable.schema;
+              const columnKey = `${(schema ?? "").toLowerCase()}\u0000${refTable.name.toLowerCase()}\u0000${col.name.toLowerCase()}`;
+              if (seenColumns.has(columnKey)) continue;
+              seenColumns.add(columnKey);
               matchedCols.push({
                 name: col.name,
                 table: refTable.name,
-                schema: col.schema || refTable.schema,
+                schema,
               });
             }
           }
