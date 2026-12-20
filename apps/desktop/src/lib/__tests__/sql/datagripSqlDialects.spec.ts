@@ -57,14 +57,14 @@ END;
       [
         "BEGIN",
         "  BEGIN",
-        "    DBMS_SCHEDULER.DROP_JOB (job_name => 'HMCS.TC_SPO_TO_SAP_JOB', force => TRUE);",
+        "    DBMS_SCHEDULER.DROP_JOB(job_name => 'HMCS.TC_SPO_TO_SAP_JOB', force => TRUE);",
         "  EXCEPTION",
         "    WHEN OTHERS THEN",
         "      IF SQLCODE NOT IN (-27475, -27476) THEN",
         "        RAISE;",
         "      END IF;",
         "  END;",
-        "  DBMS_SCHEDULER.CREATE_JOB (job_name => 'HMCS.TC_SPO_TO_SAP_JOB', job_type => 'PLSQL_BLOCK');",
+        "  DBMS_SCHEDULER.CREATE_JOB(job_name => 'HMCS.TC_SPO_TO_SAP_JOB', job_type => 'PLSQL_BLOCK');",
         "END;",
         "/",
       ].join("\n"),
@@ -73,7 +73,7 @@ END;
 
   it("formats Oracle procedure headers, branches and exception sections", async () => {
     expect(await format("CREATE OR REPLACE PROCEDURE p(x IN NUMBER) AS BEGIN IF x > 0 THEN DBMS_OUTPUT.PUT_LINE('pos'); ELSE DBMS_OUTPUT.PUT_LINE('neg'); END IF; END;")).toBe(
-      ["CREATE OR REPLACE PROCEDURE p (x IN NUMBER)", "AS", "BEGIN", "  IF x > 0 THEN", "    DBMS_OUTPUT.PUT_LINE ('pos');", "  ELSE", "    DBMS_OUTPUT.PUT_LINE ('neg');", "  END IF;", "END;"].join("\n"),
+      ["CREATE OR REPLACE PROCEDURE p (x IN NUMBER)", "AS", "BEGIN", "  IF x > 0 THEN", "    DBMS_OUTPUT.PUT_LINE('pos');", "  ELSE", "    DBMS_OUTPUT.PUT_LINE('neg');", "  END IF;", "END;"].join("\n"),
     );
     expect(
       await format(`CREATE OR REPLACE PROCEDURE p AS
@@ -84,6 +84,56 @@ EXCEPTION
     RAISE;
 END;`),
     ).toBe(["CREATE OR REPLACE PROCEDURE p", "AS", "BEGIN", "  DELETE", "  FROM t", "  WHERE id = 1;", "EXCEPTION", "  WHEN OTHERS THEN", "    RAISE;", "END;"].join("\n"));
+  });
+
+  it("matches DataGrip's 4-space layout with source breaks in calls", async () => {
+    const dataGripSettings: SqlFormatterSettings = { ...settings, tabWidth: 4, expressionWidth: 120 };
+    const sql = `BEGIN
+  BEGIN
+    DBMS_SCHEDULER.DROP_JOB (
+      job_name => 'HMCS.TC_SPO_TO_SAP_JOB',
+      FORCE => TRUE);
+  EXCEPTION
+    WHEN OTHERS THEN
+      IF SQLCODE NOT IN (-27475,
+        -27476) THEN
+        RAISE;
+      END IF;
+  END;
+  DBMS_SCHEDULER.CREATE_JOB (job_name => 'HMCS.TC_SPO_TO_SAP_JOB',
+    job_type => 'PLSQL_BLOCK',
+    job_action => 'BEGIN HMCS.TC_SPO_TO_SAP_PROC; END;',
+    start_date => SYSTIMESTAMP,
+    repeat_interval => 'FREQ=MINUTELY;INTERVAL=5',
+    enabled => TRUE,
+    comments => 'TC生产订单接口(gjt_spo_header_iface)上传SAP，替代Java生产订单回传服务，每5分钟执行');
+END;
+/`;
+    const expected = [
+      "BEGIN",
+      "    BEGIN",
+      "        DBMS_SCHEDULER.DROP_JOB(",
+      "                job_name => 'HMCS.TC_SPO_TO_SAP_JOB',",
+      "                FORCE => TRUE);",
+      "    EXCEPTION",
+      "        WHEN OTHERS THEN",
+      "            IF SQLCODE NOT IN (-27475,",
+      "                               -27476) THEN",
+      "                RAISE;",
+      "            END IF;",
+      "    END;",
+      "    DBMS_SCHEDULER.CREATE_JOB(job_name => 'HMCS.TC_SPO_TO_SAP_JOB',",
+      "                              job_type => 'PLSQL_BLOCK',",
+      "                              job_action => 'BEGIN HMCS.TC_SPO_TO_SAP_PROC; END;',",
+      "                              start_date => SYSTIMESTAMP,",
+      "                              repeat_interval => 'FREQ=MINUTELY;INTERVAL=5',",
+      "                              enabled => TRUE,",
+      "                              comments => 'TC生产订单接口(gjt_spo_header_iface)上传SAP，替代Java生产订单回传服务，每5分钟执行');",
+      "END;",
+      "/",
+    ].join("\n");
+    expect(await formatSqlText(sql, "oracle", dataGripSettings)).toBe(expected);
+    expect(await formatSqlText(expected, "oracle", dataGripSettings)).toBe(expected);
   });
 });
 
@@ -121,10 +171,10 @@ END;
     expect(await format(sql)).toBe(
       [
         "BEGIN",
-        "  DBMS_SCHEDULER.CREATE_JOB (job_name => 'HMCS.TC_SPO_TO_SAP_JOB', job_type => 'PLSQL_BLOCK',",
-        "    job_action => 'BEGIN HMCS.TC_SPO_TO_SAP_PROC; END;', start_date => SYSTIMESTAMP,",
-        "    repeat_interval => 'FREQ=MINUTELY;INTERVAL=5', enabled => TRUE,",
-        "    comments => 'TC生产订单接口(gjt_spo_header_iface)上传SAP，替代Java生产订单回传服务，每5分钟');",
+        "  DBMS_SCHEDULER.CREATE_JOB(job_name => 'HMCS.TC_SPO_TO_SAP_JOB', job_type => 'PLSQL_BLOCK',",
+        "                            job_action => 'BEGIN HMCS.TC_SPO_TO_SAP_PROC; END;', start_date => SYSTIMESTAMP,",
+        "                            repeat_interval => 'FREQ=MINUTELY;INTERVAL=5', enabled => TRUE,",
+        "                            comments => 'TC生产订单接口(gjt_spo_header_iface)上传SAP，替代Java生产订单回传服务，每5分钟');",
         "END;",
         "/",
       ].join("\n"),

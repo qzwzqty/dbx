@@ -764,7 +764,7 @@ export async function formatSqlText(sql: string, dialect: SqlFormatDialect = "ge
     const indented =
       dialect === "oracle" || dialect === "sqlserver"
         ? indentRoutineBlocks(restoredDatabaseLinks, dialect, normalizedSettings.tabWidth, normalizedSettings.useTabs, {
-            continuationIndentWidth: Math.max(2, Math.floor(normalizedSettings.tabWidth / 2)),
+            continuationIndentWidth: Math.max(2, normalizedSettings.tabWidth * 2),
             preserveParenthesisIndent: true,
           })
         : restoredDatabaseLinks;

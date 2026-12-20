@@ -17,17 +17,42 @@ export function renderDataGripInline(node: AstNode | StatementNode, settings: Da
   return renderDataGripInlineNodes([node as AstNode], settings);
 }
 
-export function renderDataGripInlineNodes(nodes: readonly AstNode[], settings: DataGripLayoutSettings): string {
+export function renderDataGripInlineNodes(nodes: readonly AstNode[], settings: DataGripLayoutSettings, nonCallParens?: ReadonlySet<AstNode>): string {
   let output = "";
   let previous: AstNode | null = null;
-  for (const node of nodes) {
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
     const text = renderInlineNode(node, settings);
     if (!text) continue;
-    const separator = previous && !output.endsWith("\n") ? dataGripInlineSeparator(previous, node, settings) : "";
+    const separator = previous && !output.endsWith("\n") ? (isCallParenthesis(nodes, index, nonCallParens) ? "" : dataGripInlineSeparator(previous, node, settings)) : "";
     output += separator + text;
     previous = node;
   }
   return output;
+}
+
+const OBJECT_NAME_KEYWORD = /^(?:INTO|TABLE|VIEW|INDEX|REFERENCES|ON|FOREIGN|PRIMARY|PROCEDURE|FUNCTION|TRIGGER|PACKAGE)$/i;
+const CREATE_TABLE_HEAD = "CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:GLOBAL\\s+|LOCAL\\s+)?(?:TEMP(?:ORARY)?\\s+)?(?:UNLOGGED\\s+)?TABLE(?:\\s+IF\\s+NOT\\s+EXISTS)?";
+const DEFINITION_LIST_KEYWORD = new RegExp(`^(?:INTO|INSERT\\b[\\s\\S]*\\bINTO|${CREATE_TABLE_HEAD})$`, "i");
+
+/** Whether the parenthesis at `index` is a call's argument list (`f(x)`) rather than a definition/cortege list. */
+export function isCallParenthesis(nodes: readonly AstNode[], index: number, nonCallParens?: ReadonlySet<AstNode>): boolean {
+  const node = nodes[index];
+  if (!node || node.type !== "parenthesis" || nonCallParens?.has(node)) return false;
+  const previous = index > 0 ? nodes[index - 1] : undefined;
+  if (previous?.type !== "identifier" && previous?.type !== "property_access") return false;
+  const before = index > 1 ? nodes[index - 2] : undefined;
+  return !(before?.type === "keyword" && OBJECT_NAME_KEYWORD.test(before.text.trim()));
+}
+
+/** The table column-list parenthesis of INSERT INTO / CREATE TABLE, which keeps its space before `(`. */
+export function definitionListParensForClause(name: string, children: readonly AstNode[]): ReadonlySet<AstNode> | undefined {
+  if (!DEFINITION_LIST_KEYWORD.test(name.trim())) return undefined;
+  const at = children.findIndex((child) => child.type === "parenthesis");
+  if (at <= 0) return undefined;
+  const previous = children[at - 1];
+  if (previous.type !== "identifier" && previous.type !== "property_access") return undefined;
+  return new Set([children[at]]);
 }
 
 function renderInlineNode(node: AstNode | StatementNode, settings: DataGripLayoutSettings): string {
@@ -61,8 +86,10 @@ function renderInlineNodeBody(node: AstNode | StatementNode, settings: DataGripL
     case "statement":
       return renderDataGripInlineNodes(node.children, settings) + (node.hasSemicolon ? ";" : "");
     case "clause":
-    case "set_operation":
-      return joinInline(keywordDataGripText(node.nameKw, settings), renderDataGripInlineNodes(node.children, settings));
+    case "set_operation": {
+      const nonCallParens = definitionListParensForClause(node.nameKw.text, node.children);
+      return joinInline(keywordDataGripText(node.nameKw, settings), renderDataGripInlineNodes(node.children, settings, nonCallParens));
+    }
     case "limit_clause": {
       const count = renderDataGripInlineNodes(node.count, settings);
       const offset = node.offset ? renderDataGripInlineNodes(node.offset, settings) : "";

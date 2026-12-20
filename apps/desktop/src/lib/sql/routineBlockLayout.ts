@@ -167,14 +167,17 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
   if (!packageSpecification && !hasBlockBody(tokens)) return sql;
 
   const indentUnit = useTabs ? "\t" : " ".repeat(Math.max(1, indentWidth));
-  const continuationIndentWidth = options.continuationIndentWidth ?? Math.max(2, Math.floor(indentWidth / 2));
-  const extraIndentForDepth = (depth: number): string => {
-    if (!options.preserveParenthesisIndent || depth <= 0) return "";
-    const width = depth * continuationIndentWidth;
-    if (!useTabs) return " ".repeat(width);
+  const continuationIndentWidth = options.continuationIndentWidth ?? Math.max(2, indentWidth * 2);
+  const indentationForColumn = (column: number): string => {
+    if (!useTabs) return " ".repeat(Math.max(0, column));
     const tabWidth = Math.max(1, indentWidth);
-    return "\t".repeat(Math.floor(width / tabWidth)) + " ".repeat(width % tabWidth);
+    return "\t".repeat(Math.floor(column / tabWidth)) + " ".repeat(Math.max(0, column % tabWidth));
   };
+  interface ParenFrame {
+    firstColumn: number | null;
+    lineIndentWidth: number;
+  }
+  const parenStack: ParenFrame[] = [];
   const lines: string[] = [];
   let current = "";
   let level = 0;
@@ -201,8 +204,8 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
   const startLine = () => {
     if (current.trim()) flush();
   };
-  const write = (text: string, extraIndent = "") => {
-    current = current.trim() ? current + text : indentUnit.repeat(level) + extraIndent + text;
+  const write = (text: string, lineIndent?: string) => {
+    current = current.trim() ? current + text : (lineIndent ?? indentUnit.repeat(level)) + text;
   };
 
   for (let index = 0; index < tokens.length; index += 1) {
@@ -268,8 +271,31 @@ export function indentRoutineBlocks(sql: string, dialectId: string, indentWidth:
     // so reusing it keeps the printer's spacing inside a line. A statement
     // terminator never takes a space, even where the printer emitted one.
     const isTerminator = tokenValue.kind === "punctuation" && tokenValue.text === ";";
+    const isOpenParen = tokenValue.kind === "punctuation" && (tokenValue.text === "(" || tokenValue.text === "（");
+    const isCloseParen = tokenValue.kind === "punctuation" && (tokenValue.text === ")" || tokenValue.text === "）");
     const spacing = isTerminator ? "" : gap.includes("\n") ? " " : gap;
-    write((current.trim() ? spacing : "") + tokenValue.text, extraIndentForDepth(tokenValue.depth));
+    const text = (current.trim() ? spacing : "") + tokenValue.text;
+    let lineIndent: string | undefined;
+    if (options.preserveParenthesisIndent) {
+      const frame = tokenValue.depth > 0 ? parenStack[parenStack.length - 1] : undefined;
+      if (frame) {
+        if (current.trim()) {
+          if (frame.firstColumn === null) frame.firstColumn = current.length + spacing.length;
+        } else {
+          if (frame.firstColumn === null) frame.firstColumn = frame.lineIndentWidth + continuationIndentWidth;
+          lineIndent = indentationForColumn(frame.firstColumn);
+        }
+      }
+    }
+    write(text, lineIndent);
+    if (options.preserveParenthesisIndent) {
+      if (isOpenParen) {
+        const leading = /^[ \t]*/.exec(current)?.[0] ?? "";
+        parenStack.push({ firstColumn: null, lineIndentWidth: indentationWidth(leading, indentWidth) });
+      } else if (isCloseParen && parenStack.length > 0) {
+        parenStack.pop();
+      }
+    }
 
     if (isExceptionKeyword && oracleBlock) {
       oracleBlock.inException = true;

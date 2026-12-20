@@ -1,7 +1,8 @@
 import type { AstNode, ClauseNode, FunctionCallNode, KeywordNode, ParenthesisNode, StatementNode } from "sql-formatter/dist/esm/parser/ast.js";
 import { NodeType } from "sql-formatter/dist/esm/parser/ast.js";
 import type { DataGripLayoutSettings, DataGripRoot } from "./types";
-import { dataGripInlineSeparator, DataGripWriter, keywordDataGripText, renderDataGripInline, renderDataGripInlineNodes } from "./render";
+import { getDataGripParenthesisBreaks } from "./ast";
+import { dataGripInlineSeparator, DataGripWriter, definitionListParensForClause, isCallParenthesis, keywordDataGripText, renderDataGripInline, renderDataGripInlineNodes } from "./render";
 
 const JOIN_WORDS = new Set(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "INNER JOIN", "CROSS JOIN", "LEFT OUTER JOIN", "RIGHT OUTER JOIN", "FULL OUTER JOIN", "NATURAL JOIN", "STRAIGHT_JOIN"]);
 const LOGICAL_OPERATORS = new Set(["AND", "OR", "XOR"]);
@@ -121,8 +122,9 @@ function printSection(writer: DataGripWriter, keyword: ClauseNode["nameKw"], chi
   } else if (name === "SET" || name === "GROUP BY" || name === "ORDER BY" || name === "WITH" || name === "RETURNING") {
     printCommaList(writer, children, settings, baseIndent + keyword.text.length + 1, name);
   } else {
+    const nonCallParens = definitionListParensForClause(name, children);
     if (children.length > 0) writer.space();
-    writeNodes(writer, children, settings, baseIndent);
+    writeNodes(writer, children, settings, baseIndent, false, nonCallParens);
   }
   writeAttachedComments(writer, keyword.trailingComments, settings, baseIndent);
 }
@@ -333,12 +335,14 @@ function splitRole(children: AstNode[], type: "comma"): AstNode[][] {
   return groups;
 }
 
-function writeNodes(writer: DataGripWriter, nodes: AstNode[], settings: DataGripLayoutSettings, baseIndent: number, assignment = false): void {
+function writeNodes(writer: DataGripWriter, nodes: AstNode[], settings: DataGripLayoutSettings, baseIndent: number, assignment = false, nonCallParens?: ReadonlySet<AstNode>): void {
   let previous: AstNode | null = null;
-  for (const node of nodes) {
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
     const compactEquals = assignment && ((node.type === "operator" && node.text === "=") || (previous?.type === "operator" && previous.text === "="));
+    const callParenthesis = isCallParenthesis(nodes, index, nonCallParens);
     if (compactEquals) writer.trimSpace();
-    else if (previous) {
+    else if (previous && !callParenthesis) {
       const separator = dataGripInlineSeparator(previous, node, settings);
       if (separator.includes("\n")) writer.newline(baseIndent);
       else if (separator) writer.space();
@@ -349,7 +353,7 @@ function writeNodes(writer: DataGripWriter, nodes: AstNode[], settings: DataGrip
 }
 
 function writeNode(writer: DataGripWriter, node: AstNode, settings: DataGripLayoutSettings, baseIndent: number, assignment: boolean): void {
-  if (node.type === "function_call" && writeWrappedFunctionCall(writer, node, settings)) return;
+  if (node.type === "function_call" && writeWrappedFunctionCall(writer, node, settings, baseIndent)) return;
   if (node.type === "parenthesis" && containsQuery(node)) {
     const inline = renderDataGripInline(node, settings);
     if (!inline.includes("\n") && writer.column + inline.length <= settings.lineWidth) {
@@ -363,7 +367,7 @@ function writeNode(writer: DataGripWriter, node: AstNode, settings: DataGripLayo
     writer.write(node.closeParen);
     return;
   }
-  if (node.type === "parenthesis" && writeWrappedParenthesisList(writer, node, settings)) return;
+  if (node.type === "parenthesis" && writeWrappedParenthesisList(writer, node, settings, baseIndent)) return;
   if (node.type === "case_expression") {
     const inline = renderDataGripInline(node, settings);
     if (!inline.includes("\n") && writer.column + inline.length <= settings.lineWidth) {
@@ -387,52 +391,67 @@ function writeNode(writer: DataGripWriter, node: AstNode, settings: DataGripLayo
 // margin they fill subsequent lines and align them under the first argument.
 // Keeping the first argument on the opener line and wrapping at comma
 // boundaries matches the default Function Call/Cortege blocks.
-function listItemsForWrap(children: AstNode[]): AstNode[][] | null {
+function listItemsForWrap(children: AstNode[], allowSingle = false): AstNode[][] | null {
   const items = splitRole(children, "comma");
-  if (items.length < 2 || items.some((item) => item.length === 0)) return null;
+  if ((items.length < 2 && !(allowSingle && items.length === 1)) || items.some((item) => item.length === 0)) return null;
   return items;
 }
 
-function writeWrappedFunctionCall(writer: DataGripWriter, node: FunctionCallNode, settings: DataGripLayoutSettings): boolean {
+function hasUserParenthesisBreaks(node: ParenthesisNode): boolean {
+  const breaks = getDataGripParenthesisBreaks(node);
+  return !!breaks && (breaks.breakAfterOpen || breaks.commaBreaks.some(Boolean));
+}
+
+function writeWrappedFunctionCall(writer: DataGripWriter, node: FunctionCallNode, settings: DataGripLayoutSettings, baseIndent: number): boolean {
   if (node.leadingComments?.length || node.trailingComments?.length || node.nameKw.leadingComments?.length || node.nameKw.trailingComments?.length) return false;
+  const breaks = getDataGripParenthesisBreaks(node.parenthesis);
+  const userBreaks = hasUserParenthesisBreaks(node.parenthesis);
   const inline = renderDataGripInline(node, settings);
-  if (inline.includes("\n") || writer.column + inline.length <= settings.lineWidth) return false;
+  if (!userBreaks && (inline.includes("\n") || writer.column + inline.length <= settings.lineWidth)) return false;
+  if (inline.includes("\n")) return false;
   if (node.parenthesis.leadingComments?.length || node.parenthesis.trailingComments?.length) return false;
-  const items = listItemsForWrap(node.parenthesis.children);
+  const items = listItemsForWrap(node.parenthesis.children, userBreaks);
   if (!items) return false;
   writer.write(keywordDataGripText(node.nameKw, settings, true));
-  writeWrappedListBody(writer, node.parenthesis, items, settings);
+  writeWrappedListBody(writer, node.parenthesis, items, settings, baseIndent, breaks);
   return true;
 }
 
-function writeWrappedParenthesisList(writer: DataGripWriter, node: ParenthesisNode, settings: DataGripLayoutSettings): boolean {
+function writeWrappedParenthesisList(writer: DataGripWriter, node: ParenthesisNode, settings: DataGripLayoutSettings, baseIndent: number): boolean {
   if (node.leadingComments?.length || node.trailingComments?.length) return false;
+  const breaks = getDataGripParenthesisBreaks(node);
+  const userBreaks = hasUserParenthesisBreaks(node);
   const inline = renderDataGripInline(node, settings);
-  if (inline.includes("\n") || writer.column + inline.length <= settings.lineWidth) return false;
-  const items = listItemsForWrap(node.children);
+  if (!userBreaks && (inline.includes("\n") || writer.column + inline.length <= settings.lineWidth)) return false;
+  if (inline.includes("\n")) return false;
+  const items = listItemsForWrap(node.children, userBreaks);
   if (!items) return false;
-  writeWrappedListBody(writer, node, items, settings);
+  writeWrappedListBody(writer, node, items, settings, baseIndent, breaks);
   return true;
 }
 
-function writeWrappedListBody(writer: DataGripWriter, node: ParenthesisNode, items: AstNode[][], settings: DataGripLayoutSettings): void {
+function writeWrappedListBody(writer: DataGripWriter, node: ParenthesisNode, items: AstNode[][], settings: DataGripLayoutSettings, baseIndent: number, breaks?: { breakAfterOpen: boolean; commaBreaks: boolean[] }): void {
   const texts = items.map((item) => renderDataGripInlineNodes(item, settings));
-  writer.write(node.openParen);
-  const continuationColumn = writer.column;
+  const breakAfterOpen = breaks?.breakAfterOpen === true;
+  const commaBreaks = breaks?.commaBreaks ?? [];
   const commaBefore = settings.commaPosition === "before";
   const commaSeparator = settings.tightCommas ? "," : ", ";
+  writer.write(node.openParen);
+  const continuationColumn = breakAfterOpen ? baseIndent + settings.callContinuationIndentWidth : writer.column;
+  if (breakAfterOpen) writer.newline(continuationColumn);
   texts.forEach((text, index) => {
     if (index === 0) {
       writer.write(text);
       return;
     }
+    const shouldBreak = commaBreaks[index - 1] === true || writer.column + commaSeparator.length + text.length > settings.lineWidth;
     if (commaBefore) {
-      if (writer.column + commaSeparator.length + text.length > settings.lineWidth) writer.newline(Math.max(0, continuationColumn - 2));
+      if (shouldBreak) writer.newline(Math.max(0, continuationColumn - 2));
       writer.write(commaSeparator);
       writer.write(text);
       return;
     }
-    if (writer.column + commaSeparator.length + text.length > settings.lineWidth) {
+    if (shouldBreak) {
       writer.write(",");
       writer.newline(continuationColumn);
       writer.write(text);

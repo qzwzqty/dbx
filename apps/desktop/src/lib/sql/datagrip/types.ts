@@ -17,6 +17,7 @@ export interface DataGripLayoutSettings {
   lineWidth: number;
   indentWidth: number;
   continuationIndentWidth: number;
+  callContinuationIndentWidth: number;
   useTabs: boolean;
   keywordCase: SqlFormatterSettings["keywordCase"];
   dataTypeCase: SqlFormatterSettings["dataTypeCase"];
@@ -83,6 +84,7 @@ export function resolveDataGripLayoutSettings(dialect: DataGripDialect, settings
     lineWidth: settings.expressionWidth,
     indentWidth: settings.tabWidth,
     continuationIndentWidth: Math.max(2, Math.floor(settings.tabWidth / 2)),
+    callContinuationIndentWidth: Math.max(2, settings.tabWidth * 2),
     useTabs: settings.useTabs,
     keywordCase: settings.keywordCase,
     dataTypeCase: settings.dataTypeCase,
