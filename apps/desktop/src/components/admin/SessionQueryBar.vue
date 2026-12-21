@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { ArrowUpDown, Copy, Filter, Trash2 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
@@ -244,6 +244,14 @@ function clearTypedWhere() {
   emit("clearWhere");
 }
 
+watch(
+  () => props.whereInput,
+  (value) => {
+    if (!filterBuilder.open.value && value.trim() !== filterBuilder.appliedWhereInput.value.trim()) filterBuilder.reset();
+  },
+  { immediate: true },
+);
+
 function applyTypedOrderBy(value?: string): boolean {
   emit("applyOrderBy", value ?? props.orderByInput);
   return true;
@@ -254,6 +262,14 @@ function clearTypedOrderBy() {
   sortBuilder.open.value = false;
   emit("clearOrderBy");
 }
+
+watch(
+  () => props.orderByInput,
+  (value) => {
+    if (!sortBuilder.open.value && value.trim() !== sortBuilder.appliedOrderByInput.value.trim()) sortBuilder.clear();
+  },
+  { immediate: true },
+);
 
 const autoRefreshIntervals = [5, 10, 30, 60, 300];
 const refreshCapability = computed<DataGridToolbarActionCapability>(() => ({
