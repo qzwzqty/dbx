@@ -180,6 +180,7 @@ fn paged_lists_do_not_read_business_bodies_and_escape_search_metacharacters() {
         NativeJobKind::Scheduler,
         Some("Owner"),
         "J%_!'ob",
+        "",
         100,
         50,
     )
@@ -192,19 +193,78 @@ fn paged_lists_do_not_read_business_bodies_and_escape_search_metacharacters() {
     assert_eq!(queries[0].limit, 50);
     assert!(queries.last().unwrap().sql.contains("USER AS DBX_OWNER"));
     assert!(!queries.last().unwrap().sql.contains("J.OWNER"));
-    assert!(native_job_list_queries(NativeJobCatalogDialect::Oracle, NativeJobKind::Legacy, None, "", 0, 501).is_err());
+    assert!(
+        native_job_list_queries(NativeJobCatalogDialect::Oracle, NativeJobKind::Legacy, None, "", "", 0, 501).is_err()
+    );
+}
+
+#[test]
+fn oracle_content_search_filters_scheduler_action_comments_and_legacy_what() {
+    let scheduler = native_job_list_queries(
+        NativeJobCatalogDialect::Oracle,
+        NativeJobKind::Scheduler,
+        None,
+        "",
+        "Sync%_'Job!",
+        0,
+        100,
+    )
+    .unwrap();
+    for query in &scheduler {
+        assert!(query.sql.contains("UPPER(J.JOB_ACTION) LIKE UPPER('%Sync!%!_''Job!!%') ESCAPE '!'"));
+        assert!(query.sql.contains("OR UPPER(J.COMMENTS) LIKE UPPER('%Sync!%!_''Job!!%') ESCAPE '!'"));
+        assert!(!query.sql.contains("J.WHAT"));
+    }
+    let legacy = native_job_list_queries(
+        NativeJobCatalogDialect::Oracle,
+        NativeJobKind::Legacy,
+        None,
+        "",
+        "Sync%_'Job!",
+        0,
+        100,
+    )
+    .unwrap();
+    for query in &legacy {
+        assert!(query.sql.contains("UPPER(J.WHAT) LIKE UPPER('%Sync!%!_''Job!!%') ESCAPE '!'"));
+        assert!(!query.sql.contains("JOB_ACTION"));
+        assert!(!query.sql.contains("J.COMMENTS"));
+    }
+    let ob_scheduler = native_job_list_queries(
+        NativeJobCatalogDialect::OceanbaseOracle,
+        NativeJobKind::Scheduler,
+        None,
+        "",
+        "nightly",
+        0,
+        100,
+    )
+    .unwrap();
+    assert!(ob_scheduler[0].sql.contains("UPPER(J.JOB_ACTION) LIKE UPPER('%nightly%')"));
+    let dameng = native_job_list_queries(
+        NativeJobCatalogDialect::Dameng,
+        NativeJobKind::DamengNative,
+        None,
+        "",
+        "ignored",
+        0,
+        100,
+    )
+    .unwrap();
+    assert!(!dameng[0].sql.contains("JOB_ACTION"));
+    assert!(!dameng[0].sql.contains("J.WHAT"));
 }
 
 #[test]
 fn dameng_native_list_can_identify_dbms_job_without_reading_or_duplicating_its_body() {
     let queries =
-        native_job_list_queries(NativeJobCatalogDialect::Dameng, NativeJobKind::DamengNative, None, "", 0, 100)
+        native_job_list_queries(NativeJobCatalogDialect::Dameng, NativeJobKind::DamengNative, None, "", "", 0, 100)
             .unwrap();
     assert!(queries[0].sql.contains("CAST(J.ID AS VARCHAR(40)) AS DBX_JOB_ID"));
     assert!(queries[0].sql.contains("J.SYS_FLAG"));
     assert!(!queries[0].sql.contains("RUNNING"));
     let legacy =
-        native_job_list_queries(NativeJobCatalogDialect::Dameng, NativeJobKind::Legacy, None, "", 0, 100).unwrap();
+        native_job_list_queries(NativeJobCatalogDialect::Dameng, NativeJobKind::Legacy, None, "", "", 0, 100).unwrap();
     assert!(legacy[0].sql.contains("J.SYS_FLAG = 2"));
 }
 
@@ -215,6 +275,7 @@ fn dameng_search_preserves_name_owner_and_description_matching_across_all_pages(
         NativeJobKind::DamengNative,
         Some("Owner"),
         "Ops%_'team",
+        "",
         100,
         100,
     )
@@ -236,6 +297,7 @@ fn gaussdb_jobs_use_the_pg_job_catalog() {
         NativeJobKind::Legacy,
         Some("public"),
         "nightly",
+        "",
         0,
         100,
     )
@@ -245,9 +307,8 @@ fn gaussdb_jobs_use_the_pg_job_catalog() {
     assert!(list[0].sql.contains("AS \"BROKEN\""));
     assert!(list[0].sql.contains("J.nspname = 'public'"));
     assert!(list[0].sql.contains("UPPER(J.job_id::text)"));
-    assert!(
-        native_job_list_queries(NativeJobCatalogDialect::Gaussdb, NativeJobKind::Scheduler, None, "", 0, 100,).is_err()
-    );
+    assert!(native_job_list_queries(NativeJobCatalogDialect::Gaussdb, NativeJobKind::Scheduler, None, "", "", 0, 100,)
+        .is_err());
 
     let definition = native_job_definition_queries(NativeJobCatalogDialect::Gaussdb, &legacy).unwrap();
     assert_eq!(definition[0].source, "pg_catalog.pg_job");

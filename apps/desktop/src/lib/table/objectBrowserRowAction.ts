@@ -30,8 +30,10 @@ export function singleClickRowAction(row: ObjectBrowserRow | null | undefined, d
  * Determine the action for a double click on an object browser row.
  * - TABLE/VIEW/MATERIALIZED_VIEW → open-table (open data tab, matching the
  *   sidebar's data-node double-click behavior)
- * - PROCEDURE/FUNCTION → open-source-tab (editable source tab; single click keeps the side panel)
- * - TRIGGER/SEQUENCE/PACKAGE/PACKAGE_BODY/TYPE/TYPE_BODY → open-source
+ * - every source-backed object (routines, triggers, events, sequences,
+ *   packages, and source-capable types) → open-source-tab
+ * - TYPE rows without a source getter (PostgreSQL family) → type-info, the
+ *   only available details surface
  * - otherwise → none
  */
 export function doubleClickRowAction(row: ObjectBrowserRow | null | undefined, dbType?: DatabaseType): ObjectBrowserRowAction {
@@ -43,13 +45,10 @@ export function doubleClickRowAction(row: ObjectBrowserRow | null | undefined, d
     return schemaIndexIsSameOwner(target) ? "index-editor" : target ? "index-info" : "none";
   }
   if (row.type === "TABLE" || row.type === "VIEW" || row.type === "MATERIALIZED_VIEW") return "open-table";
-  if (row.type === "EVENT") return "open-source";
-  if (row.type === "TYPE" && customTypeCapabilities(dbType).details) return "type-info";
-  // Routines are the only source-backed rows with a dedicated double-click
-  // gesture (issue #10202): single click keeps the side panel, double click
-  // hands the object to the source tab. canOpenSource always accepts them.
-  if (row.type === "PROCEDURE" || row.type === "FUNCTION") return "open-source-tab";
-  if (canOpenSource(row, dbType)) return "open-source";
+  if (row.type === "TYPE" && customTypeCapabilities(dbType).details) {
+    return supportsTypeObjectSource(dbType) ? "open-source-tab" : "type-info";
+  }
+  if (canOpenSource(row, dbType)) return "open-source-tab";
   return "none";
 }
 
@@ -60,7 +59,7 @@ export function doubleClickRowAction(row: ObjectBrowserRow | null | undefined, d
  * In both single-click and double-click activation modes, a single click
  * triggers the side-panel action (table-info / open-source). When a distinct
  * double-click action exists (e.g. TABLE single→table-info, double→open-table;
- * PROCEDURE single→open-source, double→open-source-tab),
+ * PACKAGE single→open-source, double→open-source-tab),
  * the caller defers the single-click via shouldDeferSingleClick so the second
  * click can cancel it.
  */
@@ -78,9 +77,9 @@ export function resolveRowClickAction(row: ObjectBrowserRow | null | undefined, 
  * Whether a single-click action should be deferred to distinguish it from a
  * possible upcoming double-click. Applies when the row's single-click and
  * double-click actions differ (e.g. TABLE: single → table-info, double →
- * open-table; PROCEDURE/FUNCTION: single → open-source, double →
+ * open-table; PROCEDURE/FUNCTION/PACKAGE/…: single → open-source, double →
  * open-source-tab). For rows whose single and double actions are identical
- * (e.g. SEQUENCE → open-source both), no deferral is needed.
+ * (e.g. MongoDB collections → open-table both), no deferral is needed.
  */
 export function shouldDeferSingleClick(row: ObjectBrowserRow | null | undefined, action: ObjectBrowserRowAction, dbType?: DatabaseType): boolean {
   if (action === "none") return false;

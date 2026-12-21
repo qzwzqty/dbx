@@ -1,20 +1,24 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Activity, AlertTriangle, ArrowDown, ArrowUp, Ban, Copy, Loader2, PlugZap, RefreshCcw, Search } from "@lucide/vue";
+import { Activity, AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, Ban, Copy, Loader2, PlugZap, Search } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import SessionQueryBar from "./SessionQueryBar.vue";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useToast } from "@/composables/useToast";
 import type { ConnectionConfig } from "@/types/database";
 import * as api from "@/lib/backend/api";
 import { formatError } from "@/lib/backend/errorUtils";
+import { copyToClipboard } from "@/lib/common/clipboard";
+import { dataGridTypeVisualClass } from "@/lib/dataGrid/dataGridCellTextVisual";
+import { compactHeaderColumnType, resolveDataGridTypeVisualKind, shortHeaderTypeName } from "@/lib/dataGrid/dataGridColumnType";
 import { executeWithProductionContextGuard, executeWithProductionSqlGuard } from "@/lib/database/productionExecutionGuard";
 import { uuid } from "@/lib/common/utils";
 import { clampInterval, createProcessListLoadCoordinator, DEFAULT_REFRESH_SECONDS, processListExecutionError, processListSessionCount } from "@/lib/database/mysqlProcessList";
-import { resolveProcessListDriverForConnection, type ProcessRow } from "@/lib/database/processListDrivers";
+import { resolveProcessListDriverForConnection, type ProcessColumn, type ProcessRow } from "@/lib/database/processListDrivers";
+import { buildConditionedProcessListSql, normalizeProcessListCondition } from "@/lib/database/processListConditions";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { processListSelectionAfterClick } from "@/lib/database/processListSelection";
 import { oracleMajorVersion } from "@/lib/database/oracleSessionManagement";
@@ -30,19 +34,44 @@ const { t } = useI18n();
 const connectionStore = useConnectionStore();
 const { toast } = useToast();
 const { initialState: restoredUiState, track: trackUiState } = useTabUiState<{
-  search?: string;
   sortKey?: string;
   sortDir?: "asc" | "desc";
   autoRefresh?: boolean;
   intervalSeconds?: number;
+  whereInput?: string;
+  orderByInput?: string;
+  appliedWhere?: string;
+  appliedOrderBy?: string;
 }>({}, "ProcessListPanel");
 
 // The panel is only opened for supported engines; guard the driver defensively so
 // a missing one degrades to an empty table rather than crashing the render.
 const driver = computed(() => resolveProcessListDriverForConnection(props.connection));
-const xuguAdminRequired = computed(() => effectiveDatabaseTypeForConnection(props.connection) === "xugu" && driver.value === null);
-const columns = computed(() => driver.value?.columns ?? []);
+const effectiveDatabaseType = computed(() => effectiveDatabaseTypeForConnection(props.connection) ?? props.connection.db_type);
+const xuguAdminRequired = computed(() => effectiveDatabaseType.value === "xugu" && driver.value === null);
+const resultColumns = ref<ProcessColumn[]>([]);
+const columns = computed<ProcessColumn[]>(() => {
+  if (resultColumns.value.length > 0) return resultColumns.value;
+  return driver.value?.columnsForResult ? [] : (driver.value?.columns ?? []);
+});
 const numericKeys = computed(() => new Set(columns.value.filter((column) => column.numeric).map((column) => column.key)));
+const hasColumnTypes = computed(() => columns.value.some((column) => !!column.type?.trim()));
+
+function columnLabel(column: ProcessColumn): string {
+  return column.label ?? t(column.labelKey);
+}
+
+function columnTypeClass(type?: string): string {
+  if (!type?.trim()) return "";
+  return dataGridTypeVisualClass(resolveDataGridTypeVisualKind(type, effectiveDatabaseType.value));
+}
+
+function displayColumnType(type?: string): string {
+  if (!type?.trim()) return "";
+  return shortHeaderTypeName(compactHeaderColumnType(type));
+}
+
+const identifierQuote = computed(() => connectionStore.connectionIdentifierQuote?.(props.connection.id));
 
 const rows = ref<ProcessRow[]>([]);
 const truncated = ref(false);
@@ -56,13 +85,18 @@ const loading = ref(false);
 const loadCoordinator = createProcessListLoadCoordinator();
 const loadError = ref("");
 const versionProbeWarning = ref("");
-const search = ref(restoredUiState.search ?? "");
+const whereInput = ref(restoredUiState.whereInput ?? "");
+const orderByInput = ref(restoredUiState.orderByInput ?? "");
+const appliedWhere = ref(restoredUiState.appliedWhere ?? "");
+const appliedOrderBy = ref(restoredUiState.appliedOrderBy ?? "");
 const restoredSortKey = columns.value.some((column) => column.key === restoredUiState.sortKey) ? restoredUiState.sortKey : undefined;
 const sortKey = ref<string>(restoredSortKey ?? driver.value?.defaultSortKey ?? "time");
 const sortDir = ref<"asc" | "desc">(restoredUiState.sortDir === "asc" ? "asc" : "desc");
 
 const autoRefresh = ref(restoredUiState.autoRefresh ?? false);
 const intervalSeconds = ref(clampInterval(restoredUiState.intervalSeconds ?? DEFAULT_REFRESH_SECONDS));
+const autoRefreshSweepKey = ref(0);
+const lastSessionSql = ref("");
 let timer: ReturnType<typeof setInterval> | undefined;
 
 const cancelTarget = ref<ProcessRow | null>(null);
@@ -73,9 +107,10 @@ const batchSupported = computed(() => driver.value?.supportsBatchCancel === true
 // Engines without a terminate statement only expose query cancellation.
 const terminateSupported = computed(() => typeof driver.value?.buildTerminateSessionSql === "function" || typeof driver.value?.buildTerminateSessionSqlForRow === "function");
 const rowAwareTerminate = computed(() => typeof driver.value?.buildTerminateSessionSqlForRow === "function");
+const ownSessionRequired = computed(() => driver.value?.requiresOwnSession !== false);
 const cancelSupported = computed(() => (transactionMode.value ? typeof driver.value?.buildKillTransactionSql === "function" : typeof driver.value?.buildCancelQuerySql === "function"));
 // Multi-selection serves batch cancel and/or batch terminate; either enables the checkboxes.
-const selectionSupported = computed(() => batchSupported.value || (terminateSupported.value && driver.value?.supportsBatchTerminate !== false));
+const selectionSupported = computed(() => batchSupported.value || terminateSupported.value);
 const selectedIds = ref(new Set<number | string>());
 // Anchor row for Shift+click range selection, in the current display order.
 const selectionAnchorId = ref<number | string | null>(null);
@@ -101,7 +136,16 @@ const lockTruncated = ref(false);
 const loadingLocks = ref(false);
 let lockRequestGeneration = 0;
 
-trackUiState(() => ({ search: search.value, sortKey: sortKey.value, sortDir: sortDir.value, autoRefresh: autoRefresh.value, intervalSeconds: intervalSeconds.value }));
+trackUiState(() => ({
+  sortKey: sortKey.value,
+  sortDir: sortDir.value,
+  autoRefresh: autoRefresh.value,
+  intervalSeconds: intervalSeconds.value,
+  whereInput: whereInput.value,
+  orderByInput: orderByInput.value,
+  appliedWhere: appliedWhere.value,
+  appliedOrderBy: appliedOrderBy.value,
+}));
 
 function openPreview(value: string | number | null) {
   if (value === null || value === undefined || String(value).length === 0) return;
@@ -157,9 +201,10 @@ async function copyPreview() {
 }
 
 const filteredRows = computed(() => {
-  const query = search.value.trim().toLowerCase();
-  const base = query ? rows.value.filter((row) => Object.values(row).some((value) => value !== null && value !== undefined && String(value).toLowerCase().includes(query))) : rows.value.slice();
+  const base = rows.value.slice();
+  if (appliedOrderBy.value) return base;
   const key = sortKey.value;
+  if (!key) return base;
   const dir = sortDir.value === "asc" ? 1 : -1;
   return base.sort((a, b) => {
     const av = a[key];
@@ -172,7 +217,16 @@ const filteredRows = computed(() => {
   });
 });
 
-const selectableRows = computed(() => (ownSessionId.value === null ? [] : filteredRows.value.filter((row) => !isOwnSession(row) && (typeof row.id === "string" ? /^\d+$/.test(row.id) : Number.isSafeInteger(row.id) && row.id > 0))));
+function canSelectRow(row: ProcessRow): boolean {
+  if (ownSessionRequired.value && ownSessionId.value === null) return false;
+  if (isOwnSession(row) || terminateRowDisabledReason(row)) return false;
+  const activeDriver = driver.value;
+  if (activeDriver?.canTerminateSessionRow) return activeDriver.canTerminateSessionRow(row);
+  if (activeDriver?.buildTerminateSessionSqlForRow) return true;
+  return typeof row.id === "string" ? /^[1-9]\d*$/.test(row.id) : Number.isSafeInteger(row.id) && row.id > 0;
+}
+
+const selectableRows = computed(() => filteredRows.value.filter(canSelectRow));
 const allSelected = computed(() => selectableRows.value.length > 0 && selectableRows.value.every((row) => selectedIds.value.has(row.id)));
 const partiallySelected = computed(() => selectedIds.value.size > 0 && !allSelected.value);
 
@@ -261,8 +315,12 @@ async function confirmBatchCancel() {
 }
 
 function requestBatchTerminate() {
-  if (!terminateSupported.value || actionsLocked.value || refreshing.value || ownSessionId.value === null) return;
+  if (!terminateSupported.value || actionsLocked.value || refreshing.value || (ownSessionRequired.value && ownSessionId.value === null)) return;
   const targets = selectableRows.value.filter((row) => selectedIds.value.has(row.id));
+  if (targets.length === 1) {
+    terminateTarget.value = { ...targets[0] };
+    return;
+  }
   if (targets.length) batchTerminateTargets.value = targets.map((row) => ({ ...row }));
 }
 
@@ -275,52 +333,62 @@ function requestBatchTerminate() {
 async function confirmBatchTerminate() {
   const targets = batchTerminateTargets.value;
   const activeDriver = driver.value;
-  const buildTerminateSql = activeDriver?.buildTerminateSessionSql;
-  if (!targets?.length || !activeDriver || !buildTerminateSql || terminating.value) return;
+  if (!targets?.length || !activeDriver || (!activeDriver.buildTerminateSessionSql && !activeDriver.buildTerminateSessionSqlForRow) || terminating.value) return;
   const connection = { ...props.connection };
+  const connectionKey = JSON.stringify(connection);
   const generation = connectionGeneration;
   const isCurrent = () => !disposed && generation === connectionGeneration;
+  const isCurrentConnection = () => isCurrent() && JSON.stringify(props.connection) === connectionKey;
   terminating.value = true;
   let executed = false;
   try {
-    const statements = targets.map((row) => ({ id: Number(row.id), sql: buildTerminateSql.call(activeDriver, Number(row.id)) }));
+    const statements = targets.map((row) => ({
+      id: row.id,
+      sql: activeDriver.buildTerminateSessionSqlForRow ? activeDriver.buildTerminateSessionSqlForRow(row, versionMajor.value ?? undefined) : activeDriver.buildTerminateSessionSql!.call(activeDriver, Number(row.id)),
+    }));
+    const reviewSql = statements.map((statement) => statement.sql).join(";\n");
     const executeTerminateSql = async (sql: string) => {
+      if (!isCurrentConnection()) throw new Error(t("processList.oracleConnectionChanged"));
+      if (activeDriver.useClientSession) {
+        const queryResult = await executeProcessQuery(connection.id, activeDriver.database ?? "", sql, 1, activeDriver);
+        const executionError = processListExecutionError([queryResult]);
+        if (executionError) throw new Error(executionError);
+        return [queryResult];
+      }
       const results = await api.executeMulti(connection.id, "", sql, undefined, undefined, { maxRows: 1 });
       const executionError = processListExecutionError(results);
       if (executionError) throw new Error(executionError);
       return results;
     };
-    const result = await executeWithProductionSqlGuard({
-      connection,
-      database: "",
-      sql: statements.map((statement) => statement.sql).join(";\n"),
-      source: t("production.sourceAdmin"),
-      execute: async () => {
-        const summary = { kind: "terminate" as const, succeeded: 0, failures: [] as { id: number; message: string }[] };
-        for (const statement of statements) {
-          // A closed tab or changed connection must not dispatch remaining work.
-          if (!isCurrent()) break;
-          executed = true;
+    const execute = async () => {
+      const summary = { kind: "terminate" as const, succeeded: 0, failures: [] as { id: number | string; message: string }[] };
+      for (const statement of statements) {
+        // A closed tab or changed connection must not dispatch remaining work.
+        if (!isCurrent()) break;
+        executed = true;
+        try {
+          let usedFallbackTerminateSql = false;
+          let results;
           try {
-            let usedFallbackTerminateSql = false;
-            let results;
-            try {
-              results = await executeTerminateSql(statement.sql);
-            } catch (error) {
-              if (!activeDriver.buildFallbackTerminateSessionSql || !activeDriver.shouldUseFallbackTerminateSessionSql?.(error)) throw error;
-              usedFallbackTerminateSql = true;
-              results = await executeTerminateSql(activeDriver.buildFallbackTerminateSessionSql(statement.id));
-            }
-            const terminateResultError = usedFallbackTerminateSql ? activeDriver.fallbackTerminateSessionResultError?.(results) : activeDriver.terminateSessionResultError?.(results);
-            if (terminateResultError) throw new Error(terminateResultError);
-            summary.succeeded++;
-          } catch (error: unknown) {
-            summary.failures.push({ id: statement.id, message: error instanceof Error ? error.message : String(error) });
+            results = await executeTerminateSql(statement.sql);
+          } catch (error) {
+            if (!activeDriver.buildFallbackTerminateSessionSql || !activeDriver.shouldUseFallbackTerminateSessionSql?.(error)) throw error;
+            usedFallbackTerminateSql = true;
+            results = await executeTerminateSql(activeDriver.buildFallbackTerminateSessionSql(Number(statement.id)));
           }
+          const terminateResultError = usedFallbackTerminateSql ? activeDriver.fallbackTerminateSessionResultError?.(results) : activeDriver.terminateSessionResultError?.(results);
+          if (terminateResultError) throw new Error(terminateResultError);
+          summary.succeeded++;
+        } catch (error: unknown) {
+          summary.failures.push({ id: statement.id, message: error instanceof Error ? error.message : String(error) });
         }
-        return summary;
-      },
-    });
+      }
+      return summary;
+    };
+    const result =
+      activeDriver.productionGuardScope === "connection"
+        ? await executeWithProductionContextGuard({ connection, database: "", reviewText: reviewSql, source: t("production.sourceAdmin"), scope: "connection", execute })
+        : await executeWithProductionSqlGuard({ connection, database: "", sql: reviewSql, source: t("production.sourceAdmin"), execute });
     if (result === undefined || !isCurrent()) return;
     batchResult.value = result;
     batchTerminateTargets.value = null;
@@ -333,12 +401,69 @@ async function confirmBatchTerminate() {
   }
 }
 
+function applyWhere(value?: string): boolean {
+  const next = normalizeProcessListCondition(value ?? whereInput.value, "WHERE");
+  whereInput.value = next;
+  if (next === appliedWhere.value) return true;
+  appliedWhere.value = next;
+  void load();
+  return true;
+}
+
+function clearWhere(): void {
+  whereInput.value = "";
+  if (!appliedWhere.value) return;
+  appliedWhere.value = "";
+  void load();
+}
+
+function applyOrderBy(value?: string): boolean {
+  const next = normalizeProcessListCondition(value ?? orderByInput.value, "ORDER BY");
+  orderByInput.value = next;
+  sortKey.value = next ? "" : (driver.value?.defaultSortKey ?? "time");
+  sortDir.value = "desc";
+  if (next === appliedOrderBy.value) return true;
+  appliedOrderBy.value = next;
+  void load();
+  return true;
+}
+
+function clearOrderBy(): void {
+  orderByInput.value = "";
+  sortKey.value = driver.value?.defaultSortKey ?? "time";
+  sortDir.value = "desc";
+  if (!appliedOrderBy.value) return;
+  appliedOrderBy.value = "";
+  void load();
+}
+
 function toggleSort(key: string) {
+  if (appliedOrderBy.value) {
+    appliedOrderBy.value = "";
+    orderByInput.value = "";
+  }
   if (sortKey.value === key) {
     sortDir.value = sortDir.value === "asc" ? "desc" : "asc";
   } else {
     sortKey.value = key;
     sortDir.value = numericKeys.value.has(key) ? "desc" : "asc";
+  }
+}
+
+function buildSessionSql(activeDriver: NonNullable<typeof driver.value>, baseSql: string): string {
+  const conditionBase = (appliedWhere.value || appliedOrderBy.value) && activeDriver.conditionListSql ? activeDriver.conditionListSql : baseSql;
+  return buildConditionedProcessListSql(conditionBase, { where: appliedWhere.value, orderBy: appliedOrderBy.value, databaseType: effectiveDatabaseType.value });
+}
+
+async function copySessionSql() {
+  const activeDriver = driver.value;
+  const sql = lastSessionSql.value || (activeDriver ? buildSessionSql(activeDriver, fallbackListSql.value ?? (versionMajor.value === null ? activeDriver.listSql : (activeDriver.listSqlForVersion?.(versionMajor.value) ?? activeDriver.listSql))) : "");
+  if (!sql) return;
+  try {
+    await copyToClipboard(sql);
+    toast(t("processList.copied"), 1500);
+  } catch (error: any) {
+    toast(error?.message || String(error), 3000);
   }
 }
 
@@ -371,7 +496,7 @@ async function load(options: { silent?: boolean } = {}) {
       }
       if (!isCurrent()) return;
     }
-    if (ownSessionId.value === null) {
+    if (activeDriver.requiresOwnSession !== false && ownSessionId.value === null) {
       try {
         let idResult;
         const ownSql = versionMajor.value === null ? activeDriver.ownSessionSql : (activeDriver.ownSessionSqlForVersion?.(versionMajor.value) ?? activeDriver.ownSessionSql);
@@ -399,17 +524,24 @@ async function load(options: { silent?: boolean } = {}) {
       }
     }
     if (!isCurrent()) return;
-    const listSql = fallbackListSql.value ?? (versionMajor.value === null ? activeDriver.listSql : (activeDriver.listSqlForVersion?.(versionMajor.value) ?? activeDriver.listSql));
+    const baseListSql = fallbackListSql.value ?? (versionMajor.value === null ? activeDriver.listSql : (activeDriver.listSqlForVersion?.(versionMajor.value) ?? activeDriver.listSql));
     let result;
     try {
+      const listSql = buildSessionSql(activeDriver, baseListSql);
+      lastSessionSql.value = listSql;
       result = await executeProcessQuery(connectionId, activeDriver.database ?? "", listSql, activeDriver.maxRows, activeDriver);
     } catch (error) {
       if (fallbackListSql.value || !activeDriver.fallbackListSql || !activeDriver.shouldUseFallbackListSql?.(error)) throw error;
-      result = await executeProcessQuery(connectionId, activeDriver.database ?? "", activeDriver.fallbackListSql, activeDriver.maxRows, activeDriver);
+      const fallbackSql = buildSessionSql(activeDriver, activeDriver.fallbackListSql);
+      result = await executeProcessQuery(connectionId, activeDriver.database ?? "", fallbackSql, activeDriver.maxRows, activeDriver);
       // Cache the compatible query so old servers do not fail once per refresh.
-      if (isCurrent()) fallbackListSql.value = activeDriver.fallbackListSql;
+      if (isCurrent()) {
+        fallbackListSql.value = activeDriver.fallbackListSql;
+        lastSessionSql.value = fallbackSql;
+      }
     }
     if (!isCurrent()) return;
+    resultColumns.value = activeDriver.columnsForResult?.(result) ?? activeDriver.columns;
     rows.value = activeDriver.mapRows(result);
     truncated.value = result.truncated === true;
   } catch (error: any) {
@@ -535,7 +667,7 @@ async function confirmCancel() {
 }
 
 function requestTerminate(row: ProcessRow) {
-  if (isOwnSession(row) || (rowAwareTerminate.value && ownSessionId.value === null) || terminateRowDisabledReason(row) || actionsLocked.value || refreshing.value || !terminateSupported.value) return;
+  if (isOwnSession(row) || (rowAwareTerminate.value && ownSessionRequired.value && ownSessionId.value === null) || terminateRowDisabledReason(row) || actionsLocked.value || refreshing.value || !terminateSupported.value) return;
   terminateTarget.value = row;
 }
 
@@ -554,7 +686,7 @@ async function confirmTerminate() {
   const activeDriver = driver.value;
   const buildTerminateSql = activeDriver?.buildTerminateSessionSql;
   const buildRowTerminateSql = activeDriver?.buildTerminateSessionSqlForRow;
-  if (!target || (buildRowTerminateSql && ownSessionId.value === null) || isOwnSession(target) || terminateRowDisabledReason(target) || !activeDriver || (!buildTerminateSql && !buildRowTerminateSql) || terminating.value) return;
+  if (!target || (buildRowTerminateSql && ownSessionRequired.value && ownSessionId.value === null) || isOwnSession(target) || terminateRowDisabledReason(target) || !activeDriver || (!buildTerminateSql && !buildRowTerminateSql) || terminating.value) return;
   const connection = { ...props.connection };
   const connectionKey = JSON.stringify(connection);
   const generation = connectionGeneration;
@@ -636,16 +768,13 @@ function restartTimer() {
   stopTimer();
   if (!autoRefresh.value) return;
   const seconds = clampInterval(intervalSeconds.value);
+  autoRefreshSweepKey.value++;
   timer = setInterval(() => {
+    autoRefreshSweepKey.value++;
     // Skip polling while the window is hidden to avoid needless server load.
     if (document.hidden) return;
     void load({ silent: true });
   }, seconds * 1000);
-}
-
-function onIntervalInput() {
-  intervalSeconds.value = clampInterval(Number(intervalSeconds.value));
-  if (autoRefresh.value) restartTimer();
 }
 
 watch(autoRefresh, restartTimer);
@@ -670,6 +799,7 @@ watch(
     cancelTarget.value = null;
     terminateTarget.value = null;
     fallbackListSql.value = null;
+    resultColumns.value = [];
     rows.value = [];
     truncated.value = false;
     ownSessionId.value = null;
@@ -685,7 +815,10 @@ watch(
     loadingLocks.value = false;
     lockRequestGeneration++;
     diagnosticRow.value = null;
-    search.value = "";
+    whereInput.value = "";
+    orderByInput.value = "";
+    appliedWhere.value = "";
+    appliedOrderBy.value = "";
     sortKey.value = driver.value?.defaultSortKey ?? "time";
     sortDir.value = "desc";
     void load();
@@ -716,7 +849,7 @@ onBeforeUnmount(() => {
     <div class="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-1">
       <div class="flex min-w-0 items-center gap-2">
         <Activity class="h-4 w-4 text-primary" />
-        <div class="truncate text-sm font-semibold">{{ t(transactionMode ? "processList.transactionTitle" : "processList.title") }}</div>
+        <div class="truncate text-sm font-semibold">{{ t(transactionMode ? "processList.transactionTitle" : "tree.sessions") }}</div>
         <Badge variant="outline" class="h-5 rounded-md px-1.5 text-[11px]">{{ connection.name }}</Badge>
         <Badge v-if="!transactionMode || !loadError" variant="secondary" class="h-5 rounded-md px-1.5 text-[11px]">{{
           t(transactionMode ? "processList.transactionCount" : "processList.sessionCount", { count: processListSessionCount(truncated ? rows.length : filteredRows.length, truncated) })
@@ -737,52 +870,61 @@ onBeforeUnmount(() => {
           {{ t("processList.batchCancel", { count: selectedIds.size }) }}
         </Button>
         <Button
-          v-if="terminateSupported && driver?.supportsBatchTerminate !== false"
+          v-if="terminateSupported"
           variant="destructive"
           size="sm"
           class="h-7 gap-1.5 px-2 text-xs"
-          :disabled="actionsLocked || refreshing || selectedIds.size === 0 || ownSessionId === null"
-          :title="ownSessionId === null ? t('processList.batchNeedsSession') : undefined"
+          :disabled="actionsLocked || refreshing || selectedIds.size === 0 || (ownSessionRequired && ownSessionId === null)"
+          :title="ownSessionRequired && ownSessionId === null ? t('processList.batchNeedsSession') : undefined"
           @click="requestBatchTerminate"
         >
           <Loader2 v-if="terminating && batchTerminateTargets" class="h-3.5 w-3.5 animate-spin" />
           <PlugZap v-else class="h-3.5 w-3.5" />
-          {{ t("processList.batchTerminate", { count: selectedIds.size }) }}
-        </Button>
-        <div class="flex h-7 items-center gap-1.5 rounded-md border bg-background px-2">
-          <Search class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-          <input v-model="search" :disabled="actionsLocked" class="h-full w-40 min-w-0 bg-transparent text-xs outline-none placeholder:text-muted-foreground" :placeholder="t(transactionMode ? 'processList.transactionFilter' : 'processList.filter')" />
-        </div>
-        <label class="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <input v-model="autoRefresh" type="checkbox" class="h-3.5 w-3.5 accent-primary" />
-          {{ t("processList.autoRefresh") }}
-        </label>
-        <div class="flex h-7 items-center gap-1 rounded-md border bg-background px-1.5">
-          <Input v-model.number="intervalSeconds" type="number" min="1" max="3600" class="h-6 w-14 border-0 px-1 text-xs shadow-none focus-visible:ring-0" @change="onIntervalInput" />
-          <span class="pr-1 text-[11px] text-muted-foreground">{{ t("processList.seconds") }}</span>
-        </div>
-        <Button variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" :disabled="refreshing || actionsLocked" @click="load()">
-          <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" />
-          <RefreshCcw v-else class="h-3.5 w-3.5" />
-          {{ t("grid.refresh") }}
+          {{ t("processList.killSession") }}<span v-if="selectedIds.size > 0"> ({{ selectedIds.size }})</span>
         </Button>
       </div>
     </div>
 
+    <SessionQueryBar
+      :columns="columns"
+      :connection-id="connection.id"
+      :database="connection.database || ''"
+      :database-type="effectiveDatabaseType"
+      :identifier-quote="identifierQuote"
+      :where-input="whereInput"
+      :order-by-input="orderByInput"
+      :disabled="actionsLocked"
+      :refreshing="refreshing"
+      :loading="loading"
+      :auto-refresh="autoRefresh"
+      :interval-seconds="intervalSeconds"
+      :sweep-key="autoRefreshSweepKey"
+      @update:where-input="whereInput = $event"
+      @update:order-by-input="orderByInput = $event"
+      @apply-where="applyWhere"
+      @apply-order-by="applyOrderBy"
+      @clear-where="clearWhere"
+      @clear-order-by="clearOrderBy"
+      @refresh="load()"
+      @update:auto-refresh="autoRefresh = $event"
+      @update:interval-seconds="intervalSeconds = $event"
+      @copy-sql="copySessionSql"
+    />
+
     <div v-if="transactionMode" class="border-b bg-muted/10 px-3 py-2 text-xs text-muted-foreground">{{ t("processList.transactionScope") }}</div>
 
-    <div v-if="selectionSupported && ownSessionId === null && !refreshing" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.batchNeedsSession") }}</div>
-    <div v-else-if="rowAwareTerminate && ownSessionId === null && !refreshing" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.batchNeedsSession") }}</div>
+    <div v-if="selectionSupported && ownSessionRequired && ownSessionId === null && !refreshing" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.batchNeedsSession") }}</div>
+    <div v-else-if="rowAwareTerminate && ownSessionRequired && ownSessionId === null && !refreshing" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.batchNeedsSession") }}</div>
     <div v-if="transactionIdentityUnavailable && !refreshing && !loadError" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.transactionNeedsSession") }}</div>
 
     <div v-if="versionProbeWarning" class="border-b bg-muted/50 px-3 py-2 text-xs text-muted-foreground">{{ versionProbeWarning }}</div>
     <div v-if="loadError" class="border-b bg-destructive/10 px-3 py-2 text-xs text-destructive">{{ loadError }}</div>
 
     <div class="min-h-0 flex-1 overflow-auto">
-      <table class="w-full border-collapse text-xs">
-        <thead class="sticky top-0 z-10 bg-muted/40 backdrop-blur">
+      <table class="w-full border-separate border-spacing-0 text-xs">
+        <thead class="sticky top-0 z-10">
           <tr>
-            <th v-if="selectionSupported" class="w-8 border-b px-3 py-2">
+            <th v-if="selectionSupported" class="w-8 border-b border-r border-border bg-[rgb(239,239,239)] px-2 py-2 text-center dark:bg-[rgb(32,32,34)]">
               <input
                 type="checkbox"
                 class="h-3.5 w-3.5 accent-primary"
@@ -794,43 +936,49 @@ onBeforeUnmount(() => {
                 @change="toggleAll(($event.target as HTMLInputElement).checked)"
               />
             </th>
-            <th v-for="column in columns" :key="column.key" class="cursor-pointer select-none whitespace-nowrap border-b px-3 py-2 text-left font-medium hover:bg-accent" @click="toggleSort(column.key)">
-              <span class="inline-flex items-center gap-1">
-                {{ t(column.labelKey) }}
-                <ArrowUp v-if="sortKey === column.key && sortDir === 'asc'" class="h-3 w-3" />
-                <ArrowDown v-else-if="sortKey === column.key && sortDir === 'desc'" class="h-3 w-3" />
+            <th class="w-10 border-b border-r border-border bg-[rgb(239,239,239)] px-2 py-2 text-center text-xs font-semibold text-muted-foreground dark:bg-[rgb(32,32,34)]">#</th>
+            <th
+              v-for="column in columns"
+              :key="column.key"
+              data-session-column-header
+              class="cursor-pointer select-none whitespace-nowrap border-b border-r border-border bg-[rgb(239,239,239)] px-2 py-1 text-left align-top font-semibold text-foreground hover:bg-gray-200 dark:bg-[rgb(32,32,34)] dark:hover:bg-[rgb(46,47,51)]"
+              @click="toggleSort(column.key)"
+            >
+              <span class="flex min-w-0 items-center gap-1">
+                <span class="inline-block max-w-[280px] truncate leading-4" :title="columnLabel(column)">{{ columnLabel(column) }}</span>
+                <span class="inline-flex shrink-0 items-center text-muted-foreground">
+                  <ArrowUp v-if="sortKey === column.key && sortDir === 'asc'" class="h-3 w-3" />
+                  <ArrowDown v-else-if="sortKey === column.key && sortDir === 'desc'" class="h-3 w-3" />
+                  <ArrowUpDown v-else class="h-3 w-3 opacity-50" />
+                </span>
               </span>
+              <span v-if="hasColumnTypes" data-session-column-type class="block h-3 max-w-[280px] truncate text-[10px] font-normal leading-3" :class="columnTypeClass(column.type)" :title="column.type || ''">{{ displayColumnType(column.type) }}</span>
             </th>
-            <th class="w-40 whitespace-nowrap border-b px-3 py-2 text-right font-medium">{{ t("processList.colActions") }}</th>
+            <th class="sticky right-0 z-10 w-40 whitespace-nowrap border-b border-l border-border bg-[rgb(239,239,239)] px-3 py-2 text-right font-semibold dark:bg-[rgb(32,32,34)]">{{ t("processList.colActions") }}</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="row in filteredRows" :key="driver?.rowKey?.(row) ?? row.id" class="border-b hover:bg-accent/40" :class="{ 'bg-primary/5': isOwnSession(row) }">
-            <td v-if="selectionSupported" class="px-3 py-1.5">
-              <input
-                type="checkbox"
-                class="h-3.5 w-3.5 accent-primary"
-                :checked="selectedIds.has(row.id)"
-                :disabled="actionsLocked || refreshing || ownSessionId === null || isOwnSession(row) || typeof row.id !== 'number' || !Number.isSafeInteger(row.id) || row.id <= 0"
-                :aria-label="t('processList.selectSession', { id: row.id })"
-                @click="toggleSelection(row.id, $event as MouseEvent)"
-              />
+          <tr v-for="(row, rowIndex) in filteredRows" :key="driver?.rowKey?.(row) ?? row.id" class="group hover:bg-accent/40" :class="{ 'bg-primary/5': isOwnSession(row) }">
+            <td v-if="selectionSupported" class="border-b border-r border-border/40 px-2 py-1.5 text-center">
+              <input type="checkbox" class="h-3.5 w-3.5 accent-primary" :checked="selectedIds.has(row.id)" :disabled="actionsLocked || refreshing || !canSelectRow(row)" :aria-label="t('processList.selectSession', { id: row.id })" @click="toggleSelection(row.id, $event as MouseEvent)" />
+            </td>
+            <td class="border-b border-r border-border/40 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground">
+              <span class="inline-flex items-center justify-end gap-1">
+                {{ rowIndex + 1 }}
+                <Badge v-if="isOwnSession(row)" variant="outline" class="h-4 rounded px-1 text-[10px]">{{ t("processList.self") }}</Badge>
+              </span>
             </td>
             <td
               v-for="column in columns"
               :key="column.key"
-              class="px-3 py-1.5"
-              :class="[column.mono ? 'font-mono' : '', column.wide ? 'max-w-md cursor-pointer truncate hover:text-foreground hover:underline' : 'whitespace-nowrap', column.wide || column.key === 'db' || column.key === 'state' || column.key === 'wait' ? 'text-muted-foreground' : '']"
+              class="max-w-[320px] truncate border-b border-r border-border/30 px-2 py-1.5"
+              :class="[column.mono ? 'font-mono' : '', column.wide ? 'cursor-pointer hover:text-foreground hover:underline' : 'whitespace-nowrap']"
               :title="column.wide ? (row[column.key] === null || row[column.key] === undefined ? '' : t('processList.previewTitle')) : undefined"
               @click="column.wide ? openPreview(row[column.key]) : undefined"
             >
-              <template v-if="column.key === 'id'">
-                {{ row.id }}
-                <Badge v-if="isOwnSession(row)" variant="outline" class="ml-1 h-4 rounded px-1 text-[10px]">{{ t("processList.self") }}</Badge>
-              </template>
-              <template v-else>{{ row[column.key] === null || row[column.key] === undefined ? "—" : row[column.key] }}</template>
+              {{ row[column.key] === null || row[column.key] === undefined ? "—" : row[column.key] }}
             </td>
-            <td class="px-3 py-1.5 text-right">
+            <td class="sticky right-0 z-[5] border-b border-border/40 px-3 py-1.5 text-right group-hover:bg-[color-mix(in_srgb,var(--accent)_40%,var(--background))]" :class="isOwnSession(row) ? 'bg-[color-mix(in_srgb,var(--primary)_5%,var(--background))]' : 'bg-background'">
               <span class="inline-flex items-center justify-end gap-1">
                 <Button v-if="driver?.diagnosticEngine" variant="ghost" size="sm" class="h-6 gap-1 px-1.5 text-[11px]" :disabled="actionsLocked || refreshing" @click="showDiagnostics(row)">
                   <Activity class="h-3.5 w-3.5" />
@@ -857,7 +1005,7 @@ onBeforeUnmount(() => {
                   variant="ghost"
                   size="sm"
                   class="h-6 gap-1 px-1.5 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
-                  :disabled="(rowAwareTerminate && ownSessionId === null) || isOwnSession(row) || !!terminateRowDisabledReason(row) || actionsLocked || refreshing"
+                  :disabled="(rowAwareTerminate && ownSessionRequired && ownSessionId === null) || isOwnSession(row) || !!terminateRowDisabledReason(row) || actionsLocked || refreshing"
                   :title="isOwnSession(row) ? t('processList.cannotTerminateSelf') : terminateRowDisabledReason(row) ? t(terminateRowDisabledReason(row) ?? '') : t('processList.terminate')"
                   @click="requestTerminate(row)"
                 >
@@ -868,8 +1016,8 @@ onBeforeUnmount(() => {
             </td>
           </tr>
           <tr v-if="!loading && filteredRows.length === 0 && !loadError">
-            <td :colspan="columns.length + 1 + (selectionSupported ? 1 : 0)" class="px-3 py-10 text-center text-muted-foreground">
-              {{ search ? t("grid.noSearchResults") : t(transactionMode ? "processList.transactionEmpty" : "processList.empty") }}
+            <td :colspan="columns.length + 2 + (selectionSupported ? 1 : 0)" class="px-3 py-10 text-center text-muted-foreground">
+              {{ t(transactionMode ? "processList.transactionEmpty" : "processList.empty") }}
             </td>
           </tr>
         </tbody>

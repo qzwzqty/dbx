@@ -158,6 +158,8 @@ pub struct NativeJobListRequest {
     #[serde(default)]
     pub filter: String,
     #[serde(default)]
+    pub content_filter: String,
+    #[serde(default)]
     pub offset: usize,
     #[serde(default = "native_job_page_size")]
     pub limit: usize,

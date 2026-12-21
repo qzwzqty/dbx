@@ -1,5 +1,7 @@
 import type { QueryResult } from "@/types/database";
 import { isMissingKingbaseSysFunction, isMissingKingbaseSysRelation } from "@/lib/database/kingbaseCatalogCompatibility";
+import type { ProcessRow } from "@/lib/database/processListDrivers";
+import { attachRawSessionFields, createRawSessionColumnPlan } from "@/lib/database/processListRawColumns";
 
 /**
  * PostgreSQL "current activity / process list" helpers. Pure and framework-free
@@ -16,64 +18,47 @@ import { isMissingKingbaseSysFunction, isMissingKingbaseSysRelation } from "@/li
  * backend start so idle sessions still report a sensible age. Own session is
  * kept in the result set so the panel can dim it rather than hide it.
  */
-export const PG_PROCESS_LIST_SQL = `SELECT pid,
-       usename AS "user",
-       datname AS db,
-       coalesce(host(client_addr), client_hostname, 'local') AS client,
-       application_name AS app,
-       state,
-       coalesce(nullif(wait_event_type, '') || ':' || wait_event, wait_event_type, '') AS wait,
-       floor(extract(epoch FROM (now() - coalesce(query_start, xact_start, backend_start))))::bigint AS time,
-       query
-FROM pg_stat_activity
-ORDER BY time DESC NULLS LAST`;
+export const PG_PROCESS_LIST_SQL = `SELECT a.*,
+       coalesce(host(client_addr), client_hostname, 'local') AS DBX_CLIENT,
+       coalesce(nullif(wait_event_type, '') || ':' || wait_event, wait_event_type, '') AS DBX_WAIT,
+       floor(extract(epoch FROM (now() - coalesce(query_start, xact_start, backend_start))))::bigint AS DBX_TIME
+FROM pg_stat_activity a
+ORDER BY DBX_TIME DESC NULLS LAST`;
 
 /** PostgreSQL 9.2-9.5 expose `waiting` instead of wait-event detail columns. */
-export const PG_PROCESS_LIST_LEGACY_SQL = `SELECT pid,
-       usename AS "user",
-       datname AS db,
-       coalesce(host(client_addr), client_hostname, 'local') AS client,
-       application_name AS app,
-       state,
-       CASE WHEN waiting THEN 'Lock' ELSE '' END AS wait,
-       floor(extract(epoch FROM (now() - coalesce(query_start, xact_start, backend_start))))::bigint AS time,
-       query
-FROM pg_stat_activity
-ORDER BY time DESC NULLS LAST`;
+export const PG_PROCESS_LIST_LEGACY_SQL = `SELECT a.*,
+       coalesce(host(client_addr), client_hostname, 'local') AS DBX_CLIENT,
+       CASE WHEN waiting THEN 'Lock' ELSE '' END AS DBX_WAIT,
+       floor(extract(epoch FROM (now() - coalesce(query_start, xact_start, backend_start))))::bigint AS DBX_TIME
+FROM pg_stat_activity a
+ORDER BY DBX_TIME DESC NULLS LAST`;
 
 /** openGauss exposes the legacy boolean `waiting` column rather than wait-event detail. */
-export const OPENGAUSS_PROCESS_LIST_SQL = `SELECT pid,
-       usename AS "user",
-       datname AS db,
-       coalesce(host(client_addr), client_hostname, 'local') AS client,
-       application_name AS app,
-       state,
-       CASE WHEN waiting THEN 'Lock' ELSE '' END AS wait,
-       CAST(floor(extract(epoch FROM (CURRENT_TIMESTAMP - coalesce(query_start, xact_start, backend_start)))) AS BIGINT) AS time,
-       query
-FROM pg_catalog.pg_stat_activity
-ORDER BY time DESC NULLS LAST`;
+export const OPENGAUSS_PROCESS_LIST_SQL = `SELECT a.*,
+       coalesce(host(client_addr), client_hostname, 'local') AS DBX_CLIENT,
+       CASE WHEN waiting THEN 'Lock' ELSE '' END AS DBX_WAIT,
+       CAST(floor(extract(epoch FROM (CURRENT_TIMESTAMP - coalesce(query_start, xact_start, backend_start)))) AS BIGINT) AS DBX_TIME
+FROM pg_catalog.pg_stat_activity a
+ORDER BY DBX_TIME DESC NULLS LAST`;
 
 /**
  * KingbaseES uses sys_catalog. Numeric epoch subtraction works in both MySQL
  * and Oracle modes despite their different datetime subtraction rules.
  */
-export const KINGBASE_PROCESS_LIST_SQL = `SELECT pid,
-       usename AS "user",
-       datname AS db,
-       coalesce(CAST(client_addr AS VARCHAR), client_hostname, 'local') AS client,
-       application_name AS app,
-       state,
-       coalesce(nullif(concat_ws(':', wait_event_type, wait_event), ''), '') AS wait,
+export const KINGBASE_PROCESS_LIST_SQL = `SELECT a.*,
+       coalesce(CAST(client_addr AS VARCHAR), client_hostname, 'local') AS DBX_CLIENT,
+       coalesce(nullif(concat_ws(':', wait_event_type, wait_event), ''), '') AS DBX_WAIT,
        CAST(floor(
          extract(epoch FROM CAST(CURRENT_TIMESTAMP AS TIMESTAMP))
          - extract(epoch FROM CAST(coalesce(query_start, xact_start, backend_start) AS TIMESTAMP))
-       ) AS BIGINT) AS time,
-       query
-FROM sys_catalog.sys_stat_activity
-ORDER BY time DESC NULLS LAST`;
+       ) AS BIGINT) AS DBX_TIME
+FROM sys_catalog.sys_stat_activity a
+ORDER BY DBX_TIME DESC NULLS LAST`;
 
 export const KINGBASE_PG_PROCESS_LIST_SQL = KINGBASE_PROCESS_LIST_SQL.replace("sys_catalog.sys_stat_activity", "pg_catalog.pg_stat_activity");
+
+/** Raw result columns already represented by internal query aliases. */
+export const PG_SESSION_RAW_SKIP = ["DBX_CLIENT", "DBX_WAIT", "DBX_TIME"];
 
 /** Scalar query that returns the viewer's own backend pid. */
 export const PG_OWN_SESSION_SQL = "SELECT pg_backend_pid()";
@@ -96,6 +81,14 @@ export interface PgProcessRow {
 function columnIndex(columns: string[], name: string): number {
   const target = name.toLowerCase();
   return columns.findIndex((column) => column.toLowerCase() === target);
+}
+
+function firstColumnIndex(columns: string[], names: readonly string[]): number {
+  for (const name of names) {
+    const index = columnIndex(columns, name);
+    if (index >= 0) return index;
+  }
+  return -1;
 }
 
 function asString(value: unknown): string {
@@ -122,30 +115,38 @@ function asNumber(value: unknown): number {
  */
 export function mapPgProcessRows(result: QueryResult | null | undefined): PgProcessRow[] {
   if (!result || !Array.isArray(result.columns) || !Array.isArray(result.rows)) return [];
+  const rawPlan = createRawSessionColumnPlan(result, PG_SESSION_RAW_SKIP);
   const columns = result.columns;
-  const pidIdx = columnIndex(columns, "pid");
-  const userIdx = columnIndex(columns, "user");
-  const dbIdx = columnIndex(columns, "db");
-  const clientIdx = columnIndex(columns, "client");
-  const appIdx = columnIndex(columns, "app");
-  const stateIdx = columnIndex(columns, "state");
-  const waitIdx = columnIndex(columns, "wait");
-  const timeIdx = columnIndex(columns, "time");
-  const queryIdx = columnIndex(columns, "query");
+  const pidIdx = firstColumnIndex(columns, ["pid", "dbx_id"]);
+  const userIdx = firstColumnIndex(columns, ["usename", "user", "dbx_user"]);
+  const dbIdx = firstColumnIndex(columns, ["datname", "db", "dbx_db"]);
+  const clientIdx = firstColumnIndex(columns, ["dbx_client", "client"]);
+  const appIdx = firstColumnIndex(columns, ["application_name", "app", "dbx_app"]);
+  const stateIdx = firstColumnIndex(columns, ["dbx_state", "state"]);
+  const waitIdx = firstColumnIndex(columns, ["dbx_wait", "wait"]);
+  const timeIdx = firstColumnIndex(columns, ["dbx_time", "time"]);
+  const queryIdx = firstColumnIndex(columns, ["query", "dbx_query"]);
 
   const cell = (row: (string | number | boolean | null)[], idx: number) => (idx >= 0 ? row[idx] : null);
 
-  return result.rows.map((row) => ({
-    id: asNumber(cell(row, pidIdx)),
-    user: asString(cell(row, userIdx)),
-    db: asNullableString(cell(row, dbIdx)),
-    client: asString(cell(row, clientIdx)),
-    app: asNullableString(cell(row, appIdx)),
-    state: asNullableString(cell(row, stateIdx)),
-    wait: asNullableString(cell(row, waitIdx)),
-    time: asNumber(cell(row, timeIdx)),
-    query: asNullableString(cell(row, queryIdx)),
-  }));
+  return result.rows.map(
+    (row) =>
+      attachRawSessionFields(
+        {
+          id: asNumber(cell(row, pidIdx)),
+          user: asString(cell(row, userIdx)),
+          db: asNullableString(cell(row, dbIdx)),
+          client: asString(cell(row, clientIdx)),
+          app: asNullableString(cell(row, appIdx)),
+          state: asNullableString(cell(row, stateIdx)),
+          wait: asNullableString(cell(row, waitIdx)),
+          time: asNumber(cell(row, timeIdx)),
+          query: asNullableString(cell(row, queryIdx)),
+        } as unknown as ProcessRow,
+        row,
+        rawPlan,
+      ) as unknown as PgProcessRow,
+  );
 }
 
 /**

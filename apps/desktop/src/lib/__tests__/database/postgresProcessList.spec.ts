@@ -36,19 +36,17 @@ function result(columns: string[], rows: (string | number | boolean | null)[][])
 describe("mapPgProcessRows", () => {
   it("maps a pg_stat_activity result into typed rows", () => {
     const rows = mapPgProcessRows(result(["pid", "user", "db", "client", "app", "state", "wait", "time", "query"], [[4211, "app", "shop", "10.0.0.4", "psql", "active", "Client:ClientRead", 12, "SELECT * FROM orders"]]));
-    expect(rows).toEqual([
-      {
-        id: 4211,
-        user: "app",
-        db: "shop",
-        client: "10.0.0.4",
-        app: "psql",
-        state: "active",
-        wait: "Client:ClientRead",
-        time: 12,
-        query: "SELECT * FROM orders",
-      },
-    ]);
+    expect(rows[0]).toMatchObject({
+      id: 4211,
+      user: "app",
+      db: "shop",
+      client: "10.0.0.4",
+      app: "psql",
+      state: "active",
+      wait: "Client:ClientRead",
+      time: 12,
+      query: "SELECT * FROM orders",
+    });
   });
 
   it("tolerates NULL columns and case-variant names", () => {
@@ -60,6 +58,19 @@ describe("mapPgProcessRows", () => {
     expect(mapPgProcessRows(null)).toEqual([]);
     expect(mapPgProcessRows(undefined)).toEqual([]);
     expect(mapPgProcessRows(result([], []))).toEqual([]);
+  });
+
+  it("keeps the remaining pg_stat_activity columns as raw extras", () => {
+    const columns = ["pid", "usename", "datname", "DBX_CLIENT", "application_name", "state", "DBX_WAIT", "DBX_TIME", "query", "client_addr", "wait_event_type", "wait_event", "backend_type"];
+    const values = [4211, "app", "shop", "10.0.0.4", "psql", "active", "Client:ClientRead", 12, "SELECT 1", "10.0.0.4", "Client", "ClientRead", "client backend"];
+    const tuple = result(columns, [values]);
+    const [mapped] = mapPgProcessRows(tuple);
+    expect(mapped).toMatchObject({ id: 4211, user: "app", db: "shop", client: "10.0.0.4", app: "psql", state: "active", wait: "Client:ClientRead", time: 12, query: "SELECT 1" });
+    const raw = mapped as unknown as Record<string, unknown>;
+    expect(raw[`__dbx_raw_col_${columns.indexOf("wait_event_type")}`]).toBe("Client");
+    expect(raw[`__dbx_raw_col_${columns.indexOf("backend_type")}`]).toBe("client backend");
+    const driverColumns = resolveProcessListDriver("postgres")?.columnsForResult?.(tuple) ?? [];
+    expect(driverColumns.map((column) => column.label).filter(Boolean)).toEqual(expect.arrayContaining(["client_addr", "wait_event_type", "wait_event", "backend_type"]));
   });
 });
 
@@ -191,8 +202,9 @@ describe("resolveProcessListDriver", () => {
     expect(supportsProcessList("postgres")).toBe(true);
     expect(supportsProcessList("opengauss")).toBe(true);
     expect(supportsProcessList("kingbase")).toBe(true);
-    // Postgres wire-protocol lookalikes with divergent catalogs stay excluded.
-    expect(supportsProcessList("redshift")).toBe(false);
+    expect(supportsProcessList("redshift")).toBe(true);
+    expect(supportsProcessList("gaussdb")).toBe(true);
+    expect(supportsProcessList("highgo")).toBe(true);
     expect(supportsProcessList("questdb")).toBe(false);
     expect(supportsProcessList("sqlite")).toBe(false);
     expect(supportsProcessList(undefined)).toBe(false);
@@ -209,7 +221,7 @@ describe("connectionSupportsProcessList", () => {
     expect(connectionSupportsProcessList(conn({ db_type: "postgres" }))).toBe(true);
     expect(connectionSupportsProcessList(conn({ db_type: "opengauss" }))).toBe(true);
     expect(connectionSupportsProcessList(conn({ db_type: "gaussdb", driver_profile: "opengauss" }))).toBe(true);
-    expect(connectionSupportsProcessList(conn({ db_type: "gaussdb", driver_profile: "gaussdb" }))).toBe(false);
+    expect(connectionSupportsProcessList(conn({ db_type: "gaussdb", driver_profile: "gaussdb" }))).toBe(true);
     expect(connectionSupportsProcessList(conn({ db_type: "kingbase" }))).toBe(true);
     expect(resolveProcessListDriver("kingbase")?.buildTerminateSessionSql?.(7)).toBe("SELECT sys_terminate_backend(7)");
     expect(resolveProcessListDriver("opengauss")?.buildTerminateSessionSql?.(7)).toBe("SELECT pg_terminate_backend(7)");

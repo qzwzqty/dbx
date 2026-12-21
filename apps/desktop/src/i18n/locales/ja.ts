@@ -6393,6 +6393,8 @@ export default withEnglishFallback({
     createKind: "新規ジョブの種類",
     owner: "所有者",
     ownerFilter: "所有者で絞り込み",
+    searchByJobIdOrSchedulerName: "Job ID または Scheduler 名で検索",
+    searchByContent: "JOB_ACTION / COMMENTS / WHAT で検索",
     definition: "定義",
     arguments: "引数",
     advanced: "詳細属性",

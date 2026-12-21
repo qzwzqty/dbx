@@ -54,8 +54,9 @@ async fn live_opengauss_jobs_are_listed_and_read_from_pg_job() {
     .await
     .expect("submit job");
 
-    let list = native_job_list_queries(NativeJobCatalogDialect::Gaussdb, NativeJobKind::Legacy, None, "32000", 0, 100)
-        .expect("list queries");
+    let list =
+        native_job_list_queries(NativeJobCatalogDialect::Gaussdb, NativeJobKind::Legacy, None, "32000", "", 0, 100)
+            .expect("list queries");
     let listed = postgres::execute_query(&pool, &list[0].sql).await.expect("run list query");
     assert_eq!(cell(&listed, 0, "DBX_JOB_ID").and_then(serde_json::Value::as_str), Some("32000"));
     assert_eq!(cell(&listed, 0, "BROKEN").and_then(serde_json::Value::as_str), Some("N"));

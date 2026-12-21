@@ -1034,6 +1034,9 @@ async function openDirectNavigationNode(node: TreeNode, requestId: number) {
     queryStore.createTab(node.connectionId, "default", t("meilisearch.systemManagement"), "meilisearch-system");
   } else if (node.type === "postgres-aggregate-functions") {
     await openPostgresAggregateFunctions(node, requestId);
+  } else if (node.type === "sessions") {
+    connectionStore.activeConnectionId = node.connectionId;
+    queryStore.openProcessList(node.connectionId);
   }
 }
 
@@ -1099,7 +1102,7 @@ async function toggle(requestId = beginNavigationRequest()) {
   // the projection. Descendants of a matching connection retain their live
   // expansion state and still need the normal lazy-load path. A saved-SQL
   // shortcut alone also does not mean a database's objects have been loaded.
-  if (!wasExpanded && node.children?.some((child) => child.type !== "saved-sql-root") && sidebarTreeContext?.isSearchProjectionActive?.()) {
+  if (!wasExpanded && node.children?.some((child) => child.type !== "saved-sql-root" && child.type !== "sessions") && sidebarTreeContext?.isSearchProjectionActive?.()) {
     const visible = sidebarTreeContext.getVisibleNodes();
     const index = sidebarTreeContext.getVisibleNodeIndex(node.id);
     const indexed = visible[index];

@@ -1,15 +1,12 @@
 <script setup lang="ts">
 import { usesLightweightMysqlBrowser } from "@/lib/database/mysqlBrowserLoading";
-import { createDatabaseCollationOptionsForCharset, parseCreateDatabaseCharsetMetadata, type CreateDatabaseCharsetMetadata } from "@/lib/database/createDatabaseCharsetOptions";
-import { MYSQL_CHARACTER_SETS_SQL, MYSQL_COLLATIONS_SQL, mysqlTableCharsetChangeSql, mysqlTableCharsetFromCollation, mysqlTableCollationBelongsToCharset } from "@/lib/table/mysqlTableCollation";
-import { MYSQL_STORAGE_ENGINES_SQL, mysqlTableEngineChangeSql, parseMysqlTableEngineMetadata, quoteMysqlTableIdentifier, supportsMysqlTableEngine } from "@/lib/table/mysqlTableEngine";
+import { mysqlTableCharsetFromCollation } from "@/lib/table/mysqlTableCollation";
 import { useTableCopyTaskStore } from "@/stores/tableCopyTaskStore";
 import { uuid } from "@/lib/common/utils";
 import { OBJECT_BROWSER_COMPACT_WIDTHS, normalizeObjectBrowserCompactWidth, type ObjectBrowserCompactWidth } from "@/lib/table/objectBrowserCompactWidth";
 import { applyDdlTextPreferences } from "@/lib/sql/ddlPreferences";
 import { ddlTextPreferencesFrom, type DdlTextPreferences } from "@/lib/sql/ddlTextPreferences";
 import { applyDdlSearchMarks } from "@/lib/sql/ddlSearchMarks";
-import DatabaseActionsMenu from "@/components/objects/DatabaseActionsMenu.vue";
 import FirebirdObjectManager from "@/components/objects/FirebirdObjectManager.vue";
 import { useDatabaseBrowserMutation } from "@/lib/database/databaseBrowserActions";
 import DdlStorageToggle from "@/components/objects/DdlStorageToggle.vue";
@@ -169,7 +166,6 @@ import {
 } from "@/lib/database/oracleTriggerPlan";
 import { confirmOracleTriggerPlan } from "@/lib/database/oracleTriggerActions";
 import OracleTriggerStatus from "@/components/objects/OracleTriggerStatus.vue";
-import ObjectSourceDialog from "@/components/objects/ObjectSourceDialog.vue";
 import PostgresSequenceDialog from "@/components/objects/PostgresSequenceDialog.vue";
 import { assertSourceIdentity, beginSourceSave, captureSourceIdentity, freezeSourceIdentities, renewSourceIdentity, type SourceIdentitySnapshot } from "@/lib/table/objectSourceIdentity";
 import { buildRenameObjectSql, supportsObjectRename } from "@/lib/table/objectRenameSql";
@@ -399,26 +395,6 @@ async function refreshPostgresSequence() {
   } catch (error) {
     toast(translateBackendError(t, error), 5000);
   }
-}
-const triggerCreateOpen = ref(false);
-const triggerCreateDialog = ref<InstanceType<typeof ObjectSourceDialog>>();
-const triggerCreateContext = ref<{ connectionId: string; database: string; catalog?: string; schema: string; databaseType: ConnectionConfig["db_type"] }>();
-const canCreateOracleTrigger = computed(() => !!selectedSchema.value && !!oracleTriggerReadOptions(effectiveDatabaseType.value));
-function openCreateOracleTrigger() {
-  if (!canCreateOracleTrigger.value || !selectedSchema.value) return;
-  const context = { connectionId: props.connection.id, database: props.database, catalog: props.catalog, schema: selectedSchema.value, databaseType: effectiveDatabaseType.value };
-  if (JSON.stringify(triggerCreateContext.value) !== JSON.stringify(context)) {
-    if (triggerCreateDialog.value?.hasUnsavedDraft() && !window.confirm(t("objects.refreshDiscardConfirm"))) return;
-    triggerCreateContext.value = context;
-  }
-  triggerCreateOpen.value = true;
-}
-watch([() => props.connection.id, () => props.database, () => props.catalog, selectedSchema], () => {
-  triggerCreateOpen.value = false;
-});
-function refreshCreatedTrigger() {
-  const context = triggerCreateContext.value;
-  if (context && context.connectionId === props.connection.id && context.database === props.database && context.catalog === props.catalog && context.schema === selectedSchema.value) void reload({ preserveExistingRows: true });
 }
 const oracleInvalidObjectsOpen = ref(false);
 const invalidTriggerContext = shallowRef<{ target: Readonly<OracleTriggerTarget>; expectedObjectId?: string; originRevision: number }>();
@@ -688,8 +664,6 @@ const showObjectSizeStats = computed(() => supportsObjectSizeStats.value && show
 const showMysqlTableCharsetColumns = computed(() => effectiveDatabaseType.value === "mysql" && showTableStatistics.value);
 // 存储引擎只在 MySQL 原生连接上既展示又可改；其它方言的统计接口不返回 engine。
 const showMysqlTableEngineColumn = computed(() => effectiveDatabaseType.value === "mysql" && showTableStatistics.value);
-// 表级元数据（引擎、字符集、排序规则）只在原生 MySQL 连接上可改，与后端 DDL 构造器一致。
-const canChangeMysqlTableMetadata = computed(() => showMysqlTableCharsetColumns.value && supportsMysqlTableEngine(props.connection));
 // Only the native MySQL statistics read returns AUTO_INCREMENT (same query and gate as the collation).
 const showMysqlAutoIncrementColumn = computed(() => effectiveDatabaseType.value === "mysql" && showTableStatistics.value);
 const isTiDb = computed(() => {
@@ -1057,6 +1031,30 @@ const nameFilteredRows = computed(() => rows.value.filter((row) => matchesTableN
 const objectCounts = computed(() => countObjectBrowserRowsByFilter(nameFilteredRows.value));
 // Count direct search matches once; partition parents rendered only for context must not inflate badges.
 const objectSearchSummary = computed(() => summarizeObjectBrowserSearch(nameFilteredRows.value, search.value));
+// Oracle triggers/indexes use server paging, whose rows only cover the active
+// type. Keep the full non-index list from the last full read so the type menu
+// stays complete (with counts) while a paged type is selected and across the
+// reload that follows when switching to a client-filtered type.
+const fullObjectRowsSnapshot = shallowRef<{ scopeKey: string; rows: ObjectBrowserRow[] } | null>(null);
+let fullObjectRowsSnapshotToken = 0;
+let fullObjectRowsSnapshotLoading = false;
+function currentObjectListScope(): ObjectBrowserRowsCacheScope {
+  const schema = needsSchema.value ? objectListSchemaForConnection(props.connection, selectedSchema.value) : props.database;
+  return objectBrowserRowsCacheScope(schema);
+}
+function scopeKeyForObjectList(scope: ObjectBrowserRowsCacheScope): string {
+  return JSON.stringify(scope);
+}
+const fullObjectRowsSnapshotForCurrentScope = computed(() => {
+  const snapshot = fullObjectRowsSnapshot.value;
+  return snapshot && snapshot.scopeKey === scopeKeyForObjectList(currentObjectListScope()) ? snapshot.rows : null;
+});
+const snapshotMenuSourceRows = computed(() => {
+  const snapshotRows = fullObjectRowsSnapshotForCurrentScope.value;
+  return snapshotRows ? snapshotRows.filter((row) => matchesTableNameFilter(row.name, objectNameFilters.value[row.type])) : null;
+});
+const filterMenuSearchSummary = computed(() => (snapshotMenuSourceRows.value ? summarizeObjectBrowserSearch(snapshotMenuSourceRows.value, search.value) : objectSearchSummary.value));
+const filterMenuCounts = computed(() => (snapshotMenuSourceRows.value ? countObjectBrowserRowsByFilter(snapshotMenuSourceRows.value) : objectCounts.value));
 const canOpenStructureEditor = computed(() => supportsTableStructureEditing(tableStructureDatabaseType.value));
 const canCreateSchemaIndex = computed(() => supportsSchemaIndexes.value && !connectionIsEffectivelyReadOnly(props.connection));
 const canOpenDiagram = computed(() => !!props.database && supportsSchemaDiagram(effectiveDatabaseType.value));
@@ -1075,30 +1073,22 @@ function objectFiltersForCounts(filters: ObjectFilter[]): ObjectFilter[] {
   return [filters[0], objectFilter.value, ...filters.slice(1)];
 }
 
-const objectFilters = computed<ObjectFilter[]>(() =>
-  objectFiltersForCounts(
-    props.connection.db_type === "oceanbase-oracle"
-      ? ["all", "tables", "views", "procedures", "functions", "triggers", "sequences", ...(supportsSchemaIndexes.value ? ["indexes" as const] : []), "packages", "types"]
-      : (
-          [
-            ["all", objectCounts.value.all],
-            ["tables", objectCounts.value.tables],
-            ["views", objectCounts.value.views],
-            ["materializedViews", objectCounts.value.materializedViews],
-            ["procedures", objectCounts.value.procedures],
-            ["functions", objectCounts.value.functions],
-            ["triggers", objectCounts.value.triggers],
-            ["events", objectCounts.value.events],
-            ["sequences", objectCounts.value.sequences],
-            ["indexes", objectCounts.value.indexes],
-            ["packages", objectCounts.value.packages],
-            ["types", objectCounts.value.types],
-          ] as Array<[ObjectFilter, number]>
-        )
-          .filter(([filter, count]) => filter === "all" || count > 0 || (filter === "triggers" && supportsExactTriggerDiscovery.value) || (filter === "indexes" && supportsSchemaIndexes.value))
-          .map(([filter]) => filter),
-  ),
-);
+const CORE_OBJECT_FILTERS: ObjectFilter[] = ["all", "tables", "views", "procedures", "functions", "triggers", "sequences", "indexes", "packages", "types"];
+
+const objectFilters = computed<ObjectFilter[]>(() => {
+  const staticFilters = CORE_OBJECT_FILTERS.filter((filter) => filter !== "indexes" || supportsSchemaIndexes.value);
+  if (props.connection.db_type === "oceanbase-oracle") return objectFiltersForCounts(staticFilters);
+  if (usesServerObjectPaging.value && !snapshotMenuSourceRows.value) return objectFiltersForCounts(staticFilters);
+  const counts = filterMenuCounts.value;
+  const filters: ObjectFilter[] = ["all", "tables", "views"];
+  if (counts.materializedViews > 0) filters.push("materializedViews");
+  filters.push("procedures", "functions", "triggers");
+  if (counts.events > 0) filters.push("events");
+  filters.push("sequences");
+  if (supportsSchemaIndexes.value) filters.push("indexes");
+  filters.push("packages", "types");
+  return objectFiltersForCounts(filters);
+});
 // A category other than 全部 that happens to be empty still needs its strip: that
 // chip row is the only control that can take the user back to 全部. A non-empty
 // selection keeps the #11624 behaviour (single-kind scopes stay a plain count).
@@ -1116,27 +1106,11 @@ const singleKindFilter = computed<ObjectFilter | null>(() => (!showObjectFilter.
 // filter there and drops the database chip. See useToolbarOverflow for the
 // tier contract.
 const toolbarRef = ref<HTMLElement | null>(null);
-const { tier: toolbarTier } = useToolbarOverflow(toolbarRef, [
-  () => props.database,
-  () => selectedSchema.value,
-  () => needsSchema.value,
-  () => showObjectFilter.value,
-  () => singleKindFilter.value,
-  () => objectFilters.value.length,
-  () => objectCounts.value,
-  () => objectFilter.value,
-  () => canCreateSchemaIndex.value,
-  () => oracleInvalidObjectsSupported.value,
-  // The paste-table button is driven by the clipboard, which can change from
-  // another object browser's tab without resizing this row.
-  () => connectionStore.treeClipboard,
-  () => settingsStore.editorSettings.objectBrowserViewMode,
-]);
+const { tier: toolbarTier } = useToolbarOverflow(toolbarRef, [() => props.database, () => selectedSchema.value, () => needsSchema.value, () => usesServerObjectPaging.value, () => oracleInvalidObjectsSupported.value, () => settingsStore.editorSettings.objectBrowserViewMode]);
 const showToolbarOverflow = computed(() => toolbarTier.value >= 1);
 const showInlineSortAndView = computed(() => toolbarTier.value < 1);
 const showInlineCheckboxToggle = computed(() => toolbarTier.value < 1);
 const showInlineSidePanelToggle = computed(() => toolbarTier.value < 1);
-const showInlineObjectFilter = computed(() => toolbarTier.value < 2);
 const showDatabaseChip = computed(() => toolbarTier.value < 2);
 const hasCreatedAt = computed(() => rows.value.some((row) => row.created_at?.trim()));
 const hasUpdatedAt = computed(() => rows.value.some((row) => row.updated_at?.trim()));
@@ -1574,13 +1548,11 @@ function typeLabel(row: ObjectBrowserRow) {
 }
 
 function sortIconFor(key: ObjectBrowserSortKey) {
-  if (usesServerObjectPaging.value) return null;
   if (sortKey.value !== key) return null;
   return sortDirection.value === "asc" ? ArrowUp : ArrowDown;
 }
 
 function toggleSort(key: ObjectBrowserSortKey) {
-  if (usesServerObjectPaging.value) return;
   if (sortKey.value === key) {
     sortDirection.value = sortDirection.value === "asc" ? "desc" : "asc";
     return;
@@ -1729,7 +1701,7 @@ function removePinnedObjectBrowserRows(rows: readonly ObjectBrowserRow[]) {
 }
 
 function groupedFilteredRows() {
-  if (usesServerObjectPaging.value) return { rows: nameFilteredRows.value, depths: new Map<string, number>() };
+  if (usesServerObjectPaging.value) return { rows: sortObjectBrowserRowsWithPins(nameFilteredRows.value), depths: new Map<string, number>() };
   return groupObjectBrowserRows({
     rows: nameFilteredRows.value.filter(rowMatchesObjectFilter),
     matchingRows: objectSearchSummary.value.matchingRows.filter(rowMatchesObjectFilter),
@@ -2734,8 +2706,11 @@ function openPackageMemberSource(target: SqlObjectNavigationTarget) {
 }
 
 /**
- * Double-clicking a routine opens its source as an editable query tab
- * (issue #10202), the same container the sidebar and editor navigation use.
+ * Double-clicking any source-backed object opens its source as a query tab,
+ * the same container the sidebar and editor navigation use (issue #10202).
+ * Sequences stay in view-only mode: their editable payload differs on
+ * OceanBase Oracle, and a view-only request keeps repeated double-clicks on
+ * the same read-only tab instead of spawning duplicates.
  * The store owns connection setup, source loading and tab de-duplication, so
  * this path deliberately does not fall back to the side panel.
  */
@@ -2746,7 +2721,7 @@ function openSourceTab(row: ObjectBrowserRow) {
     title: objectSourceTabTitle(row.displayName || row.name),
     schema: row.schema || selectedSchema.value || props.database,
     catalog: props.catalog,
-    initialEditing: true,
+    initialEditing: row.type !== "SEQUENCE",
     request: { name: row.name, objectType: row.type as ObjectSourceKind, signature: row.signature ?? undefined },
   });
 }
@@ -6467,6 +6442,7 @@ function openInitialEventIfNeeded() {
 
 function finishObjectBrowserRowsLoad() {
   loadingObjects.value = false;
+  if (usesServerObjectPaging.value && props.connection.db_type !== "oceanbase-oracle") void ensureFullObjectRowsSnapshot();
   // 首次加载完成后会再对齐一次分类，这里也必须走与挂载/复用相同的归一化，
   // 否则同一个分组会因为「谁的判定生效」不同而落到不同分类。
   const preferredFilter = props.initialEventName || props.initialEventCreateRequestId !== undefined ? "events" : resolvedObjectBrowserFilter(props.selectedObjectFilter ?? props.initialObjectFilter ?? "tables");
@@ -6533,6 +6509,7 @@ async function loadObjects(options?: { allowCached?: boolean; preserveExistingRo
     // freshness TTL; re-querying here makes every tab switch look like a refresh.
     // Explicit refresh and metadata invalidation still bypass this branch.
     applyObjectBrowserRows(cached.rows);
+    fullObjectRowsSnapshot.value = { scopeKey: scopeKeyForObjectList(request.scope), rows: cached.rows };
     finishOnce();
     // Refresh stale or incomplete metadata without replacing cached membership.
     // Null timestamps are known to be unavailable and do not need backfilling.
@@ -6562,6 +6539,7 @@ async function loadObjects(options?: { allowCached?: boolean; preserveExistingRo
     const nextRows = await objectBrowserRowsLoadGuard.wait(request.epoch, load, metadataLoadBudgetMs(props.connection.query_timeout_secs));
     if (!objectBrowserRowsLoadGuard.isCurrent(request)) return;
     applyObjectBrowserRows(nextRows);
+    fullObjectRowsSnapshot.value = { scopeKey: scopeKeyForObjectList(request.scope), rows: nextRows };
     const progressive = usesLightweightMysqlBrowser(props.connection);
     const cachedAt = cacheObjectBrowserRows(cacheWriteToken, nextRows, { detailsComplete: !progressive });
     if (progressive) {
@@ -6706,6 +6684,52 @@ async function loadSqlObjectBrowserRows(request: ObjectBrowserRowsLoadHandle, de
   });
 }
 
+async function fetchFullObjectBrowserRowsForSnapshot(): Promise<ObjectBrowserRow[]> {
+  const schema = needsSchema.value ? objectListSchemaForConnection(props.connection, selectedSchema.value) : props.database;
+  const types = supportsSchemaIndexes.value ? sidebarObjectKindsForDatabase(effectiveDatabaseType.value).filter((type) => type !== "INDEX") : undefined;
+  const readOptions = oracleTriggerObjectReadOptions(props.connection, types, props.catalog);
+  const objects = await (readOptions
+    ? api.listObjects(props.connection.id, props.database, schema, types, undefined, undefined, undefined, props.catalog, undefined, undefined, readOptions)
+    : api.listObjects(props.connection.id, props.database, schema, types, undefined, undefined, undefined, props.catalog));
+  return buildObjectBrowserRows({
+    objects: objects.filter((object) => !supportsSchemaIndexes.value || object.object_type !== "INDEX"),
+    database: props.database,
+    fallbackSchema: schema,
+    rowSchema: connectionObjectTreeNodeSchema(props.connection, props.database, selectedSchema.value),
+    databaseType: props.connection.db_type,
+  });
+}
+
+function invalidateFullObjectRowsSnapshot() {
+  fullObjectRowsSnapshot.value = null;
+  fullObjectRowsSnapshotToken++;
+  fullObjectRowsSnapshotLoading = false;
+}
+
+async function ensureFullObjectRowsSnapshot() {
+  if (props.connection.db_type === "oceanbase-oracle") return;
+  const scope = currentObjectListScope();
+  const scopeKey = scopeKeyForObjectList(scope);
+  if (fullObjectRowsSnapshot.value?.scopeKey === scopeKey || fullObjectRowsSnapshotLoading) return;
+  const cached = getCachedObjectBrowserRowsForScaffold(scope);
+  if (cached?.rows.length) {
+    fullObjectRowsSnapshot.value = { scopeKey, rows: cached.rows };
+    return;
+  }
+  fullObjectRowsSnapshotLoading = true;
+  const token = ++fullObjectRowsSnapshotToken;
+  try {
+    const nextRows = await fetchFullObjectBrowserRowsForSnapshot();
+    if (objectBrowserUnmounted || token !== fullObjectRowsSnapshotToken || scopeKeyForObjectList(currentObjectListScope()) !== scopeKey) return;
+    fullObjectRowsSnapshot.value = { scopeKey, rows: nextRows };
+    cacheObjectBrowserRows(createObjectBrowserRowsCacheWriteToken(scope), nextRows, { detailsComplete: true });
+  } catch {
+    // Keep the static type filter list when the auxiliary count read fails.
+  } finally {
+    if (token === fullObjectRowsSnapshotToken) fullObjectRowsSnapshotLoading = false;
+  }
+}
+
 /** One deferred enrichment pass: statistics first, then missing details. */
 async function loadMysqlObjectDetails(request: ObjectBrowserRowsLoadHandle, cacheWriteToken: ObjectBrowserRowsCacheWriteToken, needsDetails = true) {
   if (!objectBrowserRowsLoadGuard.isCurrent(request) || loadingObjectDetails.value) return;
@@ -6828,186 +6852,7 @@ function normalizeStatisticNumber(value: number | null | undefined): number | nu
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-// ---- MySQL 存储引擎列：下拉选择后执行 ALTER TABLE ... ENGINE ----
-const mysqlEngineOptions = ref<string[]>([]);
-const mysqlEngineOptionsLoading = ref(false);
-const mysqlEngineOptionsError = ref("");
-let mysqlEngineOptionsRequestId = 0;
-/** 只允许同时打开一行引擎菜单，避免虚拟滚动复用行时残留多个弹层。 */
-const mysqlEngineMenuRowId = ref<string | null>(null);
-const mysqlEngineChangeTarget = ref<{ row: ObjectBrowserRow; engine: string } | null>(null);
-const showMysqlEngineChangeConfirm = ref(false);
-const mysqlEngineChangeExecuting = ref(false);
-const mysqlEngineChangeSql = computed(() => {
-  const target = mysqlEngineChangeTarget.value;
-  if (!target) return "";
-  return mysqlTableEngineChangeSql({ database: target.row.schema || props.database, table: target.row.name, engine: target.engine }) ?? "";
-});
-/** 确认弹窗展示带反引号的原始标识符，首尾空格不会被 HTML 折叠。 */
-const mysqlEngineChangeTableLabel = computed(() => (mysqlEngineChangeTarget.value ? quoteMysqlTableIdentifier(mysqlEngineChangeTarget.value.row.name) : ""));
-
-async function loadMysqlEngineOptions(force = false) {
-  if (!canChangeMysqlTableMetadata.value) return;
-  if (!force && (mysqlEngineOptionsLoading.value || mysqlEngineOptions.value.length > 0)) return;
-  const requestId = ++mysqlEngineOptionsRequestId;
-  mysqlEngineOptionsLoading.value = true;
-  mysqlEngineOptionsError.value = "";
-  try {
-    await connectionStore.ensureConnected(props.connection.id);
-    const result = await api.executeQuery(props.connection.id, props.database, MYSQL_STORAGE_ENGINES_SQL, undefined, undefined, { maxRows: 100 });
-    if (requestId !== mysqlEngineOptionsRequestId) return;
-    mysqlEngineOptions.value = parseMysqlTableEngineMetadata(result).engines;
-  } catch (e: any) {
-    if (requestId !== mysqlEngineOptionsRequestId) return;
-    mysqlEngineOptionsError.value = e?.message || String(e);
-  } finally {
-    if (requestId === mysqlEngineOptionsRequestId) mysqlEngineOptionsLoading.value = false;
-  }
-}
-
-function setMysqlEngineMenuOpen(row: ObjectBrowserRow, open: boolean) {
-  mysqlEngineMenuRowId.value = open ? row.id : mysqlEngineMenuRowId.value === row.id ? null : mysqlEngineMenuRowId.value;
-  if (open) void loadMysqlEngineOptions();
-}
-
-function selectMysqlTableEngine(row: ObjectBrowserRow, engine: string) {
-  mysqlEngineMenuRowId.value = null;
-  const next = engine.trim();
-  if (!next || next.toLowerCase() === (row.engine ?? "").trim().toLowerCase()) return;
-  mysqlEngineChangeTarget.value = { row, engine: next };
-  showMysqlEngineChangeConfirm.value = true;
-}
-
-async function confirmMysqlTableEngineChange() {
-  const target = mysqlEngineChangeTarget.value;
-  if (!target || mysqlEngineChangeExecuting.value) return;
-  const sql = mysqlTableEngineChangeSql({ database: target.row.schema || props.database, table: target.row.name, engine: target.engine });
-  if (!sql) {
-    toast(t("objects.engineChangeInvalid"), 5000);
-    return;
-  }
-  const schema = target.row.schema || selectedSchema.value;
-  mysqlEngineChangeExecuting.value = true;
-  try {
-    const executed = await executeObjectBrowserSqlWithProductionGuard(sql, () => api.executeQuery(props.connection.id, props.database, sql, schema));
-    if (!executed) return;
-    toast(t("objects.engineChangeSuccess", { name: target.row.name, engine: target.engine }));
-    showMysqlEngineChangeConfirm.value = false;
-    mysqlEngineChangeTarget.value = null;
-    await reload({ preserveExistingRows: true });
-    await connectionStore.refreshObjectListTreeNode(props.connection.id, props.database, schema);
-  } catch (e: any) {
-    toast(t("objects.engineChangeFailed", { message: e?.message || String(e) }), 5000);
-  } finally {
-    mysqlEngineChangeExecuting.value = false;
-  }
-}
-
-// ---- MySQL 字符集 / 排序规则列：下拉选择后执行 ALTER TABLE ... DEFAULT CHARACTER SET ----
-/** `SHOW CHARACTER SET` + `SHOW COLLATION` 的结果，两个下拉共用一次读取。 */
-const mysqlCharsetMetadata = ref<CreateDatabaseCharsetMetadata | undefined>();
-const mysqlCharsetMetadataLoading = ref(false);
-const mysqlCharsetMetadataError = ref("");
-let mysqlCharsetMetadataRequestId = 0;
-/** 同一时刻只允许打开一个字符集/排序规则弹层，避免虚拟滚动复用行时残留多个浮层。 */
-const mysqlCharsetMenuTarget = ref<{ rowId: string; kind: "charset" | "collation" } | null>(null);
-const mysqlTableCharsetOptions = computed<string[]>(() => mysqlCharsetMetadata.value?.charsets ?? []);
-const mysqlCharsetChangeTarget = ref<{ row: ObjectBrowserRow; charset: string; collation: string } | null>(null);
-const showMysqlCharsetChangeConfirm = ref(false);
-const mysqlCharsetChangeExecuting = ref(false);
-const mysqlCharsetChangeSql = computed(() => {
-  const target = mysqlCharsetChangeTarget.value;
-  if (!target) return "";
-  return mysqlTableCharsetChangeSql({ database: target.row.schema || props.database, table: target.row.name, charset: target.charset, collation: target.collation }) ?? "";
-});
-const mysqlCharsetChangeTableLabel = computed(() => (mysqlCharsetChangeTarget.value ? quoteMysqlTableIdentifier(mysqlCharsetChangeTarget.value.row.name) : ""));
-
-function mysqlCollationOptionsForCharset(charset: string): string[] {
-  const metadata = mysqlCharsetMetadata.value;
-  if (!metadata) return [];
-  // 统计信息里没有表排序规则时（例如权限不足），退回全量列表，选中后由排序规则反推字符集。
-  if (!charset.trim()) return Array.from(new Set(Object.values(metadata.collationsByCharset).flat()));
-  return createDatabaseCollationOptionsForCharset(charset, metadata.collationsByCharset);
-}
-
-async function loadMysqlCharsetMetadata(force = false) {
-  if (!canChangeMysqlTableMetadata.value) return;
-  if (!force && (mysqlCharsetMetadataLoading.value || mysqlCharsetMetadata.value)) return;
-  const requestId = ++mysqlCharsetMetadataRequestId;
-  mysqlCharsetMetadataLoading.value = true;
-  mysqlCharsetMetadataError.value = "";
-  try {
-    await connectionStore.ensureConnected(props.connection.id);
-    const [charsetResult, collationResult] = await Promise.all([
-      api.executeQuery(props.connection.id, props.database, MYSQL_CHARACTER_SETS_SQL, undefined, undefined, { maxRows: 1000 }),
-      api.executeQuery(props.connection.id, props.database, MYSQL_COLLATIONS_SQL, undefined, undefined, { maxRows: 10000 }),
-    ]);
-    if (requestId !== mysqlCharsetMetadataRequestId) return;
-    mysqlCharsetMetadata.value = parseCreateDatabaseCharsetMetadata(charsetResult, collationResult);
-  } catch (e: any) {
-    if (requestId !== mysqlCharsetMetadataRequestId) return;
-    mysqlCharsetMetadataError.value = e?.message || String(e);
-  } finally {
-    if (requestId === mysqlCharsetMetadataRequestId) mysqlCharsetMetadataLoading.value = false;
-  }
-}
-
-function setMysqlCharsetMenuOpen(row: ObjectBrowserRow, kind: "charset" | "collation", open: boolean) {
-  const current = mysqlCharsetMenuTarget.value;
-  mysqlCharsetMenuTarget.value = open ? { rowId: row.id, kind } : current?.rowId === row.id && current?.kind === kind ? null : current;
-  if (open) void loadMysqlCharsetMetadata();
-}
-
-/** 换字符集时保留仍然合法的排序规则，否则退回该字符集的默认排序规则（服务端返回的首项）。 */
-function mysqlCollationForCharset(row: ObjectBrowserRow, charset: string): string {
-  const current = (row.collation ?? "").trim();
-  if (current && mysqlTableCollationBelongsToCharset(current, charset)) return current;
-  return mysqlCollationOptionsForCharset(charset)[0] ?? "";
-}
-
-function selectMysqlTableCharset(row: ObjectBrowserRow, charset: string) {
-  mysqlCharsetMenuTarget.value = null;
-  const next = charset.trim();
-  if (!next) return;
-  const collation = mysqlCollationForCharset(row, next);
-  if (next.toLowerCase() === (row.characterSet ?? "").trim().toLowerCase() && collation.toLowerCase() === (row.collation ?? "").trim().toLowerCase()) return;
-  mysqlCharsetChangeTarget.value = { row, charset: next, collation };
-  showMysqlCharsetChangeConfirm.value = true;
-}
-
-function selectMysqlTableCollation(row: ObjectBrowserRow, collation: string) {
-  mysqlCharsetMenuTarget.value = null;
-  const next = collation.trim();
-  if (!next || next.toLowerCase() === (row.collation ?? "").trim().toLowerCase()) return;
-  const charset = (row.characterSet ?? "").trim() || mysqlTableCharsetFromCollation(next);
-  mysqlCharsetChangeTarget.value = { row, charset, collation: next };
-  showMysqlCharsetChangeConfirm.value = true;
-}
-
-async function confirmMysqlTableCharsetChange() {
-  const target = mysqlCharsetChangeTarget.value;
-  if (!target || mysqlCharsetChangeExecuting.value) return;
-  const sql = mysqlTableCharsetChangeSql({ database: target.row.schema || props.database, table: target.row.name, charset: target.charset, collation: target.collation });
-  if (!sql) {
-    toast(t("objects.charsetChangeInvalid"), 5000);
-    return;
-  }
-  const schema = target.row.schema || selectedSchema.value;
-  mysqlCharsetChangeExecuting.value = true;
-  try {
-    const executed = await executeObjectBrowserSqlWithProductionGuard(sql, () => api.executeQuery(props.connection.id, props.database, sql, schema));
-    if (!executed) return;
-    toast(t("objects.charsetChangeSuccess", { name: target.row.name, charset: target.charset, collation: target.collation }));
-    showMysqlCharsetChangeConfirm.value = false;
-    mysqlCharsetChangeTarget.value = null;
-    await reload({ preserveExistingRows: true });
-    await connectionStore.refreshObjectListTreeNode(props.connection.id, props.database, schema);
-  } catch (e: any) {
-    toast(t("objects.charsetChangeFailed", { message: e?.message || String(e) }), 5000);
-  } finally {
-    mysqlCharsetChangeExecuting.value = false;
-  }
-}
+// ---- MySQL 存储引擎列：只读展示（对象浏览器保持纯查询界面） ----
 
 async function reload(options?: { allowCachedObjects?: boolean; contextEpoch?: number; preserveExistingRows?: boolean }) {
   const contextEpoch = options?.contextEpoch ?? schemaListLoadGuard.invalidate();
@@ -7061,11 +6906,15 @@ function onSchemaChange(value: any) {
 }
 
 function filterCount(filter: ObjectFilter) {
-  return objectSearchSummary.value.counts[filter];
+  // The full snapshot excludes indexes, so show the current index page count
+  // while the index view itself is active.
+  if (usesServerObjectPaging.value && filter === "indexes" && exactIndexList.value) return objectCounts.value.indexes;
+  return filterMenuSearchSummary.value.counts[filter];
 }
 
 function filterLabel(filter: ObjectFilter) {
-  if (filter === "indexes") return usesServerObjectPaging.value ? t("tree.indexes") : `${t("tree.indexes")} ${filterCount(filter)}`;
+  const countsUnavailable = usesServerObjectPaging.value && !snapshotMenuSourceRows.value;
+  if (filter === "indexes") return countsUnavailable ? t("tree.indexes") : `${t("tree.indexes")} ${filterCount(filter)}`;
   const key =
     filter === "tables"
       ? isMongodb.value
@@ -7090,7 +6939,7 @@ function filterLabel(filter: ObjectFilter) {
                       : filter === "types"
                         ? "tree.types"
                         : "objects.all";
-  return usesServerObjectPaging.value ? t(key) : `${t(key)} ${filterCount(filter)}`;
+  return countsUnavailable ? t(key) : `${t(key)} ${filterCount(filter)}`;
 }
 
 function selectObjectFilter(filter: ObjectFilter) {
@@ -7158,8 +7007,9 @@ defineExpose({ focusSearch, refresh, matchesRefreshScope });
 onBeforeUnmount(() => {
   indexParentGuard.bump();
   objectBrowserUnmounted = true;
-  invalidObjectsDialogGeneration++;
   invalidObjectSourceRequestGeneration++;
+  invalidateFullObjectRowsSnapshot();
+  invalidObjectsDialogGeneration++;
   clearTimeout(objectSearchTimer);
   clearArrowSyncTimer();
   sidePanelGuard.bump();
@@ -7173,6 +7023,7 @@ watch(
   () => {
     clearTimeout(objectSearchTimer);
     objectBrowserRowsLoadGuard.invalidate();
+    invalidateFullObjectRowsSnapshot();
     loadingObjectDetails.value = false;
     objectDetailsError.value = "";
     retryObjectDetails = undefined;
@@ -7190,6 +7041,7 @@ watch(
   [() => props.connection.id, () => props.database, () => props.schema, () => props.catalog],
   async () => {
     objectBrowserRowsLoadGuard.invalidate();
+    invalidateFullObjectRowsSnapshot();
     loadingObjectDetails.value = false;
     objectDetailsError.value = "";
     retryObjectDetails = undefined;
@@ -7649,25 +7501,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
   />
   <FirebirdObjectManager v-if="effectiveDatabaseType === 'firebird'" v-model:open="firebirdManagerOpen" :connection-id="connection.id" :database="database" />
   <PostgresSequenceDialog v-if="postgresSequenceTarget" v-model:open="postgresSequenceOpen" :connection-id="postgresSequenceTarget.connectionId" :database="postgresSequenceTarget.database" :schema="postgresSequenceTarget.schema" :name="postgresSequenceTarget.name" @saved="refreshPostgresSequence" />
-  <ObjectSourceDialog
-    v-if="triggerCreateContext"
-    :key="JSON.stringify(triggerCreateContext)"
-    ref="triggerCreateDialog"
-    v-model:open="triggerCreateOpen"
-    :connection-id="triggerCreateContext.connectionId"
-    :database="triggerCreateContext.database"
-    :catalog="triggerCreateContext.catalog"
-    :schema="triggerCreateContext.schema"
-    :execution-schema="triggerCreateContext.schema"
-    :database-type="triggerCreateContext.databaseType"
-    name="TRG_NEW"
-    object-type="TRIGGER"
-    :dialect="codeMirrorSqlDialect(triggerCreateContext.databaseType)"
-    :format-dialect="sqlFormatDialectForDbType(triggerCreateContext.databaseType)"
-    :create-trigger="{ scope: 'TABLE' }"
-    initial-editing
-    @saved="refreshCreatedTrigger"
-  />
   <OracleInvalidObjectsDialog
     v-if="oracleInvalidObjectsSupported || invalidTriggerContext"
     :open="oracleInvalidObjectsOpen && (!invalidTriggerContext || sidePanelGuard.isFresh(invalidTriggerContext.originRevision))"
@@ -7689,7 +7522,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
     <SidebarMenuPreferencesDialog v-if="sidebarMenuPreferences" v-model:open="sidebarMenuPreferencesOpen" :scope="sidebarMenuPreferences.scope" :items="sidebarMenuPreferences.items" />
     <div v-if="!isEventEditor" ref="toolbarRef" data-toolbar-row class="flex h-10 shrink-0 items-center gap-2 overflow-hidden border-b px-3">
       <Button v-if="effectiveDatabaseType === 'firebird'" variant="outline" size="sm" @click="firebirdManagerOpen = true">{{ t("tree.firebirdObjectManager") }}</Button>
-      <Button v-if="canCreateSchemaIndex" data-create-schema-index variant="outline" size="sm" class="h-7 shrink-0 gap-1 px-2 text-xs" @click="createSchemaIndex"> <CopyPlus class="h-3.5 w-3.5" />{{ t("structureEditor.addIndex") }} </Button>
       <Button v-if="oracleInvalidObjectsSupported" variant="ghost" size="sm" class="h-7 gap-1.5 px-2 text-xs" @click="setOracleInvalidObjectsOpen(true)">{{ t("processList.oracleInvalidObjects.title") }}</Button>
       <div class="flex min-w-12 items-center gap-2" :class="{ 'shrink-0': showDatabaseChip }">
         <span class="max-w-[14rem] min-w-0 truncate rounded border border-border bg-muted/50 px-2 py-0.5 text-xs font-medium" :title="selectedSchema || props.database">
@@ -7698,7 +7530,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
         <span v-if="selectedSchema && showDatabaseChip" class="max-w-[14rem] min-w-0 truncate rounded border border-border bg-muted/30 px-2 py-0.5 text-xs text-muted-foreground" :title="props.database">
           {{ props.database }}
         </span>
-        <DatabaseActionsMenu :connection="connection" :database="database" :catalog="catalog" />
       </div>
       <div class="flex flex-1 items-center gap-2">
         <div class="relative min-w-[12rem] flex-1">
@@ -7708,19 +7539,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             <X class="h-3 w-3" />
           </button>
         </div>
-        <div v-if="showObjectFilter && showInlineObjectFilter" data-object-filter-chips class="flex h-7 shrink-0 items-center rounded border bg-muted/20 p-0.5">
-          <button
-            v-for="filter in objectFilters"
-            :key="filter"
-            type="button"
-            class="h-6 shrink-0 whitespace-nowrap rounded-sm px-2 text-xs text-muted-foreground transition-colors hover:text-foreground"
-            :class="{ 'bg-background text-foreground shadow-sm': displayedObjectFilter === filter }"
-            @click="selectObjectFilter(filter)"
-          >
-            {{ filterLabel(filter) }}
-          </button>
-        </div>
-        <span v-else-if="singleKindFilter && showInlineObjectFilter" data-object-filter-count class="shrink-0 whitespace-nowrap text-xs tabular-nums text-muted-foreground">{{ filterLabel(singleKindFilter) }}</span>
       </div>
       <SearchableSelect
         object-kind="SCHEMA"
@@ -7738,9 +7556,8 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
         content-class="w-56"
         @update:model-value="onSchemaChange"
       />
-      <Button v-if="canCreateOracleTrigger && objectFilter === 'triggers'" variant="outline" size="sm" class="h-7 shrink-0 px-2 text-xs" @click="openCreateOracleTrigger">{{ t("contextMenu.createTrigger") }}</Button>
       <!-- Sort selector -->
-      <div v-if="showInlineSortAndView && !usesServerObjectPaging" class="flex h-7 shrink-0 items-center rounded border bg-muted/20 p-0.5">
+      <div v-if="showInlineSortAndView" class="flex h-7 shrink-0 items-center rounded border bg-muted/20 p-0.5">
         <select
           class="h-6 cursor-pointer appearance-none rounded-sm bg-transparent px-1.5 text-xs text-muted-foreground outline-none hover:text-foreground focus:text-foreground"
           :value="sortKey"
@@ -7835,10 +7652,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
       <Button variant="ghost" size="icon" class="h-7 w-7" :title="refreshTooltip" :disabled="loadingObjects" @click="refresh">
         <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loadingObjects || refreshingObjects }" />
       </Button>
-      <Button v-if="canPasteTableClipboard()" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="openPasteTableDialog">
-        <Clipboard class="mr-1.5 h-3.5 w-3.5" />
-        {{ t("objects.pasteTableSelected") }}
-      </Button>
       <div class="flex h-7 shrink-0 items-center">
         <Button variant="ghost" size="sm" class="h-7 rounded-r-none px-2 text-xs" :disabled="selectedTableCount > 0 ? hasSelectedSchemaIndexes : filteredRows.length === 0" @click="copyPrimaryObjectNames">
           <Copy class="mr-1.5 h-3.5 w-3.5" />
@@ -7874,9 +7687,9 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      <div v-if="showToolbarOverflow" ref="objectToolbarOverflowRef" class="shrink-0">
+      <div ref="objectToolbarOverflowRef" class="shrink-0">
         <ToolbarOverflowMenu :label="t('toolbar.moreActions')" button-class="h-7 w-7" @close-auto-focus="onObjectToolbarOverflowCloseAutoFocus">
-          <DropdownMenuSub v-if="!usesServerObjectPaging">
+          <DropdownMenuSub>
             <DropdownMenuSubTrigger>
               <ArrowDown class="h-3.5 w-3.5" />
               {{ t("objects.sortBy") }}
@@ -7888,7 +7701,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
               </DropdownMenuItem>
             </DropdownMenuSubContent>
           </DropdownMenuSub>
-          <DropdownMenuItem v-if="!usesServerObjectPaging" @select="sortDirection = sortDirection === 'asc' ? 'desc' : 'asc'">
+          <DropdownMenuItem @select="sortDirection = sortDirection === 'asc' ? 'desc' : 'asc'">
             <ArrowUp v-if="sortDirection === 'asc'" class="h-3.5 w-3.5" />
             <ArrowDown v-else class="h-3.5 w-3.5" />
             {{ sortDirection === "asc" ? t("objects.sortDesc") : t("objects.sortAsc") }}
@@ -7928,11 +7741,11 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             {{ isSidePanelOpen ? t("objects.closeDetailPanel") : t("objects.openDetailPanel") }}
           </DropdownMenuItem>
           <DropdownMenuCheckboxItem :model-value="settingsStore.editorSettings.objectBrowserAutoOpenDetailPanel !== false" @select.prevent @update:model-value="toggleAutoOpenDetailPanel()">{{ t("objects.autoOpenDetailPanel") }}</DropdownMenuCheckboxItem>
-          <template v-if="showObjectFilter && toolbarTier >= 2">
+          <template v-if="showObjectFilter">
             <DropdownMenuSeparator />
             <DropdownMenuCheckboxItem v-for="filter in objectFilters" :key="filter" :model-value="displayedObjectFilter === filter" @select.prevent @update:model-value="selectObjectFilter(filter)">{{ filterLabel(filter) }} </DropdownMenuCheckboxItem>
           </template>
-          <template v-else-if="singleKindFilter && toolbarTier >= 2">
+          <template v-else-if="singleKindFilter">
             <DropdownMenuSeparator />
             <DropdownMenuLabel data-object-filter-count>{{ filterLabel(singleKindFilter) }}</DropdownMenuLabel>
           </template>
@@ -7966,19 +7779,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
         <Wrench v-else class="mr-1.5 h-3.5 w-3.5" />
         {{ t("objects.compileSelectedViews") }}
       </Button>
-      <Button v-if="supportsBatchTableActions && supportsTruncateTable && hasSelectedTablesOnly" variant="ghost" size="sm" class="h-7 px-2 text-xs text-destructive" @click="requestBatchTruncateTables">
-        <Scissors class="mr-1.5 h-3.5 w-3.5" />
-        {{ t("objects.truncateSelected") }}
-      </Button>
-      <Button v-if="supportsBatchTableActions && hasSelectedTablesOnly" variant="ghost" size="sm" class="h-7 px-2 text-xs text-destructive" @click="requestBatchEmptyTables">
-        <Eraser class="mr-1.5 h-3.5 w-3.5" />
-        {{ t("contextMenu.batchEmpty", { count: selectedTableCount }) }}
-      </Button>
-      <Button v-if="supportsBatchTableActions" variant="ghost" size="sm" class="h-7 px-2 text-xs text-destructive" @click="requestBatchDropTables">
-        <Trash2 class="mr-1.5 h-3.5 w-3.5" />
-        {{ t("objects.dropSelected") }}
-      </Button>
-      <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="clearTableSelection">
+      <Button v-if="supportsBatchTableActions" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="clearTableSelection">
         <X class="mr-1.5 h-3.5 w-3.5" />
         {{ t("objects.clearSelection") }}
       </Button>
@@ -8023,7 +7824,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'name'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" @click="toggleSort('name')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" @click="toggleSort('name')">
                       <span class="truncate">{{ t("objects.name") }}</span>
                       <component :is="sortIconFor('name')" v-if="sortIconFor('name')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8038,7 +7839,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'type'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" @click="toggleSort('type')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" @click="toggleSort('type')">
                       <span class="truncate">{{ t("objects.type") }}</span>
                       <component :is="sortIconFor('type')" v-if="sortIconFor('type')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8053,7 +7854,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'engine'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" @click="toggleSort('engine')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" @click="toggleSort('engine')">
                       <span class="truncate">{{ t("grid.tableInfoEngine") }}</span>
                       <component :is="sortIconFor('engine')" v-if="sortIconFor('engine')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8068,7 +7869,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'characterSet'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" @click="toggleSort('characterSet')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" @click="toggleSort('characterSet')">
                       <span class="truncate">{{ t("structureEditor.characterSet") }}</span>
                       <component :is="sortIconFor('characterSet')" v-if="sortIconFor('characterSet')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8083,7 +7884,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'collation'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" @click="toggleSort('collation')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" @click="toggleSort('collation')">
                       <span class="truncate">{{ t("structureEditor.collation") }}</span>
                       <component :is="sortIconFor('collation')" v-if="sortIconFor('collation')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8098,7 +7899,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'estimatedRows'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" :title="t('objects.statisticsHint')" @click="toggleSort('estimatedRows')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :title="t('objects.statisticsHint')" @click="toggleSort('estimatedRows')">
                       <span class="truncate">{{ objectRowsLabel }}</span>
                       <component :is="sortIconFor('estimatedRows')" v-if="sortIconFor('estimatedRows')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8113,7 +7914,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'totalBytes'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" :title="t('objects.statisticsHint')" @click="toggleSort('totalBytes')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :title="t('objects.statisticsHint')" @click="toggleSort('totalBytes')">
                       <span class="truncate">{{ t("objects.size") }}</span>
                       <component :is="sortIconFor('totalBytes')" v-if="sortIconFor('totalBytes')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8128,7 +7929,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'autoIncrement'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" @click="toggleSort('autoIncrement')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" @click="toggleSort('autoIncrement')">
                       <span class="truncate">{{ t("grid.tableInfoAutoIncrement") }}</span>
                       <component :is="sortIconFor('autoIncrement')" v-if="sortIconFor('autoIncrement')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8143,7 +7944,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'created_at'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" @click="toggleSort('created_at')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" @click="toggleSort('created_at')">
                       <span class="truncate">{{ t("objects.createdAt") }}</span>
                       <component :is="sortIconFor('created_at')" v-if="sortIconFor('created_at')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8158,7 +7959,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'updated_at'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" @click="toggleSort('updated_at')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" @click="toggleSort('updated_at')">
                       <span class="truncate">{{ t("objects.updatedAt") }}</span>
                       <component :is="sortIconFor('updated_at')" v-if="sortIconFor('updated_at')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8173,7 +7974,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                     </div>
                   </div>
                   <div v-if="columnKey === 'comment'" class="relative flex min-w-0 items-center">
-                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" :disabled="usesServerObjectPaging" @click="toggleSort('comment')">
+                    <button class="flex min-w-0 items-center gap-1 truncate pr-4 text-left" type="button" @click="toggleSort('comment')">
                       <span class="truncate">{{ t("objects.comment") }}</span>
                       <component :is="sortIconFor('comment')" v-if="sortIconFor('comment')" class="h-3 w-3 shrink-0" />
                     </button>
@@ -8250,102 +8051,17 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                       </span>
                     </div>
                     <div v-if="columnKey === 'engine'" class="min-w-0">
-                      <Popover v-if="canChangeMysqlTableMetadata && item.type === 'TABLE'" :open="mysqlEngineMenuRowId === item.id" @update:open="setMysqlEngineMenuOpen(item, $event)">
-                        <PopoverTrigger as-child>
-                          <button type="button" class="flex h-6 w-full min-w-0 items-center gap-1 truncate rounded px-1 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground" :title="t('objects.engineChangeTitle')" data-object-engine-trigger @click.stop>
-                            <span class="truncate">{{ item.engine || "—" }}</span>
-                            <ChevronDown class="h-3 w-3 shrink-0 opacity-60" />
-                          </button>
-                        </PopoverTrigger>
-                        <PopoverContent align="start" class="w-56 p-1" @click.stop>
-                          <div class="px-2 py-1.5 text-xs font-medium text-foreground">{{ t("objects.engineChangeTitle") }}</div>
-                          <div v-if="mysqlEngineOptionsLoading" class="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
-                            <Loader2 class="h-3.5 w-3.5 animate-spin" />
-                            {{ t("common.loading") }}
-                          </div>
-                          <div v-else-if="mysqlEngineOptionsError" class="space-y-2 px-2 py-2 text-xs text-destructive">
-                            <p class="whitespace-normal leading-4">{{ t("objects.engineLoadFailed", { message: mysqlEngineOptionsError }) }}</p>
-                            <Button variant="outline" size="sm" class="h-7 w-full text-xs" @click="loadMysqlEngineOptions(true)">{{ t("objects.engineLoadRetry") }}</Button>
-                          </div>
-                          <div v-else class="max-h-64 overflow-auto">
-                            <button v-for="engine in mysqlEngineOptions" :key="engine" type="button" class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent" :data-object-engine-option="engine" @click="selectMysqlTableEngine(item, engine)">
-                              <Check v-if="(item.engine || '').toLowerCase() === engine.toLowerCase()" class="h-3.5 w-3.5 shrink-0 text-primary" />
-                              <span v-else class="h-3.5 w-3.5 shrink-0" />
-                              <span class="truncate">{{ engine }}</span>
-                            </button>
-                          </div>
-                        </PopoverContent>
-                      </Popover>
-                      <div v-else class="truncate text-xs text-muted-foreground" :title="item.engine || ''">
+                      <div class="truncate text-xs text-muted-foreground" :title="item.engine || ''">
                         {{ item.engine || "" }}
                       </div>
                     </div>
                     <div v-if="columnKey === 'characterSet'" class="min-w-0">
-                      <Popover v-if="canChangeMysqlTableMetadata && item.type === 'TABLE'" :open="mysqlCharsetMenuTarget?.rowId === item.id && mysqlCharsetMenuTarget?.kind === 'charset'" @update:open="setMysqlCharsetMenuOpen(item, 'charset', $event)">
-                        <PopoverTrigger as-child>
-                          <button type="button" class="flex h-6 w-full min-w-0 items-center gap-1 truncate rounded px-1 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground" :title="t('objects.charsetChangeTitle')" data-object-charset-trigger @click.stop>
-                            <span class="truncate">{{ item.characterSet || "—" }}</span>
-                            <ChevronDown class="h-3 w-3 shrink-0 opacity-60" />
-                          </button>
-                        </PopoverTrigger>
-                        <PopoverContent align="start" class="w-64 p-1" @click.stop>
-                          <div class="px-2 py-1.5 text-xs font-medium text-foreground">{{ t("objects.charsetChangeTitle") }}</div>
-                          <div v-if="mysqlCharsetMetadataLoading" class="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
-                            <Loader2 class="h-3.5 w-3.5 animate-spin" />
-                            {{ t("common.loading") }}
-                          </div>
-                          <div v-else-if="mysqlCharsetMetadataError" class="space-y-2 px-2 py-2 text-xs text-destructive">
-                            <p class="whitespace-normal leading-4">{{ t("objects.charsetLoadFailed", { message: mysqlCharsetMetadataError }) }}</p>
-                            <Button variant="outline" size="sm" class="h-7 w-full text-xs" @click="loadMysqlCharsetMetadata(true)">{{ t("objects.engineLoadRetry") }}</Button>
-                          </div>
-                          <div v-else class="max-h-64 overflow-auto">
-                            <button v-for="charset in mysqlTableCharsetOptions" :key="charset" type="button" class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent" :data-object-charset-option="charset" @click="selectMysqlTableCharset(item, charset)">
-                              <Check v-if="(item.characterSet || '').toLowerCase() === charset.toLowerCase()" class="h-3.5 w-3.5 shrink-0 text-primary" />
-                              <span v-else class="h-3.5 w-3.5 shrink-0" />
-                              <span class="truncate">{{ charset }}</span>
-                            </button>
-                          </div>
-                        </PopoverContent>
-                      </Popover>
-                      <div v-else class="truncate text-xs text-muted-foreground" :title="item.characterSet || ''">
+                      <div class="truncate text-xs text-muted-foreground" :title="item.characterSet || ''">
                         {{ item.characterSet || "" }}
                       </div>
                     </div>
                     <div v-if="columnKey === 'collation'" class="min-w-0">
-                      <Popover v-if="canChangeMysqlTableMetadata && item.type === 'TABLE'" :open="mysqlCharsetMenuTarget?.rowId === item.id && mysqlCharsetMenuTarget?.kind === 'collation'" @update:open="setMysqlCharsetMenuOpen(item, 'collation', $event)">
-                        <PopoverTrigger as-child>
-                          <button type="button" class="flex h-6 w-full min-w-0 items-center gap-1 truncate rounded px-1 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground" :title="t('objects.collationChangeTitle')" data-object-collation-trigger @click.stop>
-                            <span class="truncate">{{ item.collation || "—" }}</span>
-                            <ChevronDown class="h-3 w-3 shrink-0 opacity-60" />
-                          </button>
-                        </PopoverTrigger>
-                        <PopoverContent align="start" class="w-64 p-1" @click.stop>
-                          <div class="px-2 py-1.5 text-xs font-medium text-foreground">{{ t("objects.collationChangeTitle") }}</div>
-                          <div v-if="mysqlCharsetMetadataLoading" class="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
-                            <Loader2 class="h-3.5 w-3.5 animate-spin" />
-                            {{ t("common.loading") }}
-                          </div>
-                          <div v-else-if="mysqlCharsetMetadataError" class="space-y-2 px-2 py-2 text-xs text-destructive">
-                            <p class="whitespace-normal leading-4">{{ t("objects.charsetLoadFailed", { message: mysqlCharsetMetadataError }) }}</p>
-                            <Button variant="outline" size="sm" class="h-7 w-full text-xs" @click="loadMysqlCharsetMetadata(true)">{{ t("objects.engineLoadRetry") }}</Button>
-                          </div>
-                          <div v-else class="max-h-64 overflow-auto">
-                            <button
-                              v-for="collation in mysqlCollationOptionsForCharset(item.characterSet || '')"
-                              :key="collation"
-                              type="button"
-                              class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
-                              :data-object-collation-option="collation"
-                              @click="selectMysqlTableCollation(item, collation)"
-                            >
-                              <Check v-if="(item.collation || '').toLowerCase() === collation.toLowerCase()" class="h-3.5 w-3.5 shrink-0 text-primary" />
-                              <span v-else class="h-3.5 w-3.5 shrink-0" />
-                              <span class="truncate">{{ collation }}</span>
-                            </button>
-                          </div>
-                        </PopoverContent>
-                      </Popover>
-                      <div v-else class="truncate text-xs text-muted-foreground" :title="item.collation || ''">
+                      <div class="truncate text-xs text-muted-foreground" :title="item.collation || ''">
                         {{ item.collation || "" }}
                       </div>
                     </div>
@@ -9127,26 +8843,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
       </label>
     </template>
   </DangerConfirmDialog>
-
-  <DangerConfirmDialog
-    v-model:open="showMysqlEngineChangeConfirm"
-    :title="t('objects.engineChangeTitle')"
-    :message="t('objects.engineChangeMessage', { name: mysqlEngineChangeTableLabel, from: mysqlEngineChangeTarget?.row.engine || '—', to: mysqlEngineChangeTarget?.engine ?? '' })"
-    :sql="mysqlEngineChangeSql"
-    :loading="mysqlEngineChangeExecuting"
-    :confirm-label="t('objects.engineChangeConfirm')"
-    @confirm="confirmMysqlTableEngineChange"
-  />
-
-  <DangerConfirmDialog
-    v-model:open="showMysqlCharsetChangeConfirm"
-    :title="t('objects.charsetChangeTitle')"
-    :message="t('objects.charsetChangeMessage', { name: mysqlCharsetChangeTableLabel, charset: mysqlCharsetChangeTarget?.charset ?? '', collation: mysqlCharsetChangeTarget?.collation || '—' })"
-    :sql="mysqlCharsetChangeSql"
-    :loading="mysqlCharsetChangeExecuting"
-    :confirm-label="t('objects.charsetChangeConfirm')"
-    @confirm="confirmMysqlTableCharsetChange"
-  />
 
   <DangerConfirmDialog v-model:open="showEmptyConfirm" :title="t('contextMenu.confirmEmptyTableTitle')" :message="t('contextMenu.confirmEmptyTableMessage', { name: emptyTarget?.name ?? '' })" :sql="emptyPreviewSql" :confirm-label="t('contextMenu.emptyTable')" @confirm="confirmEmptyTable" />
 

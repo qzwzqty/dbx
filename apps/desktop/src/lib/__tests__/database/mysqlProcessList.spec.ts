@@ -9,18 +9,16 @@ function result(columns: string[], rows: (string | number | boolean | null)[][])
 describe("mapProcessRows", () => {
   it("maps a SHOW FULL PROCESSLIST result into typed rows", () => {
     const rows = mapProcessRows(result(["Id", "User", "Host", "db", "Command", "Time", "State", "Info"], [[8213, "app", "10.0.0.4:5123", "shop", "Query", 12, "Sending data", "SELECT * FROM orders"]]));
-    expect(rows).toEqual([
-      {
-        id: 8213,
-        user: "app",
-        host: "10.0.0.4:5123",
-        db: "shop",
-        command: "Query",
-        time: 12,
-        state: "Sending data",
-        info: "SELECT * FROM orders",
-      },
-    ]);
+    expect(rows[0]).toMatchObject({
+      id: 8213,
+      user: "app",
+      host: "10.0.0.4:5123",
+      db: "shop",
+      command: "Query",
+      time: 12,
+      state: "Sending data",
+      info: "SELECT * FROM orders",
+    });
   });
 
   it("tolerates NULL db/state/info and case-variant column names", () => {
@@ -73,7 +71,7 @@ describe("clampInterval", () => {
 
   it("floors fractional seconds and falls back for non-finite input", () => {
     expect(clampInterval(4.9)).toBe(4);
-    expect(clampInterval(Number.NaN)).toBe(5);
+    expect(clampInterval(Number.NaN)).toBe(10);
   });
 });
 
@@ -105,11 +103,12 @@ describe("processListSessionCount", () => {
 });
 
 describe("supportsProcessList", () => {
-  it("is limited to connections using the MySQL driver type", () => {
+  it("covers the MySQL-compatible engines that expose SHOW FULL PROCESSLIST", () => {
     expect(supportsProcessList("mysql")).toBe(true);
-    expect(supportsProcessList("doris")).toBe(false);
-    expect(supportsProcessList("starrocks")).toBe(false);
-    expect(supportsProcessList("goldendb")).toBe(false);
+    expect(supportsProcessList("doris")).toBe(true);
+    expect(supportsProcessList("starrocks")).toBe(true);
+    expect(supportsProcessList("goldendb")).toBe(true);
+    expect(supportsProcessList("gbase")).toBe(true);
     expect(supportsProcessList("postgres")).toBe(false);
     expect(supportsProcessList("sqlite")).toBe(false);
     expect(supportsProcessList(undefined)).toBe(false);

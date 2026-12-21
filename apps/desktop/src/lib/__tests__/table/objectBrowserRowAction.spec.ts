@@ -45,12 +45,13 @@ describe("singleClickRowAction", () => {
 
   it("routes Oracle-family TYPE to details and TYPE_BODY to read-only source", () => {
     expect(singleClickRowAction(row("TYPE", "app_status"), "xugu")).toBe("open-source");
-    expect(doubleClickRowAction(row("TYPE", "app_status"), "xugu")).toBe("open-source");
+    expect(doubleClickRowAction(row("TYPE", "app_status"), "xugu")).toBe("open-source-tab");
     expect(singleClickRowAction(row("TYPE_BODY", "app_status"), "xugu")).toBe("open-source");
     for (const dbType of ["oracle", "oceanbase-oracle", "dameng"] as const) {
       expect(singleClickRowAction(row("TYPE", "app_status"), dbType), dbType).toBe("type-info");
-      expect(doubleClickRowAction(row("TYPE", "app_status"), dbType), dbType).toBe("type-info");
+      expect(doubleClickRowAction(row("TYPE", "app_status"), dbType), dbType).toBe("open-source-tab");
       expect(singleClickRowAction(row("TYPE_BODY", "app_status"), dbType), dbType).toBe("open-source");
+      expect(doubleClickRowAction(row("TYPE_BODY", "app_status"), dbType), dbType).toBe("open-source-tab");
     }
     for (const dbType of ["postgres", "opengauss", "gaussdb", "kingbase", "vastbase"] as const) {
       // Verified PG-family TYPE rows open the read-only details panel.
@@ -58,6 +59,7 @@ describe("singleClickRowAction", () => {
       expect(doubleClickRowAction(row("TYPE", "app_status"), dbType), String(dbType)).toBe("type-info");
       // TYPE_BODY has no backend getter on these databases.
       expect(singleClickRowAction(row("TYPE_BODY", "app_status"), dbType), String(dbType)).toBe("none");
+      expect(doubleClickRowAction(row("TYPE_BODY", "app_status"), dbType), String(dbType)).toBe("none");
     }
     // Unknown connection type keeps the conservative no-action behavior.
     expect(singleClickRowAction(row("TYPE", "app_status"), undefined)).toBe("none");
@@ -96,14 +98,16 @@ describe("doubleClickRowAction", () => {
     }
   });
 
-  it("leaves the other source-backed types on the side panel", () => {
-    expect(doubleClickRowAction(row("EVENT", "ev_nightly"))).toBe("open-source");
-    expect(doubleClickRowAction(row("SEQUENCE", "seq_test"))).toBe("open-source");
-    expect(doubleClickRowAction(row("PACKAGE", "pkg_test"))).toBe("open-source");
-    expect(doubleClickRowAction(row("PACKAGE_BODY", "pkg_body_test"))).toBe("open-source");
-    expect(doubleClickRowAction(row("TRIGGER", "trg_test"), "xugu")).toBe("open-source");
-    expect(doubleClickRowAction(row("TYPE", "app_status"), "xugu")).toBe("open-source");
-    expect(doubleClickRowAction(row("TYPE_BODY", "app_status"), "xugu")).toBe("open-source");
+  it.each(["EVENT", "SEQUENCE", "PACKAGE", "PACKAGE_BODY"] as const)("returns open-source-tab for source-backed %s", (type) => {
+    expect(doubleClickRowAction(row(type, "src_test"))).toBe("open-source-tab");
+  });
+
+  it("returns open-source-tab for source-capable types and triggers", () => {
+    expect(doubleClickRowAction(row("TRIGGER", "trg_test"), "xugu")).toBe("open-source-tab");
+    expect(doubleClickRowAction(row("TYPE", "app_status"), "xugu")).toBe("open-source-tab");
+    expect(doubleClickRowAction(row("TYPE_BODY", "app_status"), "xugu")).toBe("open-source-tab");
+    expect(doubleClickRowAction(row("TYPE", "app_status"), "oracle")).toBe("open-source-tab");
+    expect(doubleClickRowAction(row("TYPE_BODY", "app_status"), "oracle")).toBe("open-source-tab");
     expect(doubleClickRowAction(row("VIEW", "v_users"))).toBe("open-table");
     expect(doubleClickRowAction(row("MATERIALIZED_VIEW", "mv_users"))).toBe("open-table");
   });
@@ -205,15 +209,13 @@ describe("shouldDeferSingleClick", () => {
     expect(shouldDeferSingleClick(viewRow, "open-source")).toBe(true);
   });
 
-  it.each(["PROCEDURE", "FUNCTION"] as const)("defers %s open-source so a second click can cancel the side panel", (type) => {
-    // single → open-source, double → open-source-tab: the 250ms deferral is what
-    // keeps a fast double click from also opening the side panel (issue #10202).
-    expect(shouldDeferSingleClick(row(type, "sp_run"), "open-source")).toBe(true);
-    expect(shouldDeferSingleClick(row(type, "sp_run"), "open-source-tab")).toBe(false);
-  });
-
-  it("does not defer SEQUENCE open-source (same single/double action)", () => {
-    expect(shouldDeferSingleClick(row("SEQUENCE", "seq_run"), "open-source")).toBe(false);
+  it("defers source-backed rows so a second click can cancel the side panel", () => {
+    for (const type of ["PROCEDURE", "FUNCTION", "PACKAGE", "PACKAGE_BODY", "TRIGGER", "SEQUENCE"] as const) {
+      expect(shouldDeferSingleClick(row(type, "src_run"), "open-source"), type).toBe(true);
+      expect(shouldDeferSingleClick(row(type, "src_run"), "open-source-tab"), type).toBe(false);
+    }
+    // EVENT has no single-click side panel action.
+    expect(shouldDeferSingleClick(row("EVENT", "ev_nightly"), "none")).toBe(false);
   });
 
   it("does not defer none action", () => {

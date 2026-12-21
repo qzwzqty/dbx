@@ -717,8 +717,15 @@ where
 {
     let (scope, kind, offset, limit) = (&request.scope, request.kind, request.offset, request.limit);
     let bound = state.native_jobs.context(state, scope)?;
-    let candidates =
-        native_job_list_queries(bound.context.engine, kind, request.schema.as_deref(), &request.filter, offset, limit)?;
+    let candidates = native_job_list_queries(
+        bound.context.engine,
+        kind,
+        request.schema.as_deref(),
+        &request.filter,
+        &request.content_filter,
+        offset,
+        limit,
+    )?;
     let mut unavailable_sources = state.native_jobs.unavailable_sources(scope);
     let section = tokio::select! {
         biased;

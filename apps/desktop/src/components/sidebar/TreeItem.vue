@@ -3,6 +3,7 @@ import { objectIcons } from "@/components/icons/objectIcons";
 import { ref, computed, inject, nextTick, shallowRef, watch, onBeforeUnmount } from "vue";
 import { useI18n } from "vue-i18n";
 import {
+  Activity,
   Database,
   Table,
   Columns3,
@@ -343,6 +344,8 @@ function getIconInfo(node: TreeNode): { icon: any; colorClass: string } | null {
       return { icon: node.isExpanded ? FolderOpen : FolderClosed, colorClass: "text-green-400" };
     case "object-browser":
       return { icon: TableProperties, colorClass: "text-primary" };
+    case "sessions":
+      return { icon: Activity, colorClass: "text-blue-500" };
     case "user-admin":
       return { icon: UsersRound, colorClass: "text-primary" };
     case "xugu-user-admin":

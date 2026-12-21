@@ -8,7 +8,9 @@ import {
   buildOracleSessionListSql,
   mapOceanbaseSessions,
   mapOracleSessions,
+  oceanbaseSessionColumns,
   oracleMajorVersion,
+  oracleSessionColumns,
   OCEANBASE_OWN_SESSION_SQL,
 } from "../oracleSessionManagement";
 
@@ -39,6 +41,91 @@ describe("Oracle session identity and SQL", () => {
   it("rejects unsafe Oracle target identities", () => {
     const [target] = mapOracleSessions({ rows: [["9007199254740993", "8", "2", "1", "APP", "INACTIVE", "", "", null, null, null, null, "99", "2026-10-20 10:00:00"]] });
     expect(() => buildOracleKillSessionBlock(target!, false)).toThrow("Invalid SID");
+  });
+
+  it("exposes the remaining V$SESSION columns as raw extras", () => {
+    expect(buildOracleSessionListSql(false)).toContain("s.*");
+    const columns = [
+      "SESSION_ID",
+      "SERIAL_NUMBER",
+      "INSTANCE_ID",
+      "CONTAINER_ID",
+      "SESSION_USER",
+      "SESSION_STATUS",
+      "DBX_MACHINE",
+      "DBX_PROGRAM",
+      "DBX_SQL_ID",
+      "WAIT_INFO",
+      "DBX_BLOCKING_INSTANCE",
+      "DBX_BLOCKING_SESSION",
+      "AUDIT_SESSION",
+      "DBX_LOGON_TIME",
+      "SID",
+      "SERIAL#",
+      "INST_ID",
+      "CON_ID",
+      "USERNAME",
+      "STATUS",
+      "MACHINE",
+      "PROGRAM",
+      "SQL_ID",
+      "EVENT",
+      "WAIT_CLASS",
+      "OSUSER",
+      "PROCESS",
+      "TERMINAL",
+      "SERVER",
+      "SCHEMA#",
+      "SCHEMANAME",
+    ];
+    const values = ["17", "8", "2", "0", "APP", "INACTIVE", "host", "client", "sql1", "idle", null, null, "99", "2026-10-20 10:00:00", "17", "8", "2", "0", "APP", "INACTIVE", "host", "client", "sql1", "SQL*Net idle", "Idle", "appuser", "1234", "pts/0", "DEDICATED", "85", "MAS"];
+    const result = { columns, rows: [values], affected_rows: 0, execution_time_ms: 0 };
+    const [target] = mapOracleSessions(result);
+    expect(target).toMatchObject({ id: "17", machine: "host", program: "client", sqlId: "sql1" });
+    expect((target as unknown as Record<string, unknown>)[`__dbx_raw_col_${columns.indexOf("OSUSER")}`]).toBe("appuser");
+    const labels = oracleSessionColumns(result).map((column) => column.label ?? column.labelKey);
+    expect(labels).toEqual(expect.arrayContaining(["SID", "OSUSER", "PROCESS", "TERMINAL", "SERVER", "SCHEMA#", "SCHEMANAME"]));
+    expect(labels).not.toContain("SESSION_ID");
+  });
+
+  it("exposes additional OceanBase processlist columns", () => {
+    const columns = [
+      "DBX_SESSION_ID",
+      "SESSION_USER",
+      "DBX_TENANT",
+      "DBX_HOST",
+      "DBX_DB_NAME",
+      "DBX_COMMAND",
+      "DBX_ELAPSED_TIME",
+      "DBX_STATE",
+      "DBX_INFO",
+      "DBX_PROXY_SESSION_ID",
+      "DBX_SERVER_IP",
+      "DBX_SERVER_PORT",
+      "DBX_SQL_ID",
+      "DBX_TRACE_ID",
+      "ID",
+      "USER",
+      "TENANT",
+      "HOST",
+      "DB",
+      "COMMAND",
+      "TIME",
+      "STATE",
+      "INFO",
+      "PROXY_SESSID",
+      "SVR_IP",
+      "SVR_PORT",
+      "SQL_ID",
+      "TRACE_ID",
+      "ACTION",
+    ];
+    const values = ["9007199254740993", "APP", "tenant_a", "host", "db", "Query", "2", "ACTIVE", "SELECT 1", null, "127.0.0.1", "2882", "sql1", "tr1", "9007199254740993", "APP", "tenant_a", "host", "db", "Query", "2", "ACTIVE", "SELECT 1", null, "127.0.0.1", "2882", "sql1", "tr1", "SELECT app"];
+    const result = { columns, rows: [values], affected_rows: 0, execution_time_ms: 0 };
+    const [target] = mapOceanbaseSessions(result);
+    expect(target).toMatchObject({ id: "9007199254740993", tenant: "tenant_a" });
+    expect((target as unknown as Record<string, unknown>)[`__dbx_raw_col_${columns.indexOf("ACTION")}`]).toBe("SELECT app");
+    expect(oceanbaseSessionColumns(result).map((column) => column.label)).toContain("ACTION");
   });
 });
 

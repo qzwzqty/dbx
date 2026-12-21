@@ -2,7 +2,15 @@ import type { ConnectionConfig, DatabaseType, QueryResult } from "@/types/databa
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import type { DiagnosticEngine } from "./sessionDiagnostics";
 import { buildXuguKillTransactionSql, mapXuguTransactionRows, XUGU_OWN_SESSION_SQL, XUGU_TRANSACTION_LIST_SQL, xuguTransactionKey } from "./xuguProcessList";
-import { buildCancelQuerySql as buildMysqlCancelQuerySql, buildTerminateSessionSql as buildMysqlTerminateSessionSql, mapProcessRows as mapMysqlProcessRows, PROCESS_LIST_SQL as MYSQL_PROCESS_LIST_SQL, supportsProcessList as supportsMysqlProcessList } from "./mysqlProcessList";
+import {
+  buildCancelQuerySql as buildMysqlCancelQuerySql,
+  buildTerminateSessionSql as buildMysqlTerminateSessionSql,
+  mapProcessRows as mapMysqlProcessRows,
+  mysqlSessionColumns as mysqlSessionColumnsForResult,
+  PROCESS_LIST_CONDITION_SQL as MYSQL_CONDITION_LIST_SQL,
+  PROCESS_LIST_SQL as MYSQL_PROCESS_LIST_SQL,
+  supportsProcessList as supportsMysqlProcessList,
+} from "./mysqlProcessList";
 import {
   buildKingbaseCancelQuerySql,
   buildKingbasePgCancelQuerySql,
@@ -31,7 +39,9 @@ import {
   PG_OWN_SESSION_SQL,
   PG_PROCESS_LIST_LEGACY_SQL,
   PG_PROCESS_LIST_SQL,
+  PG_SESSION_RAW_SKIP,
 } from "./postgresProcessList";
+import { createRawSessionColumnPlan } from "./processListRawColumns";
 import {
   buildOceanbaseKillConnectionBlock,
   canTerminateOceanbaseSession,
@@ -44,7 +54,9 @@ import {
   canTerminateOracleSession,
   mapOceanbaseSessions,
   oceanbaseSessionRowKey,
+  oceanbaseSessionColumns,
   mapOracleSessions,
+  oracleSessionColumns,
   oracleSessionRowKey,
   oracleTargetIsSelf,
   ORACLE_SESSION_DRIVER_COLUMNS,
@@ -53,6 +65,55 @@ import {
   OCEANBASE_OWN_SESSION_SQL,
   type OracleSessionTarget,
 } from "./oracleSessionManagement";
+import {
+  buildClickHouseKillQuerySql,
+  buildDamengKillSessionSql,
+  buildDb2KillSessionSql,
+  buildExasolKillSessionSql,
+  buildH2KillSessionSql,
+  buildSqlServerKillSessionSql,
+  buildVerticaKillSessionSql,
+  canKillClickHouseQuery,
+  canKillExasolSession,
+  canKillVerticaSession,
+  CLICKHOUSE_SESSION_LIST_SQL,
+  DAMENG_OWN_SESSION_SQL,
+  DAMENG_SESSION_LIST_SQL,
+  DB2_OWN_SESSION_SQL,
+  DB2_SESSION_LIST_SQL,
+  EXASOL_OWN_SESSION_SQL,
+  EXASOL_SESSION_LIST_SQL,
+  H2_OWN_SESSION_SQL,
+  H2_SESSION_LIST_SQL,
+  mapClickHouseSessions,
+  mapDamengSessions,
+  mapDb2Sessions,
+  mapExasolSessions,
+  mapH2Sessions,
+  mapSqlServerSessions,
+  mapSnowflakeSessions,
+  mapVerticaSessions,
+  clickHouseSessionColumns,
+  damengSessionColumns,
+  db2SessionColumns,
+  exasolSessionColumns,
+  h2SessionColumns,
+  snowflakeSessionColumns,
+  sqlServerSessionColumns,
+  verticaSessionColumns,
+  SESSION_CATALOG_COLUMNS,
+  SNOWFLAKE_OWN_SESSION_SQL,
+  SNOWFLAKE_SESSION_COLUMNS,
+  SNOWFLAKE_SESSION_LIST_FALLBACK_SQL,
+  SNOWFLAKE_SESSION_LIST_SQL,
+  buildSnowflakeKillSessionSql,
+  canKillSnowflakeSession,
+  isSnowflakeTransactionsPrivilegeError,
+  SQLSERVER_OWN_SESSION_SQL,
+  SQLSERVER_SESSION_LIST_SQL,
+  VERTICA_OWN_SESSION_SQL,
+  VERTICA_SESSION_LIST_SQL,
+} from "./sessionCatalogProcessList";
 
 /**
  * Engine-agnostic operations model. Each supported engine contributes a driver
@@ -68,6 +129,10 @@ export interface ProcessColumn {
   key: string;
   /** i18n key for the header label. */
   labelKey: string;
+  /** Literal header label for raw engine columns that have no translated key. */
+  label?: string;
+  /** Database-reported column type, shown below the field name when present. */
+  type?: string;
   /** Render the cell in a monospace font. */
   mono?: boolean;
   /** Sort numerically and default to descending on first click. */
@@ -80,6 +145,8 @@ export interface ProcessListDriver {
   diagnosticEngine?: DiagnosticEngine;
   /** Xugu displays active transactions rather than a full session list. */
   mode?: "transaction";
+  /** Some engines (ClickHouse) only list active queries and have no stable own-session id. */
+  requiresOwnSession?: boolean;
   /** Execution database for a system-wide administrative view. */
   database?: string;
   /** Probe a verified engine version before choosing version-dependent SQL. */
@@ -98,6 +165,8 @@ export interface ProcessListDriver {
   supportsBatchCancel?: boolean;
   /** SQL that lists sessions or, for transaction mode, active transactions. */
   listSql: string;
+  /** Queryable variant used when a WHERE/ORDER BY condition is applied (e.g. MySQL's SHOW cannot be wrapped). */
+  conditionListSql?: string;
   /** Compatibility query used when the primary list SQL references newer columns. */
   fallbackListSql?: string;
   /** Restrict fallback attempts to known version-compatibility failures. */
@@ -110,6 +179,8 @@ export interface ProcessListDriver {
   shouldUseFallbackOwnSessionSql?(error: unknown): boolean;
   /** Columns to render, in display order. */
   columns: ProcessColumn[];
+  /** Optional result-dependent columns, e.g. extra engine columns appended after the mapped columns. */
+  columnsForResult?(result: QueryResult | null | undefined): ProcessColumn[];
   /** Column key used for the initial sort. */
   defaultSortKey: string;
   /** Upper bound on rows fetched per refresh. */
@@ -180,6 +251,8 @@ const MYSQL_DRIVER: ProcessListDriver = {
   listSql: MYSQL_PROCESS_LIST_SQL,
   ownSessionSql: "SELECT CONNECTION_ID()",
   columns: MYSQL_COLUMNS,
+  columnsForResult: mysqlSessionColumnsForResult,
+  conditionListSql: MYSQL_CONDITION_LIST_SQL,
   defaultSortKey: "time",
   maxRows: 5000,
   // Typed structs carry no index signature; they are plain string-keyed objects at runtime.
@@ -194,6 +267,7 @@ const POSTGRES_DRIVER: ProcessListDriver = {
   shouldUseFallbackListSql: isPgProcessListCompatibilityError,
   ownSessionSql: PG_OWN_SESSION_SQL,
   columns: POSTGRES_COLUMNS,
+  columnsForResult: (result) => createRawSessionColumnPlan(result, PG_SESSION_RAW_SKIP).columns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: (result) => mapPgProcessRows(result) as unknown as ProcessRow[],
@@ -207,6 +281,7 @@ const OPENGAUSS_DRIVER: ProcessListDriver = {
   listSql: OPENGAUSS_PROCESS_LIST_SQL,
   ownSessionSql: OPENGAUSS_OWN_SESSION_SQL,
   columns: POSTGRES_COLUMNS,
+  columnsForResult: (result) => createRawSessionColumnPlan(result, PG_SESSION_RAW_SKIP).columns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: (result) => mapPgProcessRows(result) as unknown as ProcessRow[],
@@ -224,6 +299,7 @@ const KINGBASE_DRIVER: ProcessListDriver = {
   fallbackOwnSessionSql: KINGBASE_PG_OWN_SESSION_SQL,
   shouldUseFallbackOwnSessionSql: isKingbaseOwnSessionCatalogCompatibilityError,
   columns: POSTGRES_COLUMNS,
+  columnsForResult: (result) => createRawSessionColumnPlan(result, PG_SESSION_RAW_SKIP).columns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: (result) => mapPgProcessRows(result) as unknown as ProcessRow[],
@@ -240,13 +316,13 @@ const KINGBASE_DRIVER: ProcessListDriver = {
 };
 
 const XUGU_COLUMNS: ProcessColumn[] = [
-  { key: "nodeId", labelKey: "processList.transactionNode", mono: true, numeric: true },
-  { key: "transactionId", labelKey: "processList.transactionId", mono: true },
-  { key: "id", labelKey: "processList.transactionSession", mono: true, numeric: true },
-  { key: "user", labelKey: "processList.colUser" },
-  { key: "db", labelKey: "processList.colDb" },
-  { key: "host", labelKey: "processList.colClient" },
-  { key: "startTime", labelKey: "processList.transactionStart" },
+  { key: "nodeId", labelKey: "", label: "NODE_ID", mono: true, numeric: true },
+  { key: "transactionId", labelKey: "", label: "TRANSACTION_ID", mono: true },
+  { key: "id", labelKey: "", label: "SESSION_ID", mono: true, numeric: true },
+  { key: "user", labelKey: "", label: "USER_NAME" },
+  { key: "db", labelKey: "", label: "DB_NAME" },
+  { key: "host", labelKey: "", label: "CLIENT_IP" },
+  { key: "startTime", labelKey: "", label: "START_TIME" },
 ];
 
 const XUGU_DRIVER: ProcessListDriver = {
@@ -274,6 +350,7 @@ const ORACLE_DRIVER: ProcessListDriver = {
   ownSessionMatches: oracleTargetIsSelf,
   rowKey: oracleSessionRowKey,
   columns: ORACLE_SESSION_DRIVER_COLUMNS,
+  columnsForResult: oracleSessionColumns,
   defaultSortKey: "id",
   maxRows: 5001,
   mapRows: mapOracleSessions,
@@ -293,6 +370,7 @@ const OCEANBASE_ORACLE_DRIVER: ProcessListDriver = {
   ownSessionMatches: (row, own) => !!own && String(row.id) === String(own[0] ?? "") && String(row.user) === String(own[1] ?? "") && String(row.tenant) === String(own[2] ?? ""),
   rowKey: oceanbaseSessionRowKey,
   columns: OCEANBASE_SESSION_DRIVER_COLUMNS,
+  columnsForResult: oceanbaseSessionColumns,
   defaultSortKey: "time",
   maxRows: 5001,
   mapRows: mapOceanbaseSessions,
@@ -306,15 +384,125 @@ const OCEANBASE_ORACLE_DRIVER: ProcessListDriver = {
   supportsBatchTerminate: false,
 };
 
+const SQLSERVER_DRIVER: ProcessListDriver = {
+  listSql: SQLSERVER_SESSION_LIST_SQL,
+  ownSessionSql: SQLSERVER_OWN_SESSION_SQL,
+  columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: sqlServerSessionColumns,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapSqlServerSessions,
+  buildTerminateSessionSql: buildSqlServerKillSessionSql,
+};
+
+const DAMENG_DRIVER: ProcessListDriver = {
+  listSql: DAMENG_SESSION_LIST_SQL,
+  ownSessionSql: DAMENG_OWN_SESSION_SQL,
+  columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: damengSessionColumns,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapDamengSessions,
+  buildTerminateSessionSql: buildDamengKillSessionSql,
+};
+
+const DB2_DRIVER: ProcessListDriver = {
+  listSql: DB2_SESSION_LIST_SQL,
+  ownSessionSql: DB2_OWN_SESSION_SQL,
+  columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: db2SessionColumns,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapDb2Sessions,
+  buildTerminateSessionSql: buildDb2KillSessionSql,
+};
+
+const CLICKHOUSE_DRIVER: ProcessListDriver = {
+  requiresOwnSession: false,
+  listSql: CLICKHOUSE_SESSION_LIST_SQL,
+  ownSessionSql: "",
+  columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: clickHouseSessionColumns,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapClickHouseSessions,
+  rowKey: (row) => String(row.id ?? ""),
+  buildTerminateSessionSqlForRow: buildClickHouseKillQuerySql,
+  canTerminateSessionRow: canKillClickHouseQuery,
+};
+
+const H2_DRIVER: ProcessListDriver = {
+  listSql: H2_SESSION_LIST_SQL,
+  ownSessionSql: H2_OWN_SESSION_SQL,
+  columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: h2SessionColumns,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapH2Sessions,
+  buildTerminateSessionSql: buildH2KillSessionSql,
+};
+
+const EXASOL_DRIVER: ProcessListDriver = {
+  listSql: EXASOL_SESSION_LIST_SQL,
+  ownSessionSql: EXASOL_OWN_SESSION_SQL,
+  ownSessionMatches: (row, own) => !!own && String(row.id ?? "") === String(own[0] ?? ""),
+  rowKey: (row) => String(row.id ?? ""),
+  columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: exasolSessionColumns,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapExasolSessions,
+  buildTerminateSessionSqlForRow: buildExasolKillSessionSql,
+  canTerminateSessionRow: canKillExasolSession,
+};
+
+const VERTICA_DRIVER: ProcessListDriver = {
+  listSql: VERTICA_SESSION_LIST_SQL,
+  ownSessionSql: VERTICA_OWN_SESSION_SQL,
+  ownSessionMatches: (row, own) => !!own && String(row.id ?? "") === String(own[0] ?? ""),
+  rowKey: (row) => String(row.id ?? ""),
+  columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: verticaSessionColumns,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapVerticaSessions,
+  buildTerminateSessionSqlForRow: buildVerticaKillSessionSql,
+  canTerminateSessionRow: canKillVerticaSession,
+};
+
+const SNOWFLAKE_DRIVER: ProcessListDriver = {
+  listSql: SNOWFLAKE_SESSION_LIST_SQL,
+  fallbackListSql: SNOWFLAKE_SESSION_LIST_FALLBACK_SQL,
+  shouldUseFallbackListSql: isSnowflakeTransactionsPrivilegeError,
+  ownSessionSql: SNOWFLAKE_OWN_SESSION_SQL,
+  ownSessionMatches: (row, own) => !!own && String(row.session ?? "") === String(own[0] ?? ""),
+  rowKey: (row) => String(row.id ?? ""),
+  columns: SNOWFLAKE_SESSION_COLUMNS,
+  columnsForResult: snowflakeSessionColumns,
+  defaultSortKey: "id",
+  maxRows: 5000,
+  mapRows: mapSnowflakeSessions,
+  buildTerminateSessionSqlForRow: buildSnowflakeKillSessionSql,
+  canTerminateSessionRow: canKillSnowflakeSession,
+};
+
 /** Resolve the process-list driver for a connection, or null if unsupported. */
 export function resolveProcessListDriver(dbType: DatabaseType | undefined): ProcessListDriver | null {
   if (supportsMysqlProcessList(dbType)) return MYSQL_DRIVER;
-  if (dbType === "postgres") return POSTGRES_DRIVER;
-  if (dbType === "opengauss") return OPENGAUSS_DRIVER;
+  if (dbType === "postgres" || dbType === "redshift" || dbType === "highgo" || dbType === "uxdb" || dbType === "vastbase" || dbType === "gaussdb") return POSTGRES_DRIVER;
+  if (dbType === "opengauss" || dbType === "gbase8c") return OPENGAUSS_DRIVER;
   if (dbType === "kingbase") return KINGBASE_DRIVER;
   if (dbType === "xugu") return XUGU_DRIVER;
   if (dbType === "oracle") return ORACLE_DRIVER;
   if (dbType === "oceanbase-oracle") return OCEANBASE_ORACLE_DRIVER;
+  if (dbType === "sqlserver") return SQLSERVER_DRIVER;
+  if (dbType === "dameng") return DAMENG_DRIVER;
+  if (dbType === "db2") return DB2_DRIVER;
+  if (dbType === "clickhouse") return CLICKHOUSE_DRIVER;
+  if (dbType === "h2") return H2_DRIVER;
+  if (dbType === "exasol") return EXASOL_DRIVER;
+  if (dbType === "vertica") return VERTICA_DRIVER;
+  if (dbType === "snowflake") return SNOWFLAKE_DRIVER;
   return null;
 }
 

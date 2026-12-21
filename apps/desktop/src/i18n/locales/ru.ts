@@ -6740,6 +6740,8 @@ export default withEnglishFallback({
     createKind: "Тип нового задания",
     owner: "Владелец",
     ownerFilter: "Фильтр по владельцу",
+    searchByJobIdOrSchedulerName: "Поиск по Job ID или имени Scheduler",
+    searchByContent: "Поиск по JOB_ACTION / COMMENTS / WHAT",
     definition: "Определение",
     arguments: "Аргументы",
     advanced: "Дополнительные атрибуты",
