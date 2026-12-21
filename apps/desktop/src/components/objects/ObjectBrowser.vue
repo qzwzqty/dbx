@@ -9,7 +9,6 @@ import { OBJECT_BROWSER_COMPACT_WIDTHS, normalizeObjectBrowserCompactWidth, type
 import { applyDdlTextPreferences } from "@/lib/sql/ddlPreferences";
 import { ddlTextPreferencesFrom, type DdlTextPreferences } from "@/lib/sql/ddlTextPreferences";
 import { applyDdlSearchMarks } from "@/lib/sql/ddlSearchMarks";
-import DatabaseActionsMenu from "@/components/objects/DatabaseActionsMenu.vue";
 import FirebirdObjectManager from "@/components/objects/FirebirdObjectManager.vue";
 import { useDatabaseBrowserMutation } from "@/lib/database/databaseBrowserActions";
 import DdlStorageToggle from "@/components/objects/DdlStorageToggle.vue";
@@ -169,7 +168,6 @@ import {
 } from "@/lib/database/oracleTriggerPlan";
 import { confirmOracleTriggerPlan } from "@/lib/database/oracleTriggerActions";
 import OracleTriggerStatus from "@/components/objects/OracleTriggerStatus.vue";
-import ObjectSourceDialog from "@/components/objects/ObjectSourceDialog.vue";
 import PostgresSequenceDialog from "@/components/objects/PostgresSequenceDialog.vue";
 import { assertSourceIdentity, beginSourceSave, captureSourceIdentity, freezeSourceIdentities, renewSourceIdentity, type SourceIdentitySnapshot } from "@/lib/table/objectSourceIdentity";
 import { buildRenameObjectSql, supportsObjectRename } from "@/lib/table/objectRenameSql";
@@ -228,7 +226,7 @@ import { applyDdlDatabaseQualifier, omitDdlIdentifierQuotes } from "@/lib/sql/dd
 import { isCancelSearchShortcut } from "@/lib/editor/keyboardShortcuts";
 import { parseSlashDelimitedRegexQuery } from "@/lib/common/searchPattern";
 import { executeWithProductionSqlGuard } from "@/lib/database/productionExecutionGuard";
-import { exactOracleTriggerMetadata, oracleTriggerObjectReadOptions, oracleTriggerReadOptions } from "@/lib/database/oracleTriggerIdentity";
+import { exactOracleTriggerMetadata, oracleTriggerObjectReadOptions } from "@/lib/database/oracleTriggerIdentity";
 import { tablePageRowAnchorKey } from "@/lib/table/tableTree";
 import { connectionIsEffectivelyReadOnly } from "@/lib/database/readOnlyWriteAccess";
 import { mysqlDataCharsetEnabled } from "@/lib/connection/mysqlDataCharset";
@@ -391,26 +389,6 @@ async function refreshPostgresSequence() {
   } catch (error) {
     toast(translateBackendError(t, error), 5000);
   }
-}
-const triggerCreateOpen = ref(false);
-const triggerCreateDialog = ref<InstanceType<typeof ObjectSourceDialog>>();
-const triggerCreateContext = ref<{ connectionId: string; database: string; catalog?: string; schema: string; databaseType: ConnectionConfig["db_type"] }>();
-const canCreateOracleTrigger = computed(() => !!selectedSchema.value && !!oracleTriggerReadOptions(effectiveDatabaseType.value));
-function openCreateOracleTrigger() {
-  if (!canCreateOracleTrigger.value || !selectedSchema.value) return;
-  const context = { connectionId: props.connection.id, database: props.database, catalog: props.catalog, schema: selectedSchema.value, databaseType: effectiveDatabaseType.value };
-  if (JSON.stringify(triggerCreateContext.value) !== JSON.stringify(context)) {
-    if (triggerCreateDialog.value?.hasUnsavedDraft() && !window.confirm(t("objects.refreshDiscardConfirm"))) return;
-    triggerCreateContext.value = context;
-  }
-  triggerCreateOpen.value = true;
-}
-watch([() => props.connection.id, () => props.database, () => props.catalog, selectedSchema], () => {
-  triggerCreateOpen.value = false;
-});
-function refreshCreatedTrigger() {
-  const context = triggerCreateContext.value;
-  if (context && context.connectionId === props.connection.id && context.database === props.database && context.catalog === props.catalog && context.schema === selectedSchema.value) void reload({ preserveExistingRows: true });
 }
 const oracleInvalidObjectsOpen = ref(false);
 const invalidTriggerContext = shallowRef<{ target: Readonly<OracleTriggerTarget>; expectedObjectId?: string; originRevision: number }>();
@@ -1068,27 +1046,11 @@ const singleKindFilter = computed<ObjectFilter | null>(() => (!showObjectFilter.
 // filter there and drops the database chip. See useToolbarOverflow for the
 // tier contract.
 const toolbarRef = ref<HTMLElement | null>(null);
-const { tier: toolbarTier } = useToolbarOverflow(toolbarRef, [
-  () => props.database,
-  () => selectedSchema.value,
-  () => needsSchema.value,
-  () => showObjectFilter.value,
-  () => singleKindFilter.value,
-  () => objectFilters.value.length,
-  () => objectCounts.value,
-  () => objectFilter.value,
-  () => canCreateSchemaIndex.value,
-  () => oracleInvalidObjectsSupported.value,
-  // The paste-table button is driven by the clipboard, which can change from
-  // another object browser's tab without resizing this row.
-  () => connectionStore.treeClipboard,
-  () => settingsStore.editorSettings.objectBrowserViewMode,
-]);
+const { tier: toolbarTier } = useToolbarOverflow(toolbarRef, [() => props.database, () => selectedSchema.value, () => needsSchema.value, () => usesServerObjectPaging.value, () => oracleInvalidObjectsSupported.value, () => settingsStore.editorSettings.objectBrowserViewMode]);
 const showToolbarOverflow = computed(() => toolbarTier.value >= 1);
 const showInlineSortAndView = computed(() => toolbarTier.value < 1);
 const showInlineCheckboxToggle = computed(() => toolbarTier.value < 1);
 const showInlineSidePanelToggle = computed(() => toolbarTier.value < 1);
-const showInlineObjectFilter = computed(() => toolbarTier.value < 2);
 const showDatabaseChip = computed(() => toolbarTier.value < 2);
 const hasCreatedAt = computed(() => rows.value.some((row) => row.created_at?.trim()));
 const hasUpdatedAt = computed(() => rows.value.some((row) => row.updated_at?.trim()));
@@ -2686,8 +2648,11 @@ function openPackageMemberSource(target: SqlObjectNavigationTarget) {
 }
 
 /**
- * Double-clicking a routine opens its source as an editable query tab
- * (issue #10202), the same container the sidebar and editor navigation use.
+ * Double-clicking any source-backed object opens its source as a query tab,
+ * the same container the sidebar and editor navigation use (issue #10202).
+ * Sequences stay in view-only mode: their editable payload differs on
+ * OceanBase Oracle, and a view-only request keeps repeated double-clicks on
+ * the same read-only tab instead of spawning duplicates.
  * The store owns connection setup, source loading and tab de-duplication, so
  * this path deliberately does not fall back to the side panel.
  */
@@ -2698,7 +2663,7 @@ function openSourceTab(row: ObjectBrowserRow) {
     title: `Source - ${row.displayName || row.name}`,
     schema: row.schema || selectedSchema.value || props.database,
     catalog: props.catalog,
-    initialEditing: true,
+    initialEditing: row.type !== "SEQUENCE",
     request: { name: row.name, objectType: row.type as ObjectSourceKind, signature: row.signature ?? undefined },
   });
 }
@@ -7388,25 +7353,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
   />
   <FirebirdObjectManager v-if="effectiveDatabaseType === 'firebird'" v-model:open="firebirdManagerOpen" :connection-id="connection.id" :database="database" />
   <PostgresSequenceDialog v-if="postgresSequenceTarget" v-model:open="postgresSequenceOpen" :connection-id="postgresSequenceTarget.connectionId" :database="postgresSequenceTarget.database" :schema="postgresSequenceTarget.schema" :name="postgresSequenceTarget.name" @saved="refreshPostgresSequence" />
-  <ObjectSourceDialog
-    v-if="triggerCreateContext"
-    :key="JSON.stringify(triggerCreateContext)"
-    ref="triggerCreateDialog"
-    v-model:open="triggerCreateOpen"
-    :connection-id="triggerCreateContext.connectionId"
-    :database="triggerCreateContext.database"
-    :catalog="triggerCreateContext.catalog"
-    :schema="triggerCreateContext.schema"
-    :execution-schema="triggerCreateContext.schema"
-    :database-type="triggerCreateContext.databaseType"
-    name="TRG_NEW"
-    object-type="TRIGGER"
-    :dialect="codeMirrorSqlDialect(triggerCreateContext.databaseType)"
-    :format-dialect="sqlFormatDialectForDbType(triggerCreateContext.databaseType)"
-    :create-trigger="{ scope: 'TABLE' }"
-    initial-editing
-    @saved="refreshCreatedTrigger"
-  />
   <OracleInvalidObjectsDialog
     v-if="oracleInvalidObjectsSupported || invalidTriggerContext"
     :open="oracleInvalidObjectsOpen && (!invalidTriggerContext || sidePanelGuard.isFresh(invalidTriggerContext.originRevision))"
@@ -7428,7 +7374,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
     <SidebarMenuPreferencesDialog v-if="sidebarMenuPreferences" v-model:open="sidebarMenuPreferencesOpen" :scope="sidebarMenuPreferences.scope" :items="sidebarMenuPreferences.items" />
     <div v-if="!isEventEditor" ref="toolbarRef" data-toolbar-row class="flex h-10 shrink-0 items-center gap-2 overflow-hidden border-b px-3">
       <Button v-if="effectiveDatabaseType === 'firebird'" variant="outline" size="sm" @click="firebirdManagerOpen = true">{{ t("tree.firebirdObjectManager") }}</Button>
-      <Button v-if="canCreateSchemaIndex" data-create-schema-index variant="outline" size="sm" class="h-7 shrink-0 gap-1 px-2 text-xs" @click="createSchemaIndex"> <CopyPlus class="h-3.5 w-3.5" />{{ t("structureEditor.addIndex") }} </Button>
       <Button v-if="oracleInvalidObjectsSupported" variant="ghost" size="sm" class="h-7 gap-1.5 px-2 text-xs" @click="setOracleInvalidObjectsOpen(true)">{{ t("processList.oracleInvalidObjects.title") }}</Button>
       <div class="flex min-w-12 items-center gap-2" :class="{ 'shrink-0': showDatabaseChip }">
         <span class="max-w-[14rem] min-w-0 truncate rounded border border-border bg-muted/50 px-2 py-0.5 text-xs font-medium" :title="selectedSchema || props.database">
@@ -7437,7 +7382,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
         <span v-if="selectedSchema && showDatabaseChip" class="max-w-[14rem] min-w-0 truncate rounded border border-border bg-muted/30 px-2 py-0.5 text-xs text-muted-foreground" :title="props.database">
           {{ props.database }}
         </span>
-        <DatabaseActionsMenu :connection="connection" :database="database" :catalog="catalog" />
       </div>
       <div class="flex flex-1 items-center gap-2">
         <div class="relative min-w-[12rem] flex-1">
@@ -7447,19 +7391,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             <X class="h-3 w-3" />
           </button>
         </div>
-        <div v-if="showObjectFilter && showInlineObjectFilter" data-object-filter-chips class="flex h-7 shrink-0 items-center rounded border bg-muted/20 p-0.5">
-          <button
-            v-for="filter in objectFilters"
-            :key="filter"
-            type="button"
-            class="h-6 shrink-0 whitespace-nowrap rounded-sm px-2 text-xs text-muted-foreground transition-colors hover:text-foreground"
-            :class="{ 'bg-background text-foreground shadow-sm': displayedObjectFilter === filter }"
-            @click="selectObjectFilter(filter)"
-          >
-            {{ filterLabel(filter) }}
-          </button>
-        </div>
-        <span v-else-if="singleKindFilter && showInlineObjectFilter" data-object-filter-count class="shrink-0 whitespace-nowrap text-xs tabular-nums text-muted-foreground">{{ filterLabel(singleKindFilter) }}</span>
       </div>
       <SearchableSelect
         object-kind="SCHEMA"
@@ -7477,7 +7408,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
         content-class="w-56"
         @update:model-value="onSchemaChange"
       />
-      <Button v-if="canCreateOracleTrigger && objectFilter === 'triggers'" variant="outline" size="sm" class="h-7 shrink-0 px-2 text-xs" @click="openCreateOracleTrigger">{{ t("contextMenu.createTrigger") }}</Button>
       <!-- Sort selector -->
       <div v-if="showInlineSortAndView && !usesServerObjectPaging" class="flex h-7 shrink-0 items-center rounded border bg-muted/20 p-0.5">
         <select
@@ -7574,10 +7504,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
       <Button variant="ghost" size="icon" class="h-7 w-7" :title="refreshTooltip" :disabled="loadingObjects" @click="refresh">
         <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loadingObjects || refreshingObjects }" />
       </Button>
-      <Button v-if="canPasteTableClipboard()" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="openPasteTableDialog">
-        <Clipboard class="mr-1.5 h-3.5 w-3.5" />
-        {{ t("objects.pasteTableSelected") }}
-      </Button>
       <div class="flex h-7 shrink-0 items-center">
         <Button variant="ghost" size="sm" class="h-7 rounded-r-none px-2 text-xs" :disabled="selectedTableCount > 0 ? hasSelectedSchemaIndexes : filteredRows.length === 0" @click="copyPrimaryObjectNames">
           <Copy class="mr-1.5 h-3.5 w-3.5" />
@@ -7613,7 +7539,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      <div v-if="showToolbarOverflow" ref="objectToolbarOverflowRef" class="shrink-0">
+      <div ref="objectToolbarOverflowRef" class="shrink-0">
         <ToolbarOverflowMenu :label="t('toolbar.moreActions')" button-class="h-7 w-7" @close-auto-focus="onObjectToolbarOverflowCloseAutoFocus">
           <DropdownMenuSub v-if="!usesServerObjectPaging">
             <DropdownMenuSubTrigger>
@@ -7667,11 +7593,11 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
             {{ isSidePanelOpen ? t("objects.closeDetailPanel") : t("objects.openDetailPanel") }}
           </DropdownMenuItem>
           <DropdownMenuCheckboxItem :model-value="settingsStore.editorSettings.objectBrowserAutoOpenDetailPanel !== false" @select.prevent @update:model-value="toggleAutoOpenDetailPanel()">{{ t("objects.autoOpenDetailPanel") }}</DropdownMenuCheckboxItem>
-          <template v-if="showObjectFilter && toolbarTier >= 2">
+          <template v-if="showObjectFilter">
             <DropdownMenuSeparator />
             <DropdownMenuCheckboxItem v-for="filter in objectFilters" :key="filter" :model-value="displayedObjectFilter === filter" @select.prevent @update:model-value="selectObjectFilter(filter)">{{ filterLabel(filter) }} </DropdownMenuCheckboxItem>
           </template>
-          <template v-else-if="singleKindFilter && toolbarTier >= 2">
+          <template v-else-if="singleKindFilter">
             <DropdownMenuSeparator />
             <DropdownMenuLabel data-object-filter-count>{{ filterLabel(singleKindFilter) }}</DropdownMenuLabel>
           </template>
@@ -7705,19 +7631,7 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
         <Wrench v-else class="mr-1.5 h-3.5 w-3.5" />
         {{ t("objects.compileSelectedViews") }}
       </Button>
-      <Button v-if="supportsBatchTableActions && supportsTruncateTable && hasSelectedTablesOnly" variant="ghost" size="sm" class="h-7 px-2 text-xs text-destructive" @click="requestBatchTruncateTables">
-        <Scissors class="mr-1.5 h-3.5 w-3.5" />
-        {{ t("objects.truncateSelected") }}
-      </Button>
-      <Button v-if="supportsBatchTableActions && hasSelectedTablesOnly" variant="ghost" size="sm" class="h-7 px-2 text-xs text-destructive" @click="requestBatchEmptyTables">
-        <Eraser class="mr-1.5 h-3.5 w-3.5" />
-        {{ t("contextMenu.batchEmpty", { count: selectedTableCount }) }}
-      </Button>
-      <Button v-if="supportsBatchTableActions" variant="ghost" size="sm" class="h-7 px-2 text-xs text-destructive" @click="requestBatchDropTables">
-        <Trash2 class="mr-1.5 h-3.5 w-3.5" />
-        {{ t("objects.dropSelected") }}
-      </Button>
-      <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="clearTableSelection">
+      <Button v-if="supportsBatchTableActions" variant="ghost" size="sm" class="h-7 px-2 text-xs" @click="clearTableSelection">
         <X class="mr-1.5 h-3.5 w-3.5" />
         {{ t("objects.clearSelection") }}
       </Button>
