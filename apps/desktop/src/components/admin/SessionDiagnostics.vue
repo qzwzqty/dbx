@@ -240,7 +240,7 @@ function tableRows(result?: QueryResult) {
           </div>
         </TabsContent>
       </Tabs>
-      <DialogFooter class="shrink-0 items-center border-t px-5 py-3">
+      <DialogFooter class="mx-0 mb-0 shrink-0 items-center border-t px-5 py-3">
         <Button v-if="busy" variant="outline" @click="stop">{{ t("sessionDiagnostics.stop") }}</Button>
         <Button variant="outline" class="gap-1.5" :disabled="busy" @click="refresh()"><RefreshCcw class="h-3.5 w-3.5" />{{ t("grid.refresh") }}</Button>
         <Button variant="secondary" @click="emit('close')">{{ t("common.close") }}</Button>
