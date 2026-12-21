@@ -1,6 +1,6 @@
 import type { QueryResult } from "@/types/database";
 import type { ProcessColumn, ProcessRow } from "@/lib/database/processListDrivers";
-import { attachRawSessionFields, createRawSessionColumnPlan, withRawSessionColumns } from "./processListRawColumns";
+import { attachRawSessionFields, createRawSessionColumnPlan } from "./processListRawColumns";
 
 /** Common columns shared by the catalog-backed session drivers. */
 export const SESSION_CATALOG_COLUMNS: ProcessColumn[] = [
@@ -40,14 +40,14 @@ const COLUMN_ALIASES = {
 } as const;
 
 const COMMON_ALIAS_SKIP = ["DBX_ID", "DBX_USER", "DBX_DB", "DBX_CLIENT", "DBX_APP", "DBX_STATE", "DBX_WAIT", "DBX_TIME", "DBX_QUERY"];
-const SQLSERVER_RAW_SKIP = [...COMMON_ALIAS_SKIP, "SESSION_ID", "LOGIN_NAME", "STATUS", "HOST_NAME", "PROGRAM_NAME"];
-const DAMENG_RAW_SKIP = [...COMMON_ALIAS_SKIP, "SESS_ID", "USER_NAME", "CURR_SCH", "CLNT_IP", "APPNAME", "STATE", "SQL_TEXT"];
-const DB2_RAW_SKIP = [...COMMON_ALIAS_SKIP, "APPLICATION_HANDLE", "CLIENT_USERID", "SESSION_AUTH_ID", "DATABASE_NAME", "CLIENT_WRKSTNNAME", "CLIENT_APPLNAME", "UOW_STATUS", "UOW_ELAPSED_TIME", "ACTIVITY"];
-const CLICKHOUSE_RAW_SKIP = [...COMMON_ALIAS_SKIP, "QUERY_ID", "USER", "CURRENT_DATABASE", "ELAPSED", "QUERY"];
-const H2_RAW_SKIP = [...COMMON_ALIAS_SKIP, "SESSION_ID", "USER_NAME", "CLIENT_ADDR", "EXECUTING_STATEMENT"];
-const EXASOL_RAW_SKIP = [...COMMON_ALIAS_SKIP, "SESSION_ID", "USER_NAME", "STATUS", "DURATION", "COMMAND_NAME", "CLIENT", "DRIVER"];
-const VERTICA_RAW_SKIP = [...COMMON_ALIAS_SKIP, "SESSION_ID", "USER_NAME", "CLIENT_HOSTNAME", "CURRENT_STATEMENT"];
-const SNOWFLAKE_RAW_SKIP = ["ID", "USER", "SESSION", "NAME", "STATE"];
+const SQLSERVER_RAW_SKIP = [...COMMON_ALIAS_SKIP];
+const DAMENG_RAW_SKIP = [...COMMON_ALIAS_SKIP];
+const DB2_RAW_SKIP: string[] = [];
+const CLICKHOUSE_RAW_SKIP = [...COMMON_ALIAS_SKIP];
+const H2_RAW_SKIP = [...COMMON_ALIAS_SKIP];
+const EXASOL_RAW_SKIP = [...COMMON_ALIAS_SKIP];
+const VERTICA_RAW_SKIP = [...COMMON_ALIAS_SKIP];
+const SNOWFLAKE_RAW_SKIP: string[] = [];
 
 function columnIndex(columns: string[], aliases: readonly string[]): number {
   const lower = columns.map((column) => column.toLowerCase());
@@ -153,28 +153,28 @@ export function mapVerticaSessions(result: QueryResult | null | undefined): Proc
 }
 
 export function sqlServerSessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(SESSION_CATALOG_COLUMNS, result, SQLSERVER_RAW_SKIP);
+  return createRawSessionColumnPlan(result, SQLSERVER_RAW_SKIP).columns;
 }
 export function damengSessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(SESSION_CATALOG_COLUMNS, result, DAMENG_RAW_SKIP);
+  return createRawSessionColumnPlan(result, DAMENG_RAW_SKIP).columns;
 }
 export function db2SessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(SESSION_CATALOG_COLUMNS, result, DB2_RAW_SKIP);
+  return createRawSessionColumnPlan(result, DB2_RAW_SKIP).columns;
 }
 export function clickHouseSessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(SESSION_CATALOG_COLUMNS, result, CLICKHOUSE_RAW_SKIP);
+  return createRawSessionColumnPlan(result, CLICKHOUSE_RAW_SKIP).columns;
 }
 export function h2SessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(SESSION_CATALOG_COLUMNS, result, H2_RAW_SKIP);
+  return createRawSessionColumnPlan(result, H2_RAW_SKIP).columns;
 }
 export function exasolSessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(SESSION_CATALOG_COLUMNS, result, EXASOL_RAW_SKIP);
+  return createRawSessionColumnPlan(result, EXASOL_RAW_SKIP).columns;
 }
 export function verticaSessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(SESSION_CATALOG_COLUMNS, result, VERTICA_RAW_SKIP);
+  return createRawSessionColumnPlan(result, VERTICA_RAW_SKIP).columns;
 }
 export function snowflakeSessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(SNOWFLAKE_SESSION_COLUMNS, result, SNOWFLAKE_RAW_SKIP);
+  return createRawSessionColumnPlan(result, SNOWFLAKE_RAW_SKIP).columns;
 }
 
 export const SQLSERVER_SESSION_LIST_SQL = `SELECT s.*,

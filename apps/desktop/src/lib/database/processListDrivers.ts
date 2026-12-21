@@ -2,7 +2,15 @@ import type { ConnectionConfig, DatabaseType, QueryResult } from "@/types/databa
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import type { DiagnosticEngine } from "./sessionDiagnostics";
 import { buildXuguKillTransactionSql, mapXuguTransactionRows, XUGU_OWN_SESSION_SQL, XUGU_TRANSACTION_LIST_SQL, xuguTransactionKey } from "./xuguProcessList";
-import { buildCancelQuerySql as buildMysqlCancelQuerySql, buildTerminateSessionSql as buildMysqlTerminateSessionSql, mapProcessRows as mapMysqlProcessRows, PROCESS_LIST_SQL as MYSQL_PROCESS_LIST_SQL, supportsProcessList as supportsMysqlProcessList } from "./mysqlProcessList";
+import {
+  buildCancelQuerySql as buildMysqlCancelQuerySql,
+  buildTerminateSessionSql as buildMysqlTerminateSessionSql,
+  mapProcessRows as mapMysqlProcessRows,
+  mysqlSessionColumns as mysqlSessionColumnsForResult,
+  PROCESS_LIST_CONDITION_SQL as MYSQL_CONDITION_LIST_SQL,
+  PROCESS_LIST_SQL as MYSQL_PROCESS_LIST_SQL,
+  supportsProcessList as supportsMysqlProcessList,
+} from "./mysqlProcessList";
 import {
   buildKingbaseCancelQuerySql,
   buildKingbasePgCancelQuerySql,
@@ -33,7 +41,7 @@ import {
   PG_PROCESS_LIST_SQL,
   PG_SESSION_RAW_SKIP,
 } from "./postgresProcessList";
-import { withRawSessionColumns } from "./processListRawColumns";
+import { createRawSessionColumnPlan } from "./processListRawColumns";
 import {
   buildOceanbaseKillConnectionBlock,
   canTerminateOceanbaseSession,
@@ -123,6 +131,8 @@ export interface ProcessColumn {
   labelKey: string;
   /** Literal header label for raw engine columns that have no translated key. */
   label?: string;
+  /** Database-reported column type, shown below the field name when present. */
+  type?: string;
   /** Render the cell in a monospace font. */
   mono?: boolean;
   /** Sort numerically and default to descending on first click. */
@@ -155,6 +165,8 @@ export interface ProcessListDriver {
   supportsBatchCancel?: boolean;
   /** SQL that lists sessions or, for transaction mode, active transactions. */
   listSql: string;
+  /** Queryable variant used when a WHERE/ORDER BY condition is applied (e.g. MySQL's SHOW cannot be wrapped). */
+  conditionListSql?: string;
   /** Compatibility query used when the primary list SQL references newer columns. */
   fallbackListSql?: string;
   /** Restrict fallback attempts to known version-compatibility failures. */
@@ -239,6 +251,8 @@ const MYSQL_DRIVER: ProcessListDriver = {
   listSql: MYSQL_PROCESS_LIST_SQL,
   ownSessionSql: "SELECT CONNECTION_ID()",
   columns: MYSQL_COLUMNS,
+  columnsForResult: mysqlSessionColumnsForResult,
+  conditionListSql: MYSQL_CONDITION_LIST_SQL,
   defaultSortKey: "time",
   maxRows: 5000,
   // Typed structs carry no index signature; they are plain string-keyed objects at runtime.
@@ -253,7 +267,7 @@ const POSTGRES_DRIVER: ProcessListDriver = {
   shouldUseFallbackListSql: isPgProcessListCompatibilityError,
   ownSessionSql: PG_OWN_SESSION_SQL,
   columns: POSTGRES_COLUMNS,
-  columnsForResult: (result) => withRawSessionColumns(POSTGRES_COLUMNS, result, PG_SESSION_RAW_SKIP),
+  columnsForResult: (result) => createRawSessionColumnPlan(result, PG_SESSION_RAW_SKIP).columns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: (result) => mapPgProcessRows(result) as unknown as ProcessRow[],
@@ -267,7 +281,7 @@ const OPENGAUSS_DRIVER: ProcessListDriver = {
   listSql: OPENGAUSS_PROCESS_LIST_SQL,
   ownSessionSql: OPENGAUSS_OWN_SESSION_SQL,
   columns: POSTGRES_COLUMNS,
-  columnsForResult: (result) => withRawSessionColumns(POSTGRES_COLUMNS, result, PG_SESSION_RAW_SKIP),
+  columnsForResult: (result) => createRawSessionColumnPlan(result, PG_SESSION_RAW_SKIP).columns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: (result) => mapPgProcessRows(result) as unknown as ProcessRow[],
@@ -285,7 +299,7 @@ const KINGBASE_DRIVER: ProcessListDriver = {
   fallbackOwnSessionSql: KINGBASE_PG_OWN_SESSION_SQL,
   shouldUseFallbackOwnSessionSql: isKingbaseOwnSessionCatalogCompatibilityError,
   columns: POSTGRES_COLUMNS,
-  columnsForResult: (result) => withRawSessionColumns(POSTGRES_COLUMNS, result, PG_SESSION_RAW_SKIP),
+  columnsForResult: (result) => createRawSessionColumnPlan(result, PG_SESSION_RAW_SKIP).columns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: (result) => mapPgProcessRows(result) as unknown as ProcessRow[],
@@ -302,13 +316,13 @@ const KINGBASE_DRIVER: ProcessListDriver = {
 };
 
 const XUGU_COLUMNS: ProcessColumn[] = [
-  { key: "nodeId", labelKey: "processList.transactionNode", mono: true, numeric: true },
-  { key: "transactionId", labelKey: "processList.transactionId", mono: true },
-  { key: "id", labelKey: "processList.transactionSession", mono: true, numeric: true },
-  { key: "user", labelKey: "processList.colUser" },
-  { key: "db", labelKey: "processList.colDb" },
-  { key: "host", labelKey: "processList.colClient" },
-  { key: "startTime", labelKey: "processList.transactionStart" },
+  { key: "nodeId", labelKey: "", label: "NODE_ID", mono: true, numeric: true },
+  { key: "transactionId", labelKey: "", label: "TRANSACTION_ID", mono: true },
+  { key: "id", labelKey: "", label: "SESSION_ID", mono: true, numeric: true },
+  { key: "user", labelKey: "", label: "USER_NAME" },
+  { key: "db", labelKey: "", label: "DB_NAME" },
+  { key: "host", labelKey: "", label: "CLIENT_IP" },
+  { key: "startTime", labelKey: "", label: "START_TIME" },
 ];
 
 const XUGU_DRIVER: ProcessListDriver = {

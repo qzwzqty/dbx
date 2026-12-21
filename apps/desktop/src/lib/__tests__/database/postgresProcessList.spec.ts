@@ -36,19 +36,17 @@ function result(columns: string[], rows: (string | number | boolean | null)[][])
 describe("mapPgProcessRows", () => {
   it("maps a pg_stat_activity result into typed rows", () => {
     const rows = mapPgProcessRows(result(["pid", "user", "db", "client", "app", "state", "wait", "time", "query"], [[4211, "app", "shop", "10.0.0.4", "psql", "active", "Client:ClientRead", 12, "SELECT * FROM orders"]]));
-    expect(rows).toEqual([
-      {
-        id: 4211,
-        user: "app",
-        db: "shop",
-        client: "10.0.0.4",
-        app: "psql",
-        state: "active",
-        wait: "Client:ClientRead",
-        time: 12,
-        query: "SELECT * FROM orders",
-      },
-    ]);
+    expect(rows[0]).toMatchObject({
+      id: 4211,
+      user: "app",
+      db: "shop",
+      client: "10.0.0.4",
+      app: "psql",
+      state: "active",
+      wait: "Client:ClientRead",
+      time: 12,
+      query: "SELECT * FROM orders",
+    });
   });
 
   it("tolerates NULL columns and case-variant names", () => {

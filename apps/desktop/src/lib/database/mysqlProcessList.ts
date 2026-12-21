@@ -1,4 +1,6 @@
 import type { DatabaseType, QueryResult } from "@/types/database";
+import type { ProcessColumn, ProcessRow as DriverProcessRow } from "@/lib/database/processListDrivers";
+import { attachRawSessionFields, createRawSessionColumnPlan } from "@/lib/database/processListRawColumns";
 
 /**
  * Engines that speak the MySQL protocol and support `SHOW FULL PROCESSLIST` /
@@ -20,6 +22,8 @@ const PROCESS_LIST_DB_TYPES = new Set<DatabaseType>(["mysql", "doris", "starrock
  * the `Info` column from being truncated at 100 chars.
  */
 export const PROCESS_LIST_SQL = "SHOW FULL PROCESSLIST";
+/** Queryable processlist view used when WHERE/ORDER BY conditions are supplied. */
+export const PROCESS_LIST_CONDITION_SQL = "SELECT * FROM information_schema.PROCESSLIST";
 
 /** Bounds for the auto-refresh interval, in seconds. */
 export const MIN_REFRESH_SECONDS = 1;
@@ -102,6 +106,7 @@ function asNumber(value: unknown): number {
  */
 export function mapProcessRows(result: QueryResult | null | undefined): ProcessRow[] {
   if (!result || !Array.isArray(result.columns) || !Array.isArray(result.rows)) return [];
+  const rawPlan = createRawSessionColumnPlan(result);
   const columns = result.columns;
   const idIdx = columnIndex(columns, "Id");
   const userIdx = columnIndex(columns, "User");
@@ -114,16 +119,27 @@ export function mapProcessRows(result: QueryResult | null | undefined): ProcessR
 
   const cell = (row: (string | number | boolean | null)[], idx: number) => (idx >= 0 ? row[idx] : null);
 
-  return result.rows.map((row) => ({
-    id: asNumber(cell(row, idIdx)),
-    user: asString(cell(row, userIdx)),
-    host: asString(cell(row, hostIdx)),
-    db: asNullableString(cell(row, dbIdx)),
-    command: asString(cell(row, commandIdx)),
-    time: asNumber(cell(row, timeIdx)),
-    state: asNullableString(cell(row, stateIdx)),
-    info: asNullableString(cell(row, infoIdx)),
-  }));
+  return result.rows.map(
+    (row) =>
+      attachRawSessionFields(
+        {
+          id: asNumber(cell(row, idIdx)),
+          user: asString(cell(row, userIdx)),
+          host: asString(cell(row, hostIdx)),
+          db: asNullableString(cell(row, dbIdx)),
+          command: asString(cell(row, commandIdx)),
+          time: asNumber(cell(row, timeIdx)),
+          state: asNullableString(cell(row, stateIdx)),
+          info: asNullableString(cell(row, infoIdx)),
+        } as unknown as DriverProcessRow,
+        row,
+        rawPlan,
+      ) as unknown as ProcessRow,
+  );
+}
+
+export function mysqlSessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
+  return createRawSessionColumnPlan(result).columns;
 }
 
 /**

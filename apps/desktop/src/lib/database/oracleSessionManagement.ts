@@ -1,6 +1,6 @@
 import type { QueryResult } from "@/types/database";
 import type { ProcessColumn, ProcessRow } from "@/lib/database/processListDrivers";
-import { attachRawSessionFields, createRawSessionColumnPlan, withRawSessionColumns } from "./processListRawColumns";
+import { attachRawSessionFields, createRawSessionColumnPlan } from "./processListRawColumns";
 
 const ORACLE_COLUMNS: ProcessColumn[] = [
   { key: "id", labelKey: "processList.colId", mono: true },
@@ -74,35 +74,7 @@ export function buildOracleSessionListSql(legacy: boolean): string {
   return `SELECT TO_CHAR(s.SID) AS SESSION_ID, TO_CHAR(s.SERIAL#) AS SERIAL_NUMBER, TO_CHAR(s.INST_ID) AS INSTANCE_ID, ${container} AS CONTAINER_ID, s.USERNAME AS SESSION_USER, s.STATUS AS SESSION_STATUS, s.MACHINE AS DBX_MACHINE, s.PROGRAM AS DBX_PROGRAM, s.SQL_ID AS DBX_SQL_ID, s.EVENT || CASE WHEN s.WAIT_CLASS IS NULL THEN '' ELSE ' (' || s.WAIT_CLASS || ')' END AS WAIT_INFO, TO_CHAR(s.BLOCKING_INSTANCE) AS DBX_BLOCKING_INSTANCE, TO_CHAR(s.BLOCKING_SESSION) AS DBX_BLOCKING_SESSION, TO_CHAR(s.AUDSID) AS AUDIT_SESSION, TO_CHAR(s.LOGON_TIME,'YYYY-MM-DD HH24:MI:SS') AS DBX_LOGON_TIME, s.*\nFROM GV$SESSION s\nWHERE s.USERNAME IS NOT NULL${predicate}\nORDER BY s.INST_ID, s.SID`;
 }
 
-const ORACLE_RAW_SKIP = [
-  "SESSION_ID",
-  "SERIAL_NUMBER",
-  "INSTANCE_ID",
-  "CONTAINER_ID",
-  "SESSION_USER",
-  "SESSION_STATUS",
-  "DBX_MACHINE",
-  "DBX_PROGRAM",
-  "DBX_SQL_ID",
-  "WAIT_INFO",
-  "DBX_BLOCKING_INSTANCE",
-  "DBX_BLOCKING_SESSION",
-  "AUDIT_SESSION",
-  "DBX_LOGON_TIME",
-  "SID",
-  "SERIAL#",
-  "INST_ID",
-  "CON_ID",
-  "USERNAME",
-  "STATUS",
-  "MACHINE",
-  "PROGRAM",
-  "SQL_ID",
-  "EVENT",
-  "WAIT_CLASS",
-  "BLOCKING_INSTANCE",
-  "BLOCKING_SESSION",
-];
+const ORACLE_RAW_SKIP = ["SESSION_ID", "SERIAL_NUMBER", "INSTANCE_ID", "CONTAINER_ID", "SESSION_USER", "SESSION_STATUS", "DBX_MACHINE", "DBX_PROGRAM", "DBX_SQL_ID", "WAIT_INFO", "DBX_BLOCKING_INSTANCE", "DBX_BLOCKING_SESSION", "AUDIT_SESSION", "DBX_LOGON_TIME"];
 
 export function buildOracleOwnSessionSql(legacy: boolean): string {
   return legacy ? ORACLE_LEGACY_OWN_SQL : ORACLE_OWN_SQL;
@@ -136,7 +108,7 @@ export function mapOracleSessions(result: QueryResult | null | undefined): Oracl
 }
 
 export function oracleSessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(ORACLE_SESSION_DRIVER_COLUMNS, result, ORACLE_RAW_SKIP);
+  return createRawSessionColumnPlan(result, ORACLE_RAW_SKIP).columns;
 }
 
 export function buildOracleKillSessionBlock(target: OracleSessionTarget, legacy: boolean): string {
@@ -194,36 +166,7 @@ export function buildOceanbaseSessionListSql(): string {
 
 export const OCEANBASE_OWN_SESSION_SQL = `SELECT TO_CHAR(ID), "USER", TENANT FROM GV$OB_SESSION WHERE ID = SYS_CONTEXT('USERENV','SID') AND "USER" = SYS_CONTEXT('USERENV','SESSION_USER') AND ROWNUM = 1`;
 
-const OCEANBASE_RAW_SKIP = [
-  "DBX_SESSION_ID",
-  "SESSION_USER",
-  "DBX_TENANT",
-  "DBX_HOST",
-  "DBX_DB_NAME",
-  "DBX_COMMAND",
-  "DBX_ELAPSED_TIME",
-  "DBX_STATE",
-  "DBX_INFO",
-  "DBX_PROXY_SESSION_ID",
-  "DBX_SERVER_IP",
-  "DBX_SERVER_PORT",
-  "DBX_SQL_ID",
-  "DBX_TRACE_ID",
-  "ID",
-  "USER",
-  "TENANT",
-  "HOST",
-  "DB",
-  "COMMAND",
-  "TIME",
-  "STATE",
-  "INFO",
-  "PROXY_SESSID",
-  "SVR_IP",
-  "SVR_PORT",
-  "SQL_ID",
-  "TRACE_ID",
-];
+const OCEANBASE_RAW_SKIP = ["DBX_SESSION_ID", "SESSION_USER", "DBX_TENANT", "DBX_HOST", "DBX_DB_NAME", "DBX_COMMAND", "DBX_ELAPSED_TIME", "DBX_STATE", "DBX_INFO", "DBX_PROXY_SESSION_ID", "DBX_SERVER_IP", "DBX_SERVER_PORT", "DBX_SQL_ID", "DBX_TRACE_ID"];
 
 export function mapOceanbaseSessions(result: QueryResult | null | undefined): ProcessRow[] {
   const rawPlan = createRawSessionColumnPlan(result, OCEANBASE_RAW_SKIP);
@@ -253,7 +196,7 @@ export function mapOceanbaseSessions(result: QueryResult | null | undefined): Pr
 }
 
 export function oceanbaseSessionColumns(result: QueryResult | null | undefined): ProcessColumn[] {
-  return withRawSessionColumns(OCEANBASE_SESSION_DRIVER_COLUMNS, result, OCEANBASE_RAW_SKIP);
+  return createRawSessionColumnPlan(result, OCEANBASE_RAW_SKIP).columns;
 }
 
 export function buildOceanbaseKillConnectionBlock(row: ProcessRow): string {

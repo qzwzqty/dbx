@@ -40,7 +40,8 @@ export function createRawSessionColumnPlan(result: QueryResult | null | undefine
     const name = String(rawName);
     if (skip.has(name.toLowerCase())) return;
     const key = rawColumnKey(index);
-    columns.push({ key, labelKey: "", label: name, mono: true, wide: true });
+    const type = result.column_types?.[index]?.trim();
+    columns.push({ key, labelKey: "", label: name, type: type || undefined, mono: true, wide: true });
     entries.push({ index, key });
   });
   return { columns, entries };

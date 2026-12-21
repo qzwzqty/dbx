@@ -84,8 +84,8 @@ describe("Oracle session identity and SQL", () => {
     expect(target).toMatchObject({ id: "17", machine: "host", program: "client", sqlId: "sql1" });
     expect((target as unknown as Record<string, unknown>)[`__dbx_raw_col_${columns.indexOf("OSUSER")}`]).toBe("appuser");
     const labels = oracleSessionColumns(result).map((column) => column.label ?? column.labelKey);
-    expect(labels).toEqual(expect.arrayContaining(["OSUSER", "PROCESS", "TERMINAL", "SERVER", "SCHEMA#", "SCHEMANAME"]));
-    expect(labels).not.toContain("SID");
+    expect(labels).toEqual(expect.arrayContaining(["SID", "OSUSER", "PROCESS", "TERMINAL", "SERVER", "SCHEMA#", "SCHEMANAME"]));
+    expect(labels).not.toContain("SESSION_ID");
   });
 
   it("exposes additional OceanBase processlist columns", () => {

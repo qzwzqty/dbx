@@ -9,18 +9,16 @@ function result(columns: string[], rows: (string | number | boolean | null)[][])
 describe("mapProcessRows", () => {
   it("maps a SHOW FULL PROCESSLIST result into typed rows", () => {
     const rows = mapProcessRows(result(["Id", "User", "Host", "db", "Command", "Time", "State", "Info"], [[8213, "app", "10.0.0.4:5123", "shop", "Query", 12, "Sending data", "SELECT * FROM orders"]]));
-    expect(rows).toEqual([
-      {
-        id: 8213,
-        user: "app",
-        host: "10.0.0.4:5123",
-        db: "shop",
-        command: "Query",
-        time: 12,
-        state: "Sending data",
-        info: "SELECT * FROM orders",
-      },
-    ]);
+    expect(rows[0]).toMatchObject({
+      id: 8213,
+      user: "app",
+      host: "10.0.0.4:5123",
+      db: "shop",
+      command: "Query",
+      time: 12,
+      state: "Sending data",
+      info: "SELECT * FROM orders",
+    });
   });
 
   it("tolerates NULL db/state/info and case-variant column names", () => {

@@ -57,8 +57,8 @@ ORDER BY DBX_TIME DESC NULLS LAST`;
 
 export const KINGBASE_PG_PROCESS_LIST_SQL = KINGBASE_PROCESS_LIST_SQL.replace("sys_catalog.sys_stat_activity", "pg_catalog.pg_stat_activity");
 
-/** Raw result columns already represented by mapped PG session columns or internal aliases. */
-export const PG_SESSION_RAW_SKIP = ["DBX_CLIENT", "DBX_WAIT", "DBX_TIME", "pid", "usename", "datname", "application_name", "state", "query", "user", "db", "client", "app", "wait", "time"];
+/** Raw result columns already represented by internal query aliases. */
+export const PG_SESSION_RAW_SKIP = ["DBX_CLIENT", "DBX_WAIT", "DBX_TIME"];
 
 /** Scalar query that returns the viewer's own backend pid. */
 export const PG_OWN_SESSION_SQL = "SELECT pg_backend_pid()";
