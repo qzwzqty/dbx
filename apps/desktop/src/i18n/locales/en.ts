@@ -6605,6 +6605,7 @@ export default {
     colInfo: "Info",
     colPid: "PID",
     colClient: "Client",
+    colMachine: "Machine",
     colApp: "Application",
     colWait: "Wait",
     colQuery: "Query",

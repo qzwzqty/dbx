@@ -13595,6 +13595,7 @@ export default withEnglishFallback({
     batchTerminateSummary: "終止請求執行成功 {succeeded} 個，失敗 {failed} 個。",
     colPid: "PID",
     colClient: "用戶端",
+    colMachine: "機器名稱",
     colApp: "應用程式",
     colWait: "等待",
     colQuery: "查詢",

@@ -6513,6 +6513,7 @@ export default withEnglishFallback({
     colInfo: "SQL",
     colPid: "PID",
     colClient: "客户端",
+    colMachine: "机器名",
     colApp: "应用",
     colWait: "等待",
     colQuery: "查询",

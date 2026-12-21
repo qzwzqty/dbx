@@ -8,7 +8,7 @@ const ORACLE_COLUMNS: ProcessColumn[] = [
   { key: "container", labelKey: "processList.oracleContainer", mono: true },
   { key: "user", labelKey: "processList.colUser" },
   { key: "status", labelKey: "processList.colState" },
-  { key: "machine", labelKey: "processList.colClient" },
+  { key: "machine", labelKey: "processList.colMachine" },
   { key: "program", labelKey: "processList.oracleProgram", wide: true },
   { key: "sqlId", labelKey: "processList.oracleSqlId", mono: true },
   { key: "wait", labelKey: "processList.colWait", wide: true },
