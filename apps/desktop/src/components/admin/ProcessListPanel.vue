@@ -770,6 +770,7 @@ function restartTimer() {
   const seconds = clampInterval(intervalSeconds.value);
   autoRefreshSweepKey.value++;
   timer = setInterval(() => {
+    autoRefreshSweepKey.value++;
     // Skip polling while the window is hidden to avoid needless server load.
     if (document.hidden) return;
     void load({ silent: true });

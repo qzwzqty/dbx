@@ -28,7 +28,7 @@ export const PROCESS_LIST_CONDITION_SQL = "SELECT * FROM information_schema.PROC
 /** Bounds for the auto-refresh interval, in seconds. */
 export const MIN_REFRESH_SECONDS = 1;
 export const MAX_REFRESH_SECONDS = 3600;
-export const DEFAULT_REFRESH_SECONDS = 5;
+export const DEFAULT_REFRESH_SECONDS = 10;
 
 export interface ProcessListLoadCoordinator {
   tryStart(): boolean;

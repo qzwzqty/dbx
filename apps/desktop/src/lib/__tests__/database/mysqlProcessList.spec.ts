@@ -71,7 +71,7 @@ describe("clampInterval", () => {
 
   it("floors fractional seconds and falls back for non-finite input", () => {
     expect(clampInterval(4.9)).toBe(4);
-    expect(clampInterval(Number.NaN)).toBe(5);
+    expect(clampInterval(Number.NaN)).toBe(10);
   });
 });
 
