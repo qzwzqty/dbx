@@ -987,6 +987,29 @@ const nameFilteredRows = computed(() => rows.value.filter((row) => matchesTableN
 const objectCounts = computed(() => countObjectBrowserRowsByFilter(nameFilteredRows.value));
 // Count direct search matches once; partition parents rendered only for context must not inflate badges.
 const objectSearchSummary = computed(() => summarizeObjectBrowserSearch(nameFilteredRows.value, search.value));
+// Oracle triggers/indexes use server paging, whose rows only cover the active
+// type. Keep the full non-index list from the last full read so the type menu
+// stays complete (with counts) while a paged type is selected.
+const fullObjectRowsSnapshot = shallowRef<{ scopeKey: string; rows: ObjectBrowserRow[] } | null>(null);
+let fullObjectRowsSnapshotToken = 0;
+let fullObjectRowsSnapshotLoading = false;
+function currentObjectListScope(): ObjectBrowserRowsCacheScope {
+  const schema = needsSchema.value ? objectListSchemaForConnection(props.connection, selectedSchema.value) : props.database;
+  return objectBrowserRowsCacheScope(schema);
+}
+function scopeKeyForObjectList(scope: ObjectBrowserRowsCacheScope): string {
+  return JSON.stringify(scope);
+}
+const fullObjectRowsSnapshotForCurrentScope = computed(() => {
+  const snapshot = fullObjectRowsSnapshot.value;
+  return snapshot && snapshot.scopeKey === scopeKeyForObjectList(currentObjectListScope()) ? snapshot.rows : null;
+});
+const snapshotMenuSourceRows = computed(() => {
+  const snapshotRows = fullObjectRowsSnapshotForCurrentScope.value;
+  return snapshotRows ? snapshotRows.filter((row) => matchesTableNameFilter(row.name, objectNameFilters.value[row.type])) : null;
+});
+const filterMenuSearchSummary = computed(() => (usesServerObjectPaging.value && snapshotMenuSourceRows.value ? summarizeObjectBrowserSearch(snapshotMenuSourceRows.value, search.value) : objectSearchSummary.value));
+const filterMenuCounts = computed(() => (usesServerObjectPaging.value && snapshotMenuSourceRows.value ? countObjectBrowserRowsByFilter(snapshotMenuSourceRows.value) : objectCounts.value));
 const canOpenStructureEditor = computed(() => supportsTableStructureEditing(tableStructureDatabaseType.value));
 const canCreateSchemaIndex = computed(() => supportsSchemaIndexes.value && !connectionIsEffectivelyReadOnly(props.connection));
 const canOpenDiagram = computed(() => !!props.database && supportsSchemaDiagram(effectiveDatabaseType.value));
@@ -1005,30 +1028,33 @@ function objectFiltersForCounts(filters: ObjectFilter[]): ObjectFilter[] {
   return [filters[0], objectFilter.value, ...filters.slice(1)];
 }
 
-const objectFilters = computed<ObjectFilter[]>(() =>
-  objectFiltersForCounts(
-    props.connection.db_type === "oceanbase-oracle"
-      ? ["all", "tables", "views", "procedures", "functions", "triggers", "sequences", ...(supportsSchemaIndexes.value ? ["indexes" as const] : []), "packages", "types"]
-      : (
-          [
-            ["all", objectCounts.value.all],
-            ["tables", objectCounts.value.tables],
-            ["views", objectCounts.value.views],
-            ["materializedViews", objectCounts.value.materializedViews],
-            ["procedures", objectCounts.value.procedures],
-            ["functions", objectCounts.value.functions],
-            ["triggers", objectCounts.value.triggers],
-            ["events", objectCounts.value.events],
-            ["sequences", objectCounts.value.sequences],
-            ["indexes", objectCounts.value.indexes],
-            ["packages", objectCounts.value.packages],
-            ["types", objectCounts.value.types],
-          ] as Array<[ObjectFilter, number]>
-        )
-          .filter(([filter, count]) => filter === "all" || count > 0 || (filter === "triggers" && supportsExactTriggerDiscovery.value) || (filter === "indexes" && supportsSchemaIndexes.value))
-          .map(([filter]) => filter),
-  ),
-);
+const STATIC_ORACLE_OBJECT_FILTERS: ObjectFilter[] = ["all", "tables", "views", "procedures", "functions", "triggers", "sequences", "indexes", "packages", "types"];
+
+const objectFilters = computed<ObjectFilter[]>(() => {
+  const staticFilters = STATIC_ORACLE_OBJECT_FILTERS.filter((filter) => filter !== "indexes" || supportsSchemaIndexes.value);
+  if (props.connection.db_type === "oceanbase-oracle") return objectFiltersForCounts(staticFilters);
+  if (usesServerObjectPaging.value && !snapshotMenuSourceRows.value) return objectFiltersForCounts(staticFilters);
+  return objectFiltersForCounts(
+    (
+      [
+        ["all", filterMenuCounts.value.all],
+        ["tables", filterMenuCounts.value.tables],
+        ["views", filterMenuCounts.value.views],
+        ["materializedViews", filterMenuCounts.value.materializedViews],
+        ["procedures", filterMenuCounts.value.procedures],
+        ["functions", filterMenuCounts.value.functions],
+        ["triggers", filterMenuCounts.value.triggers],
+        ["events", filterMenuCounts.value.events],
+        ["sequences", filterMenuCounts.value.sequences],
+        ["indexes", filterMenuCounts.value.indexes],
+        ["packages", filterMenuCounts.value.packages],
+        ["types", filterMenuCounts.value.types],
+      ] as Array<[ObjectFilter, number]>
+    )
+      .filter(([filter, count]) => filter === "all" || count > 0 || (filter === "triggers" && supportsExactTriggerDiscovery.value) || (filter === "indexes" && supportsSchemaIndexes.value))
+      .map(([filter]) => filter),
+  );
+});
 // A category other than 全部 that happens to be empty still needs its strip: that
 // chip row is the only control that can take the user back to 全部. A non-empty
 // selection keeps the #11624 behaviour (single-kind scopes stay a plain count).
@@ -6175,6 +6201,7 @@ function openInitialEventIfNeeded() {
 
 function finishObjectBrowserRowsLoad() {
   loadingObjects.value = false;
+  if (usesServerObjectPaging.value && props.connection.db_type !== "oceanbase-oracle") void ensureFullObjectRowsSnapshot();
   // 首次加载完成后会再对齐一次分类，这里也必须走与挂载/复用相同的归一化，
   // 否则同一个分组会因为「谁的判定生效」不同而落到不同分类。
   const preferredFilter = props.initialEventName || props.initialEventCreateRequestId !== undefined ? "events" : resolvedObjectBrowserFilter(props.selectedObjectFilter ?? props.initialObjectFilter ?? "tables");
@@ -6241,6 +6268,7 @@ async function loadObjects(options?: { allowCached?: boolean; preserveExistingRo
     // freshness TTL; re-querying here makes every tab switch look like a refresh.
     // Explicit refresh and metadata invalidation still bypass this branch.
     applyObjectBrowserRows(cached.rows);
+    fullObjectRowsSnapshot.value = { scopeKey: scopeKeyForObjectList(request.scope), rows: cached.rows };
     finishOnce();
     // Refresh stale or incomplete metadata without replacing cached membership.
     // Null timestamps are known to be unavailable and do not need backfilling.
@@ -6270,6 +6298,7 @@ async function loadObjects(options?: { allowCached?: boolean; preserveExistingRo
     const nextRows = await objectBrowserRowsLoadGuard.wait(request.epoch, load, metadataLoadBudgetMs(props.connection.query_timeout_secs));
     if (!objectBrowserRowsLoadGuard.isCurrent(request)) return;
     applyObjectBrowserRows(nextRows);
+    fullObjectRowsSnapshot.value = { scopeKey: scopeKeyForObjectList(request.scope), rows: nextRows };
     const progressive = usesLightweightMysqlBrowser(props.connection);
     const cachedAt = cacheObjectBrowserRows(cacheWriteToken, nextRows, { detailsComplete: !progressive });
     if (progressive) {
@@ -6412,6 +6441,52 @@ async function loadSqlObjectBrowserRows(request: ObjectBrowserRowsLoadHandle, de
     rowSchema: connectionObjectTreeNodeSchema(props.connection, props.database, selectedSchema.value),
     databaseType: props.connection.db_type,
   });
+}
+
+async function fetchFullObjectBrowserRowsForSnapshot(): Promise<ObjectBrowserRow[]> {
+  const schema = needsSchema.value ? objectListSchemaForConnection(props.connection, selectedSchema.value) : props.database;
+  const types = supportsSchemaIndexes.value ? sidebarObjectKindsForDatabase(effectiveDatabaseType.value).filter((type) => type !== "INDEX") : undefined;
+  const readOptions = oracleTriggerObjectReadOptions(props.connection, types, props.catalog);
+  const objects = await (readOptions
+    ? api.listObjects(props.connection.id, props.database, schema, types, undefined, undefined, undefined, props.catalog, undefined, undefined, readOptions)
+    : api.listObjects(props.connection.id, props.database, schema, types, undefined, undefined, undefined, props.catalog));
+  return buildObjectBrowserRows({
+    objects: objects.filter((object) => !supportsSchemaIndexes.value || object.object_type !== "INDEX"),
+    database: props.database,
+    fallbackSchema: schema,
+    rowSchema: connectionObjectTreeNodeSchema(props.connection, props.database, selectedSchema.value),
+    databaseType: props.connection.db_type,
+  });
+}
+
+function invalidateFullObjectRowsSnapshot() {
+  fullObjectRowsSnapshot.value = null;
+  fullObjectRowsSnapshotToken++;
+  fullObjectRowsSnapshotLoading = false;
+}
+
+async function ensureFullObjectRowsSnapshot() {
+  if (props.connection.db_type === "oceanbase-oracle") return;
+  const scope = currentObjectListScope();
+  const scopeKey = scopeKeyForObjectList(scope);
+  if (fullObjectRowsSnapshot.value?.scopeKey === scopeKey || fullObjectRowsSnapshotLoading) return;
+  const cached = getCachedObjectBrowserRowsForScaffold(scope);
+  if (cached?.rows.length) {
+    fullObjectRowsSnapshot.value = { scopeKey, rows: cached.rows };
+    return;
+  }
+  fullObjectRowsSnapshotLoading = true;
+  const token = ++fullObjectRowsSnapshotToken;
+  try {
+    const nextRows = await fetchFullObjectBrowserRowsForSnapshot();
+    if (objectBrowserUnmounted || token !== fullObjectRowsSnapshotToken || scopeKeyForObjectList(currentObjectListScope()) !== scopeKey) return;
+    fullObjectRowsSnapshot.value = { scopeKey, rows: nextRows };
+    cacheObjectBrowserRows(createObjectBrowserRowsCacheWriteToken(scope), nextRows, { detailsComplete: true });
+  } catch {
+    // Keep the static type filter list when the auxiliary count read fails.
+  } finally {
+    if (token === fullObjectRowsSnapshotToken) fullObjectRowsSnapshotLoading = false;
+  }
 }
 
 /** One deferred enrichment pass: statistics first, then missing details. */
@@ -6769,11 +6844,15 @@ function onSchemaChange(value: any) {
 }
 
 function filterCount(filter: ObjectFilter) {
-  return objectSearchSummary.value.counts[filter];
+  // The full snapshot excludes indexes, so show the current index page count
+  // while the index view itself is active.
+  if (usesServerObjectPaging.value && filter === "indexes" && exactIndexList.value) return objectCounts.value.indexes;
+  return filterMenuSearchSummary.value.counts[filter];
 }
 
 function filterLabel(filter: ObjectFilter) {
-  if (filter === "indexes") return usesServerObjectPaging.value ? t("tree.indexes") : `${t("tree.indexes")} ${filterCount(filter)}`;
+  const countsUnavailable = usesServerObjectPaging.value && !snapshotMenuSourceRows.value;
+  if (filter === "indexes") return countsUnavailable ? t("tree.indexes") : `${t("tree.indexes")} ${filterCount(filter)}`;
   const key =
     filter === "tables"
       ? isMongodb.value
@@ -6798,7 +6877,7 @@ function filterLabel(filter: ObjectFilter) {
                       : filter === "types"
                         ? "tree.types"
                         : "objects.all";
-  return usesServerObjectPaging.value ? t(key) : `${t(key)} ${filterCount(filter)}`;
+  return countsUnavailable ? t(key) : `${t(key)} ${filterCount(filter)}`;
 }
 
 function selectObjectFilter(filter: ObjectFilter) {
@@ -6866,8 +6945,9 @@ defineExpose({ focusSearch, refresh, matchesRefreshScope });
 onBeforeUnmount(() => {
   indexParentGuard.bump();
   objectBrowserUnmounted = true;
-  invalidObjectsDialogGeneration++;
   invalidObjectSourceRequestGeneration++;
+  invalidateFullObjectRowsSnapshot();
+  invalidObjectsDialogGeneration++;
   clearTimeout(objectSearchTimer);
   clearArrowSyncTimer();
   sidePanelGuard.bump();
@@ -6881,6 +6961,7 @@ watch(
   () => {
     clearTimeout(objectSearchTimer);
     objectBrowserRowsLoadGuard.invalidate();
+    invalidateFullObjectRowsSnapshot();
     loadingObjectDetails.value = false;
     objectDetailsError.value = "";
     retryObjectDetails = undefined;
@@ -6898,6 +6979,7 @@ watch(
   [() => props.connection.id, () => props.database, () => props.schema, () => props.catalog],
   async () => {
     objectBrowserRowsLoadGuard.invalidate();
+    invalidateFullObjectRowsSnapshot();
     loadingObjectDetails.value = false;
     objectDetailsError.value = "";
     retryObjectDetails = undefined;
