@@ -73,9 +73,10 @@ const batchSupported = computed(() => driver.value?.supportsBatchCancel === true
 // Engines without a terminate statement only expose query cancellation.
 const terminateSupported = computed(() => typeof driver.value?.buildTerminateSessionSql === "function" || typeof driver.value?.buildTerminateSessionSqlForRow === "function");
 const rowAwareTerminate = computed(() => typeof driver.value?.buildTerminateSessionSqlForRow === "function");
+const ownSessionRequired = computed(() => driver.value?.requiresOwnSession !== false);
 const cancelSupported = computed(() => (transactionMode.value ? typeof driver.value?.buildKillTransactionSql === "function" : typeof driver.value?.buildCancelQuerySql === "function"));
 // Multi-selection serves batch cancel and/or batch terminate; either enables the checkboxes.
-const selectionSupported = computed(() => batchSupported.value || (terminateSupported.value && driver.value?.supportsBatchTerminate !== false));
+const selectionSupported = computed(() => batchSupported.value || terminateSupported.value);
 const selectedIds = ref(new Set<number | string>());
 // Anchor row for Shift+click range selection, in the current display order.
 const selectionAnchorId = ref<number | string | null>(null);
@@ -172,7 +173,16 @@ const filteredRows = computed(() => {
   });
 });
 
-const selectableRows = computed(() => (ownSessionId.value === null ? [] : filteredRows.value.filter((row) => !isOwnSession(row) && (typeof row.id === "string" ? /^\d+$/.test(row.id) : Number.isSafeInteger(row.id) && row.id > 0))));
+function canSelectRow(row: ProcessRow): boolean {
+  if (ownSessionRequired.value && ownSessionId.value === null) return false;
+  if (isOwnSession(row) || terminateRowDisabledReason(row)) return false;
+  const activeDriver = driver.value;
+  if (activeDriver?.canTerminateSessionRow) return activeDriver.canTerminateSessionRow(row);
+  if (activeDriver?.buildTerminateSessionSqlForRow) return true;
+  return typeof row.id === "string" ? /^[1-9]\d*$/.test(row.id) : Number.isSafeInteger(row.id) && row.id > 0;
+}
+
+const selectableRows = computed(() => filteredRows.value.filter(canSelectRow));
 const allSelected = computed(() => selectableRows.value.length > 0 && selectableRows.value.every((row) => selectedIds.value.has(row.id)));
 const partiallySelected = computed(() => selectedIds.value.size > 0 && !allSelected.value);
 
@@ -261,8 +271,12 @@ async function confirmBatchCancel() {
 }
 
 function requestBatchTerminate() {
-  if (!terminateSupported.value || actionsLocked.value || refreshing.value || ownSessionId.value === null) return;
+  if (!terminateSupported.value || actionsLocked.value || refreshing.value || (ownSessionRequired.value && ownSessionId.value === null)) return;
   const targets = selectableRows.value.filter((row) => selectedIds.value.has(row.id));
+  if (targets.length === 1) {
+    terminateTarget.value = { ...targets[0] };
+    return;
+  }
   if (targets.length) batchTerminateTargets.value = targets.map((row) => ({ ...row }));
 }
 
@@ -275,52 +289,62 @@ function requestBatchTerminate() {
 async function confirmBatchTerminate() {
   const targets = batchTerminateTargets.value;
   const activeDriver = driver.value;
-  const buildTerminateSql = activeDriver?.buildTerminateSessionSql;
-  if (!targets?.length || !activeDriver || !buildTerminateSql || terminating.value) return;
+  if (!targets?.length || !activeDriver || (!activeDriver.buildTerminateSessionSql && !activeDriver.buildTerminateSessionSqlForRow) || terminating.value) return;
   const connection = { ...props.connection };
+  const connectionKey = JSON.stringify(connection);
   const generation = connectionGeneration;
   const isCurrent = () => !disposed && generation === connectionGeneration;
+  const isCurrentConnection = () => isCurrent() && JSON.stringify(props.connection) === connectionKey;
   terminating.value = true;
   let executed = false;
   try {
-    const statements = targets.map((row) => ({ id: Number(row.id), sql: buildTerminateSql.call(activeDriver, Number(row.id)) }));
+    const statements = targets.map((row) => ({
+      id: row.id,
+      sql: activeDriver.buildTerminateSessionSqlForRow ? activeDriver.buildTerminateSessionSqlForRow(row, versionMajor.value ?? undefined) : activeDriver.buildTerminateSessionSql!.call(activeDriver, Number(row.id)),
+    }));
+    const reviewSql = statements.map((statement) => statement.sql).join(";\n");
     const executeTerminateSql = async (sql: string) => {
+      if (!isCurrentConnection()) throw new Error(t("processList.oracleConnectionChanged"));
+      if (activeDriver.useClientSession) {
+        const queryResult = await executeProcessQuery(connection.id, activeDriver.database ?? "", sql, 1, activeDriver);
+        const executionError = processListExecutionError([queryResult]);
+        if (executionError) throw new Error(executionError);
+        return [queryResult];
+      }
       const results = await api.executeMulti(connection.id, "", sql, undefined, undefined, { maxRows: 1 });
       const executionError = processListExecutionError(results);
       if (executionError) throw new Error(executionError);
       return results;
     };
-    const result = await executeWithProductionSqlGuard({
-      connection,
-      database: "",
-      sql: statements.map((statement) => statement.sql).join(";\n"),
-      source: t("production.sourceAdmin"),
-      execute: async () => {
-        const summary = { kind: "terminate" as const, succeeded: 0, failures: [] as { id: number; message: string }[] };
-        for (const statement of statements) {
-          // A closed tab or changed connection must not dispatch remaining work.
-          if (!isCurrent()) break;
-          executed = true;
+    const execute = async () => {
+      const summary = { kind: "terminate" as const, succeeded: 0, failures: [] as { id: number | string; message: string }[] };
+      for (const statement of statements) {
+        // A closed tab or changed connection must not dispatch remaining work.
+        if (!isCurrent()) break;
+        executed = true;
+        try {
+          let usedFallbackTerminateSql = false;
+          let results;
           try {
-            let usedFallbackTerminateSql = false;
-            let results;
-            try {
-              results = await executeTerminateSql(statement.sql);
-            } catch (error) {
-              if (!activeDriver.buildFallbackTerminateSessionSql || !activeDriver.shouldUseFallbackTerminateSessionSql?.(error)) throw error;
-              usedFallbackTerminateSql = true;
-              results = await executeTerminateSql(activeDriver.buildFallbackTerminateSessionSql(statement.id));
-            }
-            const terminateResultError = usedFallbackTerminateSql ? activeDriver.fallbackTerminateSessionResultError?.(results) : activeDriver.terminateSessionResultError?.(results);
-            if (terminateResultError) throw new Error(terminateResultError);
-            summary.succeeded++;
-          } catch (error: unknown) {
-            summary.failures.push({ id: statement.id, message: error instanceof Error ? error.message : String(error) });
+            results = await executeTerminateSql(statement.sql);
+          } catch (error) {
+            if (!activeDriver.buildFallbackTerminateSessionSql || !activeDriver.shouldUseFallbackTerminateSessionSql?.(error)) throw error;
+            usedFallbackTerminateSql = true;
+            results = await executeTerminateSql(activeDriver.buildFallbackTerminateSessionSql(Number(statement.id)));
           }
+          const terminateResultError = usedFallbackTerminateSql ? activeDriver.fallbackTerminateSessionResultError?.(results) : activeDriver.terminateSessionResultError?.(results);
+          if (terminateResultError) throw new Error(terminateResultError);
+          summary.succeeded++;
+        } catch (error: unknown) {
+          summary.failures.push({ id: statement.id, message: error instanceof Error ? error.message : String(error) });
         }
-        return summary;
-      },
-    });
+      }
+      return summary;
+    };
+    const result =
+      activeDriver.productionGuardScope === "connection"
+        ? await executeWithProductionContextGuard({ connection, database: "", reviewText: reviewSql, source: t("production.sourceAdmin"), scope: "connection", execute })
+        : await executeWithProductionSqlGuard({ connection, database: "", sql: reviewSql, source: t("production.sourceAdmin"), execute });
     if (result === undefined || !isCurrent()) return;
     batchResult.value = result;
     batchTerminateTargets.value = null;
@@ -371,7 +395,7 @@ async function load(options: { silent?: boolean } = {}) {
       }
       if (!isCurrent()) return;
     }
-    if (ownSessionId.value === null) {
+    if (activeDriver.requiresOwnSession !== false && ownSessionId.value === null) {
       try {
         let idResult;
         const ownSql = versionMajor.value === null ? activeDriver.ownSessionSql : (activeDriver.ownSessionSqlForVersion?.(versionMajor.value) ?? activeDriver.ownSessionSql);
@@ -535,7 +559,7 @@ async function confirmCancel() {
 }
 
 function requestTerminate(row: ProcessRow) {
-  if (isOwnSession(row) || (rowAwareTerminate.value && ownSessionId.value === null) || terminateRowDisabledReason(row) || actionsLocked.value || refreshing.value || !terminateSupported.value) return;
+  if (isOwnSession(row) || (rowAwareTerminate.value && ownSessionRequired.value && ownSessionId.value === null) || terminateRowDisabledReason(row) || actionsLocked.value || refreshing.value || !terminateSupported.value) return;
   terminateTarget.value = row;
 }
 
@@ -554,7 +578,7 @@ async function confirmTerminate() {
   const activeDriver = driver.value;
   const buildTerminateSql = activeDriver?.buildTerminateSessionSql;
   const buildRowTerminateSql = activeDriver?.buildTerminateSessionSqlForRow;
-  if (!target || (buildRowTerminateSql && ownSessionId.value === null) || isOwnSession(target) || terminateRowDisabledReason(target) || !activeDriver || (!buildTerminateSql && !buildRowTerminateSql) || terminating.value) return;
+  if (!target || (buildRowTerminateSql && ownSessionRequired.value && ownSessionId.value === null) || isOwnSession(target) || terminateRowDisabledReason(target) || !activeDriver || (!buildTerminateSql && !buildRowTerminateSql) || terminating.value) return;
   const connection = { ...props.connection };
   const connectionKey = JSON.stringify(connection);
   const generation = connectionGeneration;
@@ -716,7 +740,7 @@ onBeforeUnmount(() => {
     <div class="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-1">
       <div class="flex min-w-0 items-center gap-2">
         <Activity class="h-4 w-4 text-primary" />
-        <div class="truncate text-sm font-semibold">{{ t(transactionMode ? "processList.transactionTitle" : "processList.title") }}</div>
+        <div class="truncate text-sm font-semibold">{{ t(transactionMode ? "processList.transactionTitle" : "tree.sessions") }}</div>
         <Badge variant="outline" class="h-5 rounded-md px-1.5 text-[11px]">{{ connection.name }}</Badge>
         <Badge v-if="!transactionMode || !loadError" variant="secondary" class="h-5 rounded-md px-1.5 text-[11px]">{{
           t(transactionMode ? "processList.transactionCount" : "processList.sessionCount", { count: processListSessionCount(truncated ? rows.length : filteredRows.length, truncated) })
@@ -737,17 +761,17 @@ onBeforeUnmount(() => {
           {{ t("processList.batchCancel", { count: selectedIds.size }) }}
         </Button>
         <Button
-          v-if="terminateSupported && driver?.supportsBatchTerminate !== false"
+          v-if="terminateSupported"
           variant="destructive"
           size="sm"
           class="h-7 gap-1.5 px-2 text-xs"
-          :disabled="actionsLocked || refreshing || selectedIds.size === 0 || ownSessionId === null"
-          :title="ownSessionId === null ? t('processList.batchNeedsSession') : undefined"
+          :disabled="actionsLocked || refreshing || selectedIds.size === 0 || (ownSessionRequired && ownSessionId === null)"
+          :title="ownSessionRequired && ownSessionId === null ? t('processList.batchNeedsSession') : undefined"
           @click="requestBatchTerminate"
         >
           <Loader2 v-if="terminating && batchTerminateTargets" class="h-3.5 w-3.5 animate-spin" />
           <PlugZap v-else class="h-3.5 w-3.5" />
-          {{ t("processList.batchTerminate", { count: selectedIds.size }) }}
+          {{ t("processList.killSession") }}<span v-if="selectedIds.size > 0"> ({{ selectedIds.size }})</span>
         </Button>
         <div class="flex h-7 items-center gap-1.5 rounded-md border bg-background px-2">
           <Search class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -771,8 +795,8 @@ onBeforeUnmount(() => {
 
     <div v-if="transactionMode" class="border-b bg-muted/10 px-3 py-2 text-xs text-muted-foreground">{{ t("processList.transactionScope") }}</div>
 
-    <div v-if="selectionSupported && ownSessionId === null && !refreshing" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.batchNeedsSession") }}</div>
-    <div v-else-if="rowAwareTerminate && ownSessionId === null && !refreshing" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.batchNeedsSession") }}</div>
+    <div v-if="selectionSupported && ownSessionRequired && ownSessionId === null && !refreshing" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.batchNeedsSession") }}</div>
+    <div v-else-if="rowAwareTerminate && ownSessionRequired && ownSessionId === null && !refreshing" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.batchNeedsSession") }}</div>
     <div v-if="transactionIdentityUnavailable && !refreshing && !loadError" class="border-b px-3 py-2 text-xs text-muted-foreground">{{ t("processList.transactionNeedsSession") }}</div>
 
     <div v-if="versionProbeWarning" class="border-b bg-muted/50 px-3 py-2 text-xs text-muted-foreground">{{ versionProbeWarning }}</div>
@@ -807,14 +831,7 @@ onBeforeUnmount(() => {
         <tbody>
           <tr v-for="row in filteredRows" :key="driver?.rowKey?.(row) ?? row.id" class="border-b hover:bg-accent/40" :class="{ 'bg-primary/5': isOwnSession(row) }">
             <td v-if="selectionSupported" class="px-3 py-1.5">
-              <input
-                type="checkbox"
-                class="h-3.5 w-3.5 accent-primary"
-                :checked="selectedIds.has(row.id)"
-                :disabled="actionsLocked || refreshing || ownSessionId === null || isOwnSession(row) || typeof row.id !== 'number' || !Number.isSafeInteger(row.id) || row.id <= 0"
-                :aria-label="t('processList.selectSession', { id: row.id })"
-                @click="toggleSelection(row.id, $event as MouseEvent)"
-              />
+              <input type="checkbox" class="h-3.5 w-3.5 accent-primary" :checked="selectedIds.has(row.id)" :disabled="actionsLocked || refreshing || !canSelectRow(row)" :aria-label="t('processList.selectSession', { id: row.id })" @click="toggleSelection(row.id, $event as MouseEvent)" />
             </td>
             <td
               v-for="column in columns"
@@ -857,7 +874,7 @@ onBeforeUnmount(() => {
                   variant="ghost"
                   size="sm"
                   class="h-6 gap-1 px-1.5 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
-                  :disabled="(rowAwareTerminate && ownSessionId === null) || isOwnSession(row) || !!terminateRowDisabledReason(row) || actionsLocked || refreshing"
+                  :disabled="(rowAwareTerminate && ownSessionRequired && ownSessionId === null) || isOwnSession(row) || !!terminateRowDisabledReason(row) || actionsLocked || refreshing"
                   :title="isOwnSession(row) ? t('processList.cannotTerminateSelf') : terminateRowDisabledReason(row) ? t(terminateRowDisabledReason(row) ?? '') : t('processList.terminate')"
                   @click="requestTerminate(row)"
                 >

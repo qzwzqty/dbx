@@ -191,8 +191,9 @@ describe("resolveProcessListDriver", () => {
     expect(supportsProcessList("postgres")).toBe(true);
     expect(supportsProcessList("opengauss")).toBe(true);
     expect(supportsProcessList("kingbase")).toBe(true);
-    // Postgres wire-protocol lookalikes with divergent catalogs stay excluded.
-    expect(supportsProcessList("redshift")).toBe(false);
+    expect(supportsProcessList("redshift")).toBe(true);
+    expect(supportsProcessList("gaussdb")).toBe(true);
+    expect(supportsProcessList("highgo")).toBe(true);
     expect(supportsProcessList("questdb")).toBe(false);
     expect(supportsProcessList("sqlite")).toBe(false);
     expect(supportsProcessList(undefined)).toBe(false);
@@ -209,7 +210,7 @@ describe("connectionSupportsProcessList", () => {
     expect(connectionSupportsProcessList(conn({ db_type: "postgres" }))).toBe(true);
     expect(connectionSupportsProcessList(conn({ db_type: "opengauss" }))).toBe(true);
     expect(connectionSupportsProcessList(conn({ db_type: "gaussdb", driver_profile: "opengauss" }))).toBe(true);
-    expect(connectionSupportsProcessList(conn({ db_type: "gaussdb", driver_profile: "gaussdb" }))).toBe(false);
+    expect(connectionSupportsProcessList(conn({ db_type: "gaussdb", driver_profile: "gaussdb" }))).toBe(true);
     expect(connectionSupportsProcessList(conn({ db_type: "kingbase" }))).toBe(true);
     expect(resolveProcessListDriver("kingbase")?.buildTerminateSessionSql?.(7)).toBe("SELECT sys_terminate_backend(7)");
     expect(resolveProcessListDriver("opengauss")?.buildTerminateSessionSql?.(7)).toBe("SELECT pg_terminate_backend(7)");

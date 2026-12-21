@@ -6234,6 +6234,7 @@ export default {
   },
   tree: {
     nativeJobs: "Native jobs",
+    sessions: "sessions",
     savedSql: "SQL Library",
     queries: "Queries",
     userAdmin: "Users & Privileges",
@@ -6622,6 +6623,7 @@ export default {
     terminateConfirm: "Terminate session {id} ({user})? The connection is closed immediately and any uncommitted transaction is rolled back.",
     terminateSuccess: "Terminated session {id}",
     terminateFailed: "Failed to terminate session: {message}",
+    killSession: "Kill Session",
     batchTerminate: "Terminate selected sessions ({count})",
     batchTerminateTitle: "Terminate selected sessions",
     batchTerminateConfirm: "Terminate these {count} sessions? The connections are closed immediately and any uncommitted transactions are rolled back.",

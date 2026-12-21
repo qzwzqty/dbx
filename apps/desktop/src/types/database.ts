@@ -2281,6 +2281,7 @@ export type TreeNodeType =
   | "dameng-roles"
   | "dameng-job-admin"
   | "database-job-admin"
+  | "sessions"
   | "saved-sql-root"
   | "saved-sql-folder"
   | "saved-sql-file"

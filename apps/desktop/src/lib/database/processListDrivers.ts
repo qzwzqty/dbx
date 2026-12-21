@@ -53,6 +53,47 @@ import {
   OCEANBASE_OWN_SESSION_SQL,
   type OracleSessionTarget,
 } from "./oracleSessionManagement";
+import {
+  buildClickHouseKillQuerySql,
+  buildDamengKillSessionSql,
+  buildDb2KillSessionSql,
+  buildExasolKillSessionSql,
+  buildH2KillSessionSql,
+  buildSqlServerKillSessionSql,
+  buildVerticaKillSessionSql,
+  canKillClickHouseQuery,
+  canKillExasolSession,
+  canKillVerticaSession,
+  CLICKHOUSE_SESSION_LIST_SQL,
+  DAMENG_OWN_SESSION_SQL,
+  DAMENG_SESSION_LIST_SQL,
+  DB2_OWN_SESSION_SQL,
+  DB2_SESSION_LIST_SQL,
+  EXASOL_OWN_SESSION_SQL,
+  EXASOL_SESSION_LIST_SQL,
+  H2_OWN_SESSION_SQL,
+  H2_SESSION_LIST_SQL,
+  mapClickHouseSessions,
+  mapDamengSessions,
+  mapDb2Sessions,
+  mapExasolSessions,
+  mapH2Sessions,
+  mapSqlServerSessions,
+  mapSnowflakeSessions,
+  mapVerticaSessions,
+  SESSION_CATALOG_COLUMNS,
+  SNOWFLAKE_OWN_SESSION_SQL,
+  SNOWFLAKE_SESSION_COLUMNS,
+  SNOWFLAKE_SESSION_LIST_FALLBACK_SQL,
+  SNOWFLAKE_SESSION_LIST_SQL,
+  buildSnowflakeKillSessionSql,
+  canKillSnowflakeSession,
+  isSnowflakeTransactionsPrivilegeError,
+  SQLSERVER_OWN_SESSION_SQL,
+  SQLSERVER_SESSION_LIST_SQL,
+  VERTICA_OWN_SESSION_SQL,
+  VERTICA_SESSION_LIST_SQL,
+} from "./sessionCatalogProcessList";
 
 /**
  * Engine-agnostic operations model. Each supported engine contributes a driver
@@ -80,6 +121,8 @@ export interface ProcessListDriver {
   diagnosticEngine?: DiagnosticEngine;
   /** Xugu displays active transactions rather than a full session list. */
   mode?: "transaction";
+  /** Some engines (ClickHouse) only list active queries and have no stable own-session id. */
+  requiresOwnSession?: boolean;
   /** Execution database for a system-wide administrative view. */
   database?: string;
   /** Probe a verified engine version before choosing version-dependent SQL. */
@@ -306,15 +349,117 @@ const OCEANBASE_ORACLE_DRIVER: ProcessListDriver = {
   supportsBatchTerminate: false,
 };
 
+const SQLSERVER_DRIVER: ProcessListDriver = {
+  listSql: SQLSERVER_SESSION_LIST_SQL,
+  ownSessionSql: SQLSERVER_OWN_SESSION_SQL,
+  columns: SESSION_CATALOG_COLUMNS,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapSqlServerSessions,
+  buildTerminateSessionSql: buildSqlServerKillSessionSql,
+};
+
+const DAMENG_DRIVER: ProcessListDriver = {
+  listSql: DAMENG_SESSION_LIST_SQL,
+  ownSessionSql: DAMENG_OWN_SESSION_SQL,
+  columns: SESSION_CATALOG_COLUMNS,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapDamengSessions,
+  buildTerminateSessionSql: buildDamengKillSessionSql,
+};
+
+const DB2_DRIVER: ProcessListDriver = {
+  listSql: DB2_SESSION_LIST_SQL,
+  ownSessionSql: DB2_OWN_SESSION_SQL,
+  columns: SESSION_CATALOG_COLUMNS,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapDb2Sessions,
+  buildTerminateSessionSql: buildDb2KillSessionSql,
+};
+
+const CLICKHOUSE_DRIVER: ProcessListDriver = {
+  requiresOwnSession: false,
+  listSql: CLICKHOUSE_SESSION_LIST_SQL,
+  ownSessionSql: "",
+  columns: SESSION_CATALOG_COLUMNS,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapClickHouseSessions,
+  rowKey: (row) => String(row.id ?? ""),
+  buildTerminateSessionSqlForRow: buildClickHouseKillQuerySql,
+  canTerminateSessionRow: canKillClickHouseQuery,
+};
+
+const H2_DRIVER: ProcessListDriver = {
+  listSql: H2_SESSION_LIST_SQL,
+  ownSessionSql: H2_OWN_SESSION_SQL,
+  columns: SESSION_CATALOG_COLUMNS,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapH2Sessions,
+  buildTerminateSessionSql: buildH2KillSessionSql,
+};
+
+const EXASOL_DRIVER: ProcessListDriver = {
+  listSql: EXASOL_SESSION_LIST_SQL,
+  ownSessionSql: EXASOL_OWN_SESSION_SQL,
+  ownSessionMatches: (row, own) => !!own && String(row.id ?? "") === String(own[0] ?? ""),
+  rowKey: (row) => String(row.id ?? ""),
+  columns: SESSION_CATALOG_COLUMNS,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapExasolSessions,
+  buildTerminateSessionSqlForRow: buildExasolKillSessionSql,
+  canTerminateSessionRow: canKillExasolSession,
+};
+
+const VERTICA_DRIVER: ProcessListDriver = {
+  listSql: VERTICA_SESSION_LIST_SQL,
+  ownSessionSql: VERTICA_OWN_SESSION_SQL,
+  ownSessionMatches: (row, own) => !!own && String(row.id ?? "") === String(own[0] ?? ""),
+  rowKey: (row) => String(row.id ?? ""),
+  columns: SESSION_CATALOG_COLUMNS,
+  defaultSortKey: "time",
+  maxRows: 5000,
+  mapRows: mapVerticaSessions,
+  buildTerminateSessionSqlForRow: buildVerticaKillSessionSql,
+  canTerminateSessionRow: canKillVerticaSession,
+};
+
+const SNOWFLAKE_DRIVER: ProcessListDriver = {
+  listSql: SNOWFLAKE_SESSION_LIST_SQL,
+  fallbackListSql: SNOWFLAKE_SESSION_LIST_FALLBACK_SQL,
+  shouldUseFallbackListSql: isSnowflakeTransactionsPrivilegeError,
+  ownSessionSql: SNOWFLAKE_OWN_SESSION_SQL,
+  ownSessionMatches: (row, own) => !!own && String(row.session ?? "") === String(own[0] ?? ""),
+  rowKey: (row) => String(row.id ?? ""),
+  columns: SNOWFLAKE_SESSION_COLUMNS,
+  defaultSortKey: "id",
+  maxRows: 5000,
+  mapRows: mapSnowflakeSessions,
+  buildTerminateSessionSqlForRow: buildSnowflakeKillSessionSql,
+  canTerminateSessionRow: canKillSnowflakeSession,
+};
+
 /** Resolve the process-list driver for a connection, or null if unsupported. */
 export function resolveProcessListDriver(dbType: DatabaseType | undefined): ProcessListDriver | null {
   if (supportsMysqlProcessList(dbType)) return MYSQL_DRIVER;
-  if (dbType === "postgres") return POSTGRES_DRIVER;
-  if (dbType === "opengauss") return OPENGAUSS_DRIVER;
+  if (dbType === "postgres" || dbType === "redshift" || dbType === "highgo" || dbType === "uxdb" || dbType === "vastbase" || dbType === "gaussdb") return POSTGRES_DRIVER;
+  if (dbType === "opengauss" || dbType === "gbase8c") return OPENGAUSS_DRIVER;
   if (dbType === "kingbase") return KINGBASE_DRIVER;
   if (dbType === "xugu") return XUGU_DRIVER;
   if (dbType === "oracle") return ORACLE_DRIVER;
   if (dbType === "oceanbase-oracle") return OCEANBASE_ORACLE_DRIVER;
+  if (dbType === "sqlserver") return SQLSERVER_DRIVER;
+  if (dbType === "dameng") return DAMENG_DRIVER;
+  if (dbType === "db2") return DB2_DRIVER;
+  if (dbType === "clickhouse") return CLICKHOUSE_DRIVER;
+  if (dbType === "h2") return H2_DRIVER;
+  if (dbType === "exasol") return EXASOL_DRIVER;
+  if (dbType === "vertica") return VERTICA_DRIVER;
+  if (dbType === "snowflake") return SNOWFLAKE_DRIVER;
   return null;
 }
 

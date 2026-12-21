@@ -5723,6 +5723,7 @@ export default withEnglishFallback({
   },
   tree: {
     nativeJobs: "原生作業",
+    sessions: "sessions",
     databaseLinks: "Database Links",
     savedSql: "SQL 庫",
     queries: "查詢",
@@ -13586,6 +13587,7 @@ export default withEnglishFallback({
     terminateConfirm: "確定終止會話 {id}（{user}）？該連線會立即中斷，未提交的交易將回滾。",
     terminateSuccess: "已終止會話 {id}",
     terminateFailed: "終止會話失敗：{message}",
+    killSession: "終止會話",
     batchTerminate: "終止所選會話（{count}）",
     batchTerminateTitle: "終止所選會話",
     batchTerminateConfirm: "確定終止這 {count} 個會話？這些連線會立即中斷，未提交的交易將回滾。",

@@ -6154,6 +6154,7 @@ export default withEnglishFallback({
   },
   tree: {
     nativeJobs: "原生作业",
+    sessions: "sessions",
     savedSql: "SQL 库",
     queries: "查询",
     userAdmin: "用户与权限",
@@ -6530,6 +6531,7 @@ export default withEnglishFallback({
     terminateConfirm: "确定终止会话 {id}（{user}）？该连接会立即断开，未提交的事务将回滚。",
     terminateSuccess: "已终止会话 {id}",
     terminateFailed: "终止会话失败：{message}",
+    killSession: "终止会话",
     batchTerminate: "终止选中会话（{count}）",
     batchTerminateTitle: "终止选中会话",
     batchTerminateConfirm: "确定终止这 {count} 个会话？这些连接会立即断开，未提交的事务将回滚。",

@@ -4633,7 +4633,7 @@ export const useQueryStore = defineStore("query", () => {
     const id = uuid();
     const tab: QueryTab = {
       id,
-      title: conn?.name ? `${conn.name} - ${t(effectiveDatabaseTypeForConnection(conn) === "xugu" ? "processList.transactionTitle" : "processList.title")}` : t("processList.title"),
+      title: conn?.name ? `${t("tree.sessions")} [${conn.name}]` : t("tree.sessions"),
       connectionId,
       database: conn?.database || "",
       sql: "",

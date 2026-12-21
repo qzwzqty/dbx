@@ -184,6 +184,7 @@ import {
   normalizeVisibleSchemaSelection,
   visibleDatabasePatternsAreEnabled,
 } from "@/lib/database/visibleDatabases";
+import { connectionSupportsProcessList } from "@/lib/database/processListDrivers";
 import {
   buildObjectGroupPlaceholderNodes,
   buildGroupedObjectTreeNodes,
@@ -2176,6 +2177,7 @@ export const useConnectionStore = defineStore("connection", () => {
       node.type === "dameng-roles" ||
       node.type === "dameng-job-admin" ||
       node.type === "database-job-admin" ||
+      node.type === "sessions" ||
       node.type === "group-tablespaces" ||
       node.type === "saved-sql-root"
     );
@@ -2255,7 +2257,7 @@ export const useConnectionStore = defineStore("connection", () => {
 
   function syncConfirmedEmptyTreeNodeId(parent: TreeNode) {
     if (parent.type !== "database" && parent.type !== "schema" && parent.type !== "linked-server-schema") return;
-    const childCount = parent.children?.filter((child) => child.type !== "saved-sql-root").length ?? 0;
+    const childCount = parent.children?.filter((child) => child.type !== "saved-sql-root" && child.type !== "sessions").length ?? 0;
     if (childCount === 0) confirmedEmptyTreeNodeIds.value.add(parent.id);
     else confirmedEmptyTreeNodeIds.value.delete(parent.id);
   }
@@ -2312,6 +2314,27 @@ export const useConnectionStore = defineStore("connection", () => {
    * markers and metadata caches stay valid (forgetting them would also invalidate
    * metadata once per child).
    */
+  function withDatabaseSessionsNode(parent: TreeNode, children: TreeNode[]): TreeNode[] {
+    if (parent.type !== "database" || !parent.connectionId || parent.tableName) return children;
+    const config = getConfig(parent.connectionId);
+    if (!connectionSupportsProcessList(config)) return children;
+    const sessionsNode: TreeNode = {
+      id: `${parent.id}:__sessions`,
+      label: "tree.sessions",
+      type: "sessions",
+      connectionId: parent.connectionId,
+      database: parent.database,
+      catalog: parent.catalog,
+      schema: parent.schema,
+      isExpanded: false,
+    };
+    const existingIndex = children.findIndex((child) => child.type === "sessions");
+    if (existingIndex < 0) return [...children, sessionsNode];
+    const next = [...children];
+    next[existingIndex] = sessionsNode;
+    return next;
+  }
+
   function setChildren(parent: TreeNode, children: TreeNode[], options?: { trustEmptyConnectionChildren?: boolean; reprojectingPagedList?: boolean }) {
     // Merge real database siblings before reapplying folders, preserving loaded subtrees.
     if (isDatabaseVGroupContainer(parent)) {
@@ -2324,6 +2347,7 @@ export const useConnectionStore = defineStore("connection", () => {
     if (supportsDatabaseSavedSqlTree(parent.type)) {
       children = withDatabaseSavedSqlRoot(parent, children, savedSqlFilesByDatabase);
     }
+    children = withDatabaseSessionsNode(parent, children);
     if (parent.type === "schema" && parent.connectionId && parent.schema && getConfig(parent.connectionId)?.db_type === "postgres") {
       const functionsIndex = children.findIndex((child) => child.type === "group-functions");
       if (functionsIndex >= 0 && !children.some((child) => child.type === "postgres-aggregate-functions")) {
@@ -2630,6 +2654,20 @@ export const useConnectionStore = defineStore("connection", () => {
     });
   }
 
+  function buildConnectionSessionsNode(connectionId: string, existingConnectionNode?: TreeNode): TreeNode | undefined {
+    const config = getConfig(connectionId);
+    if (!config || !connectionUsesVisibleSchemaFilter(config) || !connectionSupportsProcessList(config)) return undefined;
+    const existing = existingConnectionNode?.children?.find((child) => child.type === "sessions");
+    return {
+      id: `${connectionId}:__sessions`,
+      label: "tree.sessions",
+      type: "sessions",
+      connectionId,
+      database: config.database || "",
+      isExpanded: existing?.isExpanded ?? false,
+    };
+  }
+
   function withConnectionUtilityNodes(connectionId: string, children: TreeNode[], existingConnectionNode?: TreeNode): TreeNode[] {
     const nonUtilityChildren = connectionMetadataChildren(children);
     const userAdminNode = buildUserAdminNode(connectionId, existingConnectionNode);
@@ -2638,7 +2676,18 @@ export const useConnectionStore = defineStore("connection", () => {
     const damengRoleNode = buildDamengRoleNode(connectionId, existingConnectionNode);
     const damengJobAdminNode = buildDamengJobAdminNode(connectionId, existingConnectionNode);
     const xuguTablespacesNode = buildXuguTablespacesNode(connectionId, existingConnectionNode);
-    return [...nonUtilityChildren, buildOracleDatabaseLinksNode(connectionId, existingConnectionNode), buildDatabaseJobAdminNode(connectionId), userAdminNode, xuguUserAdminNode, damengUserNode, damengRoleNode, damengJobAdminNode, xuguTablespacesNode].filter(Boolean) as TreeNode[];
+    return [
+      ...nonUtilityChildren,
+      buildConnectionSessionsNode(connectionId, existingConnectionNode),
+      buildOracleDatabaseLinksNode(connectionId, existingConnectionNode),
+      buildDatabaseJobAdminNode(connectionId),
+      userAdminNode,
+      xuguUserAdminNode,
+      damengUserNode,
+      damengRoleNode,
+      damengJobAdminNode,
+      xuguTablespacesNode,
+    ].filter(Boolean) as TreeNode[];
   }
 
   function withSavedSqlRoot(connectionId: string, children: TreeNode[], existingConnectionNode?: TreeNode): TreeNode[] {
