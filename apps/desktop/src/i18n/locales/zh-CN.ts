@@ -7124,6 +7124,8 @@ export default withEnglishFallback({
     createKind: "新建作业类型",
     owner: "所有者",
     ownerFilter: "按所有者筛选",
+    searchByJobIdOrSchedulerName: "按 Job ID 或 Scheduler 名称搜索",
+    searchByContent: "搜索 JOB_ACTION / COMMENTS / WHAT",
     definition: "作业定义",
     restoreDefinitionDraft: "恢复原定义草稿",
     arguments: "参数",

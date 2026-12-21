@@ -71,6 +71,7 @@ export interface NativeJobListRequest {
   kind: NativeJobKind;
   schema?: string | null;
   filter?: string;
+  contentFilter?: string;
   offset?: number;
   limit?: number;
 }

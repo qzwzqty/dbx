@@ -11547,6 +11547,8 @@ export default withEnglishFallback({
     createKind: "新增作業類型",
     owner: "擁有者",
     ownerFilter: "依擁有者篩選",
+    searchByJobIdOrSchedulerName: "依 Job ID 或 Scheduler 名稱搜尋",
+    searchByContent: "搜尋 JOB_ACTION / COMMENTS / WHAT",
     definition: "作業定義",
     restoreDefinitionDraft: "還原原始定義草稿",
     arguments: "引數",

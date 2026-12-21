@@ -6279,6 +6279,8 @@ export default withEnglishFallback({
     createKind: "새 작업 유형",
     owner: "소유자",
     ownerFilter: "소유자로 필터링",
+    searchByJobIdOrSchedulerName: "Job ID 또는 Scheduler 이름으로 검색",
+    searchByContent: "JOB_ACTION / COMMENTS / WHAT 검색",
     definition: "정의",
     arguments: "인수",
     advanced: "고급 속성",

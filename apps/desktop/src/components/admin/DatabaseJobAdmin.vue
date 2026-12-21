@@ -66,7 +66,7 @@ const { toast } = useToast();
 const connectionStore = useConnectionStore();
 const context = shallowRef<NativeJobContext>();
 const isDameng = computed(() => (context.value?.engine ?? nativeJobAdminEngine(props.connection)) === "dameng");
-const { initialState: restoredUiState, track: trackUiState } = useTabUiState<{ selectedJobName?: string; selectedJob?: NativeJobAdminSelection; kind?: NativeJobKind; ownerFilter?: string; search?: string; detailTab?: DetailTab; listOffset?: number }>(
+const { initialState: restoredUiState, track: trackUiState } = useTabUiState<{ selectedJobName?: string; selectedJob?: NativeJobAdminSelection; kind?: NativeJobKind; contentSearch?: string; search?: string; detailTab?: DetailTab; listOffset?: number }>(
   {},
   isDameng.value ? "DamengJobAdmin" : "DatabaseJobAdmin",
 );
@@ -83,7 +83,6 @@ const editDraft = ref<NativeJobDamengEditDraft>({});
 const definitionEditDraft = ref({}) as Ref<NativeJobDefinitionDraft>;
 const selectedIdentity = shallowRef<NativeJobAdminSelection | undefined>(props.initialSelection ?? restoredUiState.selectedJob);
 const kind = ref<NativeJobKind>(selectedIdentity.value?.kind ?? restoredUiState.kind ?? (isDameng.value ? "dameng-native" : "scheduler"));
-const ownerFilter = ref(restoredUiState.ownerFilter ?? "");
 const retainedDrafts = new Map<string, RetainedJobDraft>();
 const detachedDraft = shallowRef<RetainedJobDraft>();
 const viewingDetachedDraft = ref(false);
@@ -102,6 +101,7 @@ let renameSource: { operationId: string; before: NativeJobDetails; handled: bool
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 const selectedJobName = ref(restoredUiState.selectedJobName ?? "");
 const search = ref(restoredUiState.search ?? "");
+const contentSearch = ref(restoredUiState.contentSearch ?? "");
 const loadingJobs = ref(false);
 const loadingDetails = ref(false);
 const applying = ref(false);
@@ -140,11 +140,12 @@ const createDraft = ref<NativeJobDamengEditDraft>({
 });
 const creationPending = ref(false);
 
-trackUiState(() => ({ selectedJobName: selectedJobName.value, selectedJob: selectedIdentity.value, kind: kind.value, ownerFilter: ownerFilter.value, search: search.value, detailTab: detailTab.value, listOffset: listOffset.value }));
+trackUiState(() => ({ selectedJobName: selectedJobName.value, selectedJob: selectedIdentity.value, kind: kind.value, contentSearch: contentSearch.value, search: search.value, detailTab: detailTab.value, listOffset: listOffset.value }));
 
 const supported = computed(() => nativeJobAdminSupported(props.connection));
 const executionDatabase = computed(() => "");
 const engine = computed(() => context.value?.engine ?? nativeJobAdminEngine(props.connection) ?? "oracle");
+const oracleFamilyJobSearch = computed(() => engine.value === "oracle" || engine.value === "oceanbase-oracle");
 const kinds = computed(() => nativeJobAdminKinds(engine.value));
 // GaussDB/openGauss job writes need DBE_TASK/pkg_service semantics that this
 // transactional editor does not model yet; browsing stays read-only.
@@ -480,7 +481,14 @@ async function loadJobs(refreshDetails = true) {
     context.value = currentContext;
     if (!kinds.value.includes(kind.value)) kind.value = kinds.value[0]!;
     if (!createOwner.value) createOwner.value = currentContext.sessionUser;
-    const result = await api.nativeJobList({ scope: currentContext.scope, kind: kind.value, ...(ownerFilter.value ? { schema: ownerFilter.value } : {}), filter: search.value.trim(), offset: listOffset.value, limit: pageSize });
+    const result = await api.nativeJobList({
+      scope: currentContext.scope,
+      kind: kind.value,
+      filter: search.value.trim(),
+      ...(oracleFamilyJobSearch.value && contentSearch.value.trim() ? { contentFilter: contentSearch.value.trim() } : {}),
+      offset: listOffset.value,
+      limit: pageSize,
+    });
     if (disposed || request !== jobsRequest || identity !== connectionIdentity.value) return;
     if (result.jobs.status !== "available" && result.jobs.status !== "empty" && result.jobs.status !== "truncated") throw new Error(t("nativeJobs.partitionUnavailable", { status: result.jobs.status }));
     const previous = selectedTargetKey.value;
@@ -805,7 +813,7 @@ watch(
   },
 );
 onMounted(() => void loadJobs());
-watch([search, ownerFilter], () => {
+watch([search, contentSearch], () => {
   jobsRequest++;
   listOffset.value = 0;
   if (searchTimer) clearTimeout(searchTimer);
@@ -857,8 +865,14 @@ onScopeDispose(() => {
           <select v-model="kind" :disabled="refreshingContext" :aria-label="t('nativeJobs.kind')" class="h-9 rounded border bg-background px-2 text-sm" @change="changeKind">
             <option v-for="value in kinds" :key="value" :value="value">{{ t(`nativeJobs.kinds.${value}`) }}</option>
           </select>
-          <Input v-if="!isDameng" v-model="ownerFilter" :disabled="refreshingContext" class="h-8 text-xs" :aria-label="t('nativeJobs.ownerFilter')" :placeholder="t('nativeJobs.ownerFilter')" />
-          <Input v-model="search" :disabled="refreshingContext" class="h-8 text-xs" :placeholder="t('damengJobAdmin.searchJob')" />
+          <Input
+            v-model="search"
+            :disabled="refreshingContext"
+            class="h-8 text-xs"
+            :aria-label="oracleFamilyJobSearch ? t('nativeJobs.searchByJobIdOrSchedulerName') : t('damengJobAdmin.searchJob')"
+            :placeholder="oracleFamilyJobSearch ? t('nativeJobs.searchByJobIdOrSchedulerName') : t('damengJobAdmin.searchJob')"
+          />
+          <Input v-if="oracleFamilyJobSearch" v-model="contentSearch" :disabled="refreshingContext" class="h-8 text-xs" :aria-label="t('nativeJobs.searchByContent')" :placeholder="t('nativeJobs.searchByContent')" />
         </div>
         <div v-if="loadError" class="m-2 rounded border border-destructive/30 bg-destructive/5 p-2 text-xs text-destructive">
           <div class="mb-1 flex items-center gap-1 font-medium"><AlertTriangle class="h-3.5 w-3.5" />{{ t("damengJobAdmin.loadFailed") }}</div>

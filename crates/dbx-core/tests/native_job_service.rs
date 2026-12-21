@@ -691,6 +691,7 @@ async fn dm_list_uses_one_native_record_for_a_proven_legacy_alias_and_never_fake
         kind: NativeJobKind::DamengNative,
         schema: None,
         filter: "".into(),
+        content_filter: "".into(),
         offset: 0,
         limit: 100,
     };
@@ -721,6 +722,7 @@ async fn list_scope_tampering_is_rejected_before_any_database_query() {
         kind: NativeJobKind::Scheduler,
         schema: None,
         filter: "".into(),
+        content_filter: "".into(),
         offset: 0,
         limit: 100,
     };

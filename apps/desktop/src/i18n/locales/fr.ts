@@ -14808,6 +14808,8 @@ export default withEnglishFallback({
     },
     owner: "Propriétaire",
     ownerFilter: "Filtrer par propriétaire",
+    searchByJobIdOrSchedulerName: "Rechercher par Job ID ou nom de Scheduler",
+    searchByContent: "Rechercher JOB_ACTION / COMMENTS / WHAT",
     partitionUnavailable: "Cette section est {status} et ne peut pas être modifiée car les données sont incomplètes.",
     pendingAdd: "Nouveau",
     pendingDrop: "Suppression en attente",

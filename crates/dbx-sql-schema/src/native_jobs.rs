@@ -243,6 +243,7 @@ pub fn native_job_list_queries(
     kind: NativeJobKind,
     schema: Option<&str>,
     filter: &str,
+    content_filter: &str,
     offset: usize,
     limit: usize,
 ) -> Result<Vec<NativeJobCatalogQuery>, &'static str> {
@@ -250,6 +251,7 @@ pub fn native_job_list_queries(
         || limit > 500
         || schema.is_some_and(|schema| schema.is_empty() || schema.contains('\0'))
         || filter.contains('\0')
+        || content_filter.contains('\0')
     {
         return Err("native_job_list_input_invalid");
     }
@@ -319,6 +321,21 @@ pub fn native_job_list_queries(
             let columns = if dm_native {vec![name, "J.USERNAME", "J.DESCRIBE"]} else {vec![name]};
             let matches = columns.into_iter().map(|column| format!("UPPER({column}) LIKE UPPER({search}) ESCAPE '!'")).collect::<Vec<_>>().join(" OR ");
             predicates.push(if dm_native {format!("({matches})")} else {matches});
+        }
+        if !content_filter.is_empty()
+            && matches!(dialect, NativeJobCatalogDialect::Oracle | NativeJobCatalogDialect::OceanbaseOracle)
+        {
+            let content_search = quote_string_literal(&format!(
+                "%{}%",
+                content_filter.replace('!', "!!").replace('%', "!%").replace('_', "!_")
+            ));
+            if scheduler {
+                predicates.push(format!(
+                    "(UPPER(J.JOB_ACTION) LIKE UPPER({content_search}) ESCAPE '!' OR UPPER(J.COMMENTS) LIKE UPPER({content_search}) ESCAPE '!')"
+                ));
+            } else if !dm_native {
+                predicates.push(format!("UPPER(J.WHAT) LIKE UPPER({content_search}) ESCAPE '!'"));
+            }
         }
         if dm_native && kind == NativeJobKind::Legacy { predicates.push("J.SYS_FLAG = 2".into()); }
         let condition = if predicates.is_empty() { String::new() } else { format!(" WHERE {}", predicates.join(" AND ")) };

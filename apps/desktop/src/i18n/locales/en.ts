@@ -7156,6 +7156,8 @@ export default {
     createKind: "New job type",
     owner: "Owner",
     ownerFilter: "Filter by owner",
+    searchByJobIdOrSchedulerName: "Search by Job ID or Scheduler name",
+    searchByContent: "Search JOB_ACTION / COMMENTS / WHAT",
     definition: "Definition",
     arguments: "Arguments",
     advanced: "Advanced attributes",

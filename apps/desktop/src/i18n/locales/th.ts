@@ -7013,6 +7013,8 @@ export default withEnglishFallback({
     createKind: "ประเภทงานใหม่",
     owner: "เจ้าของ",
     ownerFilter: "กรองตามเจ้าของ",
+    searchByJobIdOrSchedulerName: "ค้นหาด้วย Job ID หรือชื่อ Scheduler",
+    searchByContent: "ค้นหา JOB_ACTION / COMMENTS / WHAT",
     definition: "ข้อกำหนด",
     arguments: "อาร์กิวเมนต์",
     advanced: "คุณสมบัติขั้นสูง",

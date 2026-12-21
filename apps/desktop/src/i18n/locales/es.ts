@@ -6182,6 +6182,8 @@ export default withEnglishFallback({
     createKind: "Tipo del nuevo trabajo",
     owner: "Propietario",
     ownerFilter: "Filtrar por propietario",
+    searchByJobIdOrSchedulerName: "Buscar por Job ID o nombre de Scheduler",
+    searchByContent: "Buscar JOB_ACTION / COMMENTS / WHAT",
     definition: "Definición",
     arguments: "Argumentos",
     advanced: "Atributos avanzados",
