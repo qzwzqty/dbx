@@ -31,7 +31,9 @@ import {
   PG_OWN_SESSION_SQL,
   PG_PROCESS_LIST_LEGACY_SQL,
   PG_PROCESS_LIST_SQL,
+  PG_SESSION_RAW_SKIP,
 } from "./postgresProcessList";
+import { withRawSessionColumns } from "./processListRawColumns";
 import {
   buildOceanbaseKillConnectionBlock,
   canTerminateOceanbaseSession,
@@ -44,7 +46,9 @@ import {
   canTerminateOracleSession,
   mapOceanbaseSessions,
   oceanbaseSessionRowKey,
+  oceanbaseSessionColumns,
   mapOracleSessions,
+  oracleSessionColumns,
   oracleSessionRowKey,
   oracleTargetIsSelf,
   ORACLE_SESSION_DRIVER_COLUMNS,
@@ -81,6 +85,14 @@ import {
   mapSqlServerSessions,
   mapSnowflakeSessions,
   mapVerticaSessions,
+  clickHouseSessionColumns,
+  damengSessionColumns,
+  db2SessionColumns,
+  exasolSessionColumns,
+  h2SessionColumns,
+  snowflakeSessionColumns,
+  sqlServerSessionColumns,
+  verticaSessionColumns,
   SESSION_CATALOG_COLUMNS,
   SNOWFLAKE_OWN_SESSION_SQL,
   SNOWFLAKE_SESSION_COLUMNS,
@@ -109,6 +121,8 @@ export interface ProcessColumn {
   key: string;
   /** i18n key for the header label. */
   labelKey: string;
+  /** Literal header label for raw engine columns that have no translated key. */
+  label?: string;
   /** Render the cell in a monospace font. */
   mono?: boolean;
   /** Sort numerically and default to descending on first click. */
@@ -153,6 +167,8 @@ export interface ProcessListDriver {
   shouldUseFallbackOwnSessionSql?(error: unknown): boolean;
   /** Columns to render, in display order. */
   columns: ProcessColumn[];
+  /** Optional result-dependent columns, e.g. extra engine columns appended after the mapped columns. */
+  columnsForResult?(result: QueryResult | null | undefined): ProcessColumn[];
   /** Column key used for the initial sort. */
   defaultSortKey: string;
   /** Upper bound on rows fetched per refresh. */
@@ -237,6 +253,7 @@ const POSTGRES_DRIVER: ProcessListDriver = {
   shouldUseFallbackListSql: isPgProcessListCompatibilityError,
   ownSessionSql: PG_OWN_SESSION_SQL,
   columns: POSTGRES_COLUMNS,
+  columnsForResult: (result) => withRawSessionColumns(POSTGRES_COLUMNS, result, PG_SESSION_RAW_SKIP),
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: (result) => mapPgProcessRows(result) as unknown as ProcessRow[],
@@ -250,6 +267,7 @@ const OPENGAUSS_DRIVER: ProcessListDriver = {
   listSql: OPENGAUSS_PROCESS_LIST_SQL,
   ownSessionSql: OPENGAUSS_OWN_SESSION_SQL,
   columns: POSTGRES_COLUMNS,
+  columnsForResult: (result) => withRawSessionColumns(POSTGRES_COLUMNS, result, PG_SESSION_RAW_SKIP),
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: (result) => mapPgProcessRows(result) as unknown as ProcessRow[],
@@ -267,6 +285,7 @@ const KINGBASE_DRIVER: ProcessListDriver = {
   fallbackOwnSessionSql: KINGBASE_PG_OWN_SESSION_SQL,
   shouldUseFallbackOwnSessionSql: isKingbaseOwnSessionCatalogCompatibilityError,
   columns: POSTGRES_COLUMNS,
+  columnsForResult: (result) => withRawSessionColumns(POSTGRES_COLUMNS, result, PG_SESSION_RAW_SKIP),
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: (result) => mapPgProcessRows(result) as unknown as ProcessRow[],
@@ -317,6 +336,7 @@ const ORACLE_DRIVER: ProcessListDriver = {
   ownSessionMatches: oracleTargetIsSelf,
   rowKey: oracleSessionRowKey,
   columns: ORACLE_SESSION_DRIVER_COLUMNS,
+  columnsForResult: oracleSessionColumns,
   defaultSortKey: "id",
   maxRows: 5001,
   mapRows: mapOracleSessions,
@@ -336,6 +356,7 @@ const OCEANBASE_ORACLE_DRIVER: ProcessListDriver = {
   ownSessionMatches: (row, own) => !!own && String(row.id) === String(own[0] ?? "") && String(row.user) === String(own[1] ?? "") && String(row.tenant) === String(own[2] ?? ""),
   rowKey: oceanbaseSessionRowKey,
   columns: OCEANBASE_SESSION_DRIVER_COLUMNS,
+  columnsForResult: oceanbaseSessionColumns,
   defaultSortKey: "time",
   maxRows: 5001,
   mapRows: mapOceanbaseSessions,
@@ -353,6 +374,7 @@ const SQLSERVER_DRIVER: ProcessListDriver = {
   listSql: SQLSERVER_SESSION_LIST_SQL,
   ownSessionSql: SQLSERVER_OWN_SESSION_SQL,
   columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: sqlServerSessionColumns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: mapSqlServerSessions,
@@ -363,6 +385,7 @@ const DAMENG_DRIVER: ProcessListDriver = {
   listSql: DAMENG_SESSION_LIST_SQL,
   ownSessionSql: DAMENG_OWN_SESSION_SQL,
   columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: damengSessionColumns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: mapDamengSessions,
@@ -373,6 +396,7 @@ const DB2_DRIVER: ProcessListDriver = {
   listSql: DB2_SESSION_LIST_SQL,
   ownSessionSql: DB2_OWN_SESSION_SQL,
   columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: db2SessionColumns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: mapDb2Sessions,
@@ -384,6 +408,7 @@ const CLICKHOUSE_DRIVER: ProcessListDriver = {
   listSql: CLICKHOUSE_SESSION_LIST_SQL,
   ownSessionSql: "",
   columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: clickHouseSessionColumns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: mapClickHouseSessions,
@@ -396,6 +421,7 @@ const H2_DRIVER: ProcessListDriver = {
   listSql: H2_SESSION_LIST_SQL,
   ownSessionSql: H2_OWN_SESSION_SQL,
   columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: h2SessionColumns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: mapH2Sessions,
@@ -408,6 +434,7 @@ const EXASOL_DRIVER: ProcessListDriver = {
   ownSessionMatches: (row, own) => !!own && String(row.id ?? "") === String(own[0] ?? ""),
   rowKey: (row) => String(row.id ?? ""),
   columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: exasolSessionColumns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: mapExasolSessions,
@@ -421,6 +448,7 @@ const VERTICA_DRIVER: ProcessListDriver = {
   ownSessionMatches: (row, own) => !!own && String(row.id ?? "") === String(own[0] ?? ""),
   rowKey: (row) => String(row.id ?? ""),
   columns: SESSION_CATALOG_COLUMNS,
+  columnsForResult: verticaSessionColumns,
   defaultSortKey: "time",
   maxRows: 5000,
   mapRows: mapVerticaSessions,
@@ -436,6 +464,7 @@ const SNOWFLAKE_DRIVER: ProcessListDriver = {
   ownSessionMatches: (row, own) => !!own && String(row.session ?? "") === String(own[0] ?? ""),
   rowKey: (row) => String(row.id ?? ""),
   columns: SNOWFLAKE_SESSION_COLUMNS,
+  columnsForResult: snowflakeSessionColumns,
   defaultSortKey: "id",
   maxRows: 5000,
   mapRows: mapSnowflakeSessions,

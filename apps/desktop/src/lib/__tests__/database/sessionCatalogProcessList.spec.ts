@@ -20,6 +20,7 @@ import {
   DB2_SESSION_LIST_SQL,
   EXASOL_SESSION_LIST_SQL,
   H2_SESSION_LIST_SQL,
+  h2SessionColumns,
   mapClickHouseSessions,
   mapDamengSessions,
   mapDb2Sessions,
@@ -144,5 +145,16 @@ describe("session catalog drivers", () => {
     expect(canKillSnowflakeSession(rows[0])).toBe(true);
     expect(canKillSnowflakeSession(row({ id: "1 OR 1=1" }))).toBe(false);
     expect(resolveProcessListDriver("snowflake")?.fallbackListSql).toBe("SHOW TRANSACTIONS");
+  });
+
+  it("appends remaining result columns as raw extras", () => {
+    const columns = ["DBX_ID", "DBX_USER", "DBX_CLIENT", "DBX_QUERY", "DBX_STATE", "SESSION_ID", "USER_NAME", "CLIENT_ADDR", "EXECUTING_STATEMENT", "SERVER", "ISOLATION_LEVEL"];
+    const values = [3, "SA", "127.0.0.1", "SELECT 1", "running", 3, "SA", "127.0.0.1", "SELECT 1", "TCP", "READ_COMMITTED"];
+    const tuple = result(columns, [values]);
+    const rows = mapH2Sessions(tuple);
+    expect(rows[0]).toMatchObject({ id: 3, user: "SA", state: "running" });
+    expect((rows[0] as unknown as Record<string, unknown>)[`__dbx_raw_col_${columns.indexOf("SERVER")}`]).toBe("TCP");
+    expect((rows[0] as unknown as Record<string, unknown>)[`__dbx_raw_col_${columns.indexOf("ISOLATION_LEVEL")}`]).toBe("READ_COMMITTED");
+    expect(h2SessionColumns(tuple).map((column) => column.label)).toEqual(expect.arrayContaining(["SERVER", "ISOLATION_LEVEL"]));
   });
 });

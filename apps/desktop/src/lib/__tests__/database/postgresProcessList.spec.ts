@@ -61,6 +61,19 @@ describe("mapPgProcessRows", () => {
     expect(mapPgProcessRows(undefined)).toEqual([]);
     expect(mapPgProcessRows(result([], []))).toEqual([]);
   });
+
+  it("keeps the remaining pg_stat_activity columns as raw extras", () => {
+    const columns = ["pid", "usename", "datname", "DBX_CLIENT", "application_name", "state", "DBX_WAIT", "DBX_TIME", "query", "client_addr", "wait_event_type", "wait_event", "backend_type"];
+    const values = [4211, "app", "shop", "10.0.0.4", "psql", "active", "Client:ClientRead", 12, "SELECT 1", "10.0.0.4", "Client", "ClientRead", "client backend"];
+    const tuple = result(columns, [values]);
+    const [mapped] = mapPgProcessRows(tuple);
+    expect(mapped).toMatchObject({ id: 4211, user: "app", db: "shop", client: "10.0.0.4", app: "psql", state: "active", wait: "Client:ClientRead", time: 12, query: "SELECT 1" });
+    const raw = mapped as unknown as Record<string, unknown>;
+    expect(raw[`__dbx_raw_col_${columns.indexOf("wait_event_type")}`]).toBe("Client");
+    expect(raw[`__dbx_raw_col_${columns.indexOf("backend_type")}`]).toBe("client backend");
+    const driverColumns = resolveProcessListDriver("postgres")?.columnsForResult?.(tuple) ?? [];
+    expect(driverColumns.map((column) => column.label).filter(Boolean)).toEqual(expect.arrayContaining(["client_addr", "wait_event_type", "wait_event", "backend_type"]));
+  });
 });
 
 describe("buildPgCancelQuerySql", () => {

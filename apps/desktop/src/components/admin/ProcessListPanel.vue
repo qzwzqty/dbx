@@ -14,7 +14,7 @@ import { formatError } from "@/lib/backend/errorUtils";
 import { executeWithProductionContextGuard, executeWithProductionSqlGuard } from "@/lib/database/productionExecutionGuard";
 import { uuid } from "@/lib/common/utils";
 import { clampInterval, createProcessListLoadCoordinator, DEFAULT_REFRESH_SECONDS, processListExecutionError, processListSessionCount } from "@/lib/database/mysqlProcessList";
-import { resolveProcessListDriverForConnection, type ProcessRow } from "@/lib/database/processListDrivers";
+import { resolveProcessListDriverForConnection, type ProcessColumn, type ProcessRow } from "@/lib/database/processListDrivers";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 import { processListSelectionAfterClick } from "@/lib/database/processListSelection";
 import { oracleMajorVersion } from "@/lib/database/oracleSessionManagement";
@@ -41,8 +41,13 @@ const { initialState: restoredUiState, track: trackUiState } = useTabUiState<{
 // a missing one degrades to an empty table rather than crashing the render.
 const driver = computed(() => resolveProcessListDriverForConnection(props.connection));
 const xuguAdminRequired = computed(() => effectiveDatabaseTypeForConnection(props.connection) === "xugu" && driver.value === null);
-const columns = computed(() => driver.value?.columns ?? []);
+const resultColumns = ref<ProcessColumn[]>([]);
+const columns = computed(() => (resultColumns.value.length > 0 ? resultColumns.value : (driver.value?.columns ?? [])));
 const numericKeys = computed(() => new Set(columns.value.filter((column) => column.numeric).map((column) => column.key)));
+
+function columnLabel(column: ProcessColumn): string {
+  return column.label ?? t(column.labelKey);
+}
 
 const rows = ref<ProcessRow[]>([]);
 const truncated = ref(false);
@@ -434,6 +439,7 @@ async function load(options: { silent?: boolean } = {}) {
       if (isCurrent()) fallbackListSql.value = activeDriver.fallbackListSql;
     }
     if (!isCurrent()) return;
+    resultColumns.value = activeDriver.columnsForResult?.(result) ?? activeDriver.columns;
     rows.value = activeDriver.mapRows(result);
     truncated.value = result.truncated === true;
   } catch (error: any) {
@@ -694,6 +700,7 @@ watch(
     cancelTarget.value = null;
     terminateTarget.value = null;
     fallbackListSql.value = null;
+    resultColumns.value = [];
     rows.value = [];
     truncated.value = false;
     ownSessionId.value = null;
@@ -820,7 +827,7 @@ onBeforeUnmount(() => {
             </th>
             <th v-for="column in columns" :key="column.key" class="cursor-pointer select-none whitespace-nowrap border-b px-3 py-2 text-left font-medium hover:bg-accent" @click="toggleSort(column.key)">
               <span class="inline-flex items-center gap-1">
-                {{ t(column.labelKey) }}
+                {{ columnLabel(column) }}
                 <ArrowUp v-if="sortKey === column.key && sortDir === 'asc'" class="h-3 w-3" />
                 <ArrowDown v-else-if="sortKey === column.key && sortDir === 'desc'" class="h-3 w-3" />
               </span>
