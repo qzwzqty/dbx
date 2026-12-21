@@ -1,19 +1,18 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Activity, AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, Ban, Copy, Filter, Loader2, PlugZap, RefreshCcw, Search } from "@lucide/vue";
+import { Activity, AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, Ban, Copy, Loader2, PlugZap, Search } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import DataGridConditionEditor from "@/components/grid/DataGridConditionEditor.vue";
+import SessionQueryBar from "./SessionQueryBar.vue";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useToast } from "@/composables/useToast";
 import type { ConnectionConfig } from "@/types/database";
 import * as api from "@/lib/backend/api";
 import { formatError } from "@/lib/backend/errorUtils";
+import { copyToClipboard } from "@/lib/common/clipboard";
 import { dataGridTypeVisualClass } from "@/lib/dataGrid/dataGridCellTextVisual";
-import { dataGridConditionColumnOptions } from "@/lib/dataGrid/dataGridConditionCompletion";
 import { compactHeaderColumnType, resolveDataGridTypeVisualKind, shortHeaderTypeName } from "@/lib/dataGrid/dataGridColumnType";
 import { executeWithProductionContextGuard, executeWithProductionSqlGuard } from "@/lib/database/productionExecutionGuard";
 import { uuid } from "@/lib/common/utils";
@@ -72,14 +71,7 @@ function displayColumnType(type?: string): string {
   return shortHeaderTypeName(compactHeaderColumnType(type));
 }
 
-const conditionColumns = computed(() =>
-  dataGridConditionColumnOptions(
-    columns.value.filter((column) => !!column.label).map((column) => ({ name: column.label!, dataType: column.type })),
-    effectiveDatabaseType.value,
-  ),
-);
 const identifierQuote = computed(() => connectionStore.connectionIdentifierQuote?.(props.connection.id));
-const conditionHistoryScope = computed(() => ({ connectionId: props.connection.id, database: props.connection.database || "", tableName: "__sessions__" }));
 
 const rows = ref<ProcessRow[]>([]);
 const truncated = ref(false);
@@ -103,6 +95,8 @@ const sortDir = ref<"asc" | "desc">(restoredUiState.sortDir === "asc" ? "asc" : 
 
 const autoRefresh = ref(restoredUiState.autoRefresh ?? false);
 const intervalSeconds = ref(clampInterval(restoredUiState.intervalSeconds ?? DEFAULT_REFRESH_SECONDS));
+const autoRefreshSweepKey = ref(0);
+const lastSessionSql = ref("");
 let timer: ReturnType<typeof setInterval> | undefined;
 
 const cancelTarget = ref<ProcessRow | null>(null);
@@ -456,6 +450,23 @@ function toggleSort(key: string) {
   }
 }
 
+function buildSessionSql(activeDriver: NonNullable<typeof driver.value>, baseSql: string): string {
+  const conditionBase = (appliedWhere.value || appliedOrderBy.value) && activeDriver.conditionListSql ? activeDriver.conditionListSql : baseSql;
+  return buildConditionedProcessListSql(conditionBase, { where: appliedWhere.value, orderBy: appliedOrderBy.value, databaseType: effectiveDatabaseType.value });
+}
+
+async function copySessionSql() {
+  const activeDriver = driver.value;
+  const sql = lastSessionSql.value || (activeDriver ? buildSessionSql(activeDriver, fallbackListSql.value ?? (versionMajor.value === null ? activeDriver.listSql : (activeDriver.listSqlForVersion?.(versionMajor.value) ?? activeDriver.listSql))) : "");
+  if (!sql) return;
+  try {
+    await copyToClipboard(sql);
+    toast(t("processList.copied"), 1500);
+  } catch (error: any) {
+    toast(error?.message || String(error), 3000);
+  }
+}
+
 async function load(options: { silent?: boolean } = {}) {
   const activeDriver = driver.value;
   if (!activeDriver || disposed || actionsLocked.value) return;
@@ -514,18 +525,20 @@ async function load(options: { silent?: boolean } = {}) {
     }
     if (!isCurrent()) return;
     const baseListSql = fallbackListSql.value ?? (versionMajor.value === null ? activeDriver.listSql : (activeDriver.listSqlForVersion?.(versionMajor.value) ?? activeDriver.listSql));
-    const withConditions = (baseSql: string) => {
-      const conditionBase = (appliedWhere.value || appliedOrderBy.value) && activeDriver.conditionListSql ? activeDriver.conditionListSql : baseSql;
-      return buildConditionedProcessListSql(conditionBase, { where: appliedWhere.value, orderBy: appliedOrderBy.value, databaseType: effectiveDatabaseType.value });
-    };
     let result;
     try {
-      result = await executeProcessQuery(connectionId, activeDriver.database ?? "", withConditions(baseListSql), activeDriver.maxRows, activeDriver);
+      const listSql = buildSessionSql(activeDriver, baseListSql);
+      lastSessionSql.value = listSql;
+      result = await executeProcessQuery(connectionId, activeDriver.database ?? "", listSql, activeDriver.maxRows, activeDriver);
     } catch (error) {
       if (fallbackListSql.value || !activeDriver.fallbackListSql || !activeDriver.shouldUseFallbackListSql?.(error)) throw error;
-      result = await executeProcessQuery(connectionId, activeDriver.database ?? "", withConditions(activeDriver.fallbackListSql), activeDriver.maxRows, activeDriver);
+      const fallbackSql = buildSessionSql(activeDriver, activeDriver.fallbackListSql);
+      result = await executeProcessQuery(connectionId, activeDriver.database ?? "", fallbackSql, activeDriver.maxRows, activeDriver);
       // Cache the compatible query so old servers do not fail once per refresh.
-      if (isCurrent()) fallbackListSql.value = activeDriver.fallbackListSql;
+      if (isCurrent()) {
+        fallbackListSql.value = activeDriver.fallbackListSql;
+        lastSessionSql.value = fallbackSql;
+      }
     }
     if (!isCurrent()) return;
     resultColumns.value = activeDriver.columnsForResult?.(result) ?? activeDriver.columns;
@@ -755,16 +768,12 @@ function restartTimer() {
   stopTimer();
   if (!autoRefresh.value) return;
   const seconds = clampInterval(intervalSeconds.value);
+  autoRefreshSweepKey.value++;
   timer = setInterval(() => {
     // Skip polling while the window is hidden to avoid needless server load.
     if (document.hidden) return;
     void load({ silent: true });
   }, seconds * 1000);
-}
-
-function onIntervalInput() {
-  intervalSeconds.value = clampInterval(Number(intervalSeconds.value));
-  if (autoRefresh.value) restartTimer();
 }
 
 watch(autoRefresh, restartTimer);
@@ -872,62 +881,34 @@ onBeforeUnmount(() => {
           <PlugZap v-else class="h-3.5 w-3.5" />
           {{ t("processList.killSession") }}<span v-if="selectedIds.size > 0"> ({{ selectedIds.size }})</span>
         </Button>
-        <label class="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <input v-model="autoRefresh" type="checkbox" class="h-3.5 w-3.5 accent-primary" />
-          {{ t("processList.autoRefresh") }}
-        </label>
-        <div class="flex h-7 items-center gap-1 rounded-md border bg-background px-1.5">
-          <Input v-model.number="intervalSeconds" type="number" min="1" max="3600" class="h-6 w-14 border-0 px-1 text-xs shadow-none focus-visible:ring-0" @change="onIntervalInput" />
-          <span class="pr-1 text-[11px] text-muted-foreground">{{ t("processList.seconds") }}</span>
-        </div>
-        <Button variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" :disabled="refreshing || actionsLocked" @click="load()">
-          <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" />
-          <RefreshCcw v-else class="h-3.5 w-3.5" />
-          {{ t("grid.refresh") }}
-        </Button>
       </div>
     </div>
 
-    <div class="flex min-h-8 shrink-0 items-stretch border-b bg-background">
-      <div class="flex min-w-0 flex-1 items-center gap-1 border-r border-border/80 px-2 py-1">
-        <Filter class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        <DataGridConditionEditor
-          v-model="whereInput"
-          kind="where"
-          :columns="conditionColumns"
-          :identifier-quote="identifierQuote"
-          :database-type="effectiveDatabaseType"
-          :history-scope="conditionHistoryScope"
-          placeholder="WHERE"
-          :history-empty-text="t('grid.conditionHistoryEmpty')"
-          :history-no-matches-text="t('grid.conditionHistoryNoMatches')"
-          :compact="true"
-          :disabled="actionsLocked"
-          :apply="applyWhere"
-          :clear="clearWhere"
-          @update:model-value="whereInput = $event"
-        />
-      </div>
-      <div class="flex min-w-0 flex-1 items-center gap-1 px-2 py-1">
-        <ArrowUpDown class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        <DataGridConditionEditor
-          v-model="orderByInput"
-          kind="orderBy"
-          :columns="conditionColumns"
-          :identifier-quote="identifierQuote"
-          :database-type="effectiveDatabaseType"
-          :history-scope="conditionHistoryScope"
-          placeholder="ORDER BY"
-          :history-empty-text="t('grid.conditionHistoryEmpty')"
-          :history-no-matches-text="t('grid.conditionHistoryNoMatches')"
-          :compact="true"
-          :disabled="actionsLocked"
-          :apply="applyOrderBy"
-          :clear="clearOrderBy"
-          @update:model-value="orderByInput = $event"
-        />
-      </div>
-    </div>
+    <SessionQueryBar
+      :columns="columns"
+      :connection-id="connection.id"
+      :database="connection.database || ''"
+      :database-type="effectiveDatabaseType"
+      :identifier-quote="identifierQuote"
+      :where-input="whereInput"
+      :order-by-input="orderByInput"
+      :disabled="actionsLocked"
+      :refreshing="refreshing"
+      :loading="loading"
+      :auto-refresh="autoRefresh"
+      :interval-seconds="intervalSeconds"
+      :sweep-key="autoRefreshSweepKey"
+      @update:where-input="whereInput = $event"
+      @update:order-by-input="orderByInput = $event"
+      @apply-where="applyWhere"
+      @apply-order-by="applyOrderBy"
+      @clear-where="clearWhere"
+      @clear-order-by="clearOrderBy"
+      @refresh="load()"
+      @update:auto-refresh="autoRefresh = $event"
+      @update:interval-seconds="intervalSeconds = $event"
+      @copy-sql="copySessionSql"
+    />
 
     <div v-if="transactionMode" class="border-b bg-muted/10 px-3 py-2 text-xs text-muted-foreground">{{ t("processList.transactionScope") }}</div>
 
@@ -939,7 +920,7 @@ onBeforeUnmount(() => {
     <div v-if="loadError" class="border-b bg-destructive/10 px-3 py-2 text-xs text-destructive">{{ loadError }}</div>
 
     <div class="min-h-0 flex-1 overflow-auto">
-      <table class="w-full border-collapse text-xs">
+      <table class="w-full border-separate border-spacing-0 text-xs">
         <thead class="sticky top-0 z-10">
           <tr>
             <th v-if="selectionSupported" class="w-8 border-b border-r border-border bg-[rgb(239,239,239)] px-2 py-2 text-center dark:bg-[rgb(32,32,34)]">
@@ -976,11 +957,11 @@ onBeforeUnmount(() => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(row, rowIndex) in filteredRows" :key="driver?.rowKey?.(row) ?? row.id" class="group border-b hover:bg-accent/40" :class="{ 'bg-primary/5': isOwnSession(row) }">
-            <td v-if="selectionSupported" class="border-r border-border/40 px-2 py-1.5 text-center">
+          <tr v-for="(row, rowIndex) in filteredRows" :key="driver?.rowKey?.(row) ?? row.id" class="group hover:bg-accent/40" :class="{ 'bg-primary/5': isOwnSession(row) }">
+            <td v-if="selectionSupported" class="border-b border-r border-border/40 px-2 py-1.5 text-center">
               <input type="checkbox" class="h-3.5 w-3.5 accent-primary" :checked="selectedIds.has(row.id)" :disabled="actionsLocked || refreshing || !canSelectRow(row)" :aria-label="t('processList.selectSession', { id: row.id })" @click="toggleSelection(row.id, $event as MouseEvent)" />
             </td>
-            <td class="border-r border-border/40 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground">
+            <td class="border-b border-r border-border/40 px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground">
               <span class="inline-flex items-center justify-end gap-1">
                 {{ rowIndex + 1 }}
                 <Badge v-if="isOwnSession(row)" variant="outline" class="h-4 rounded px-1 text-[10px]">{{ t("processList.self") }}</Badge>
@@ -989,14 +970,14 @@ onBeforeUnmount(() => {
             <td
               v-for="column in columns"
               :key="column.key"
-              class="max-w-[320px] truncate border-r border-border/30 px-2 py-1.5"
+              class="max-w-[320px] truncate border-b border-r border-border/30 px-2 py-1.5"
               :class="[column.mono ? 'font-mono' : '', column.wide ? 'cursor-pointer hover:text-foreground hover:underline' : 'whitespace-nowrap']"
               :title="column.wide ? (row[column.key] === null || row[column.key] === undefined ? '' : t('processList.previewTitle')) : undefined"
               @click="column.wide ? openPreview(row[column.key]) : undefined"
             >
               {{ row[column.key] === null || row[column.key] === undefined ? "—" : row[column.key] }}
             </td>
-            <td class="sticky right-0 px-3 py-1.5 text-right" :class="isOwnSession(row) ? 'bg-primary/5' : 'bg-background group-hover:bg-accent/40'">
+            <td class="sticky right-0 z-[5] border-b border-border/40 px-3 py-1.5 text-right group-hover:bg-[color-mix(in_srgb,var(--accent)_40%,var(--background))]" :class="isOwnSession(row) ? 'bg-[color-mix(in_srgb,var(--primary)_5%,var(--background))]' : 'bg-background'">
               <span class="inline-flex items-center justify-end gap-1">
                 <Button v-if="driver?.diagnosticEngine" variant="ghost" size="sm" class="h-6 gap-1 px-1.5 text-[11px]" :disabled="actionsLocked || refreshing" @click="showDiagnostics(row)">
                   <Activity class="h-3.5 w-3.5" />
