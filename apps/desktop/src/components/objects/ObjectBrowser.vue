@@ -1025,32 +1025,21 @@ function objectFiltersForCounts(filters: ObjectFilter[]): ObjectFilter[] {
   return [filters[0], objectFilter.value, ...filters.slice(1)];
 }
 
-const STATIC_ORACLE_OBJECT_FILTERS: ObjectFilter[] = ["all", "tables", "views", "procedures", "functions", "triggers", "sequences", "indexes", "packages", "types"];
+const CORE_OBJECT_FILTERS: ObjectFilter[] = ["all", "tables", "views", "procedures", "functions", "triggers", "sequences", "indexes", "packages", "types"];
 
 const objectFilters = computed<ObjectFilter[]>(() => {
-  const staticFilters = STATIC_ORACLE_OBJECT_FILTERS.filter((filter) => filter !== "indexes" || supportsSchemaIndexes.value);
+  const staticFilters = CORE_OBJECT_FILTERS.filter((filter) => filter !== "indexes" || supportsSchemaIndexes.value);
   if (props.connection.db_type === "oceanbase-oracle") return objectFiltersForCounts(staticFilters);
   if (usesServerObjectPaging.value && !snapshotMenuSourceRows.value) return objectFiltersForCounts(staticFilters);
-  return objectFiltersForCounts(
-    (
-      [
-        ["all", filterMenuCounts.value.all],
-        ["tables", filterMenuCounts.value.tables],
-        ["views", filterMenuCounts.value.views],
-        ["materializedViews", filterMenuCounts.value.materializedViews],
-        ["procedures", filterMenuCounts.value.procedures],
-        ["functions", filterMenuCounts.value.functions],
-        ["triggers", filterMenuCounts.value.triggers],
-        ["events", filterMenuCounts.value.events],
-        ["sequences", filterMenuCounts.value.sequences],
-        ["indexes", filterMenuCounts.value.indexes],
-        ["packages", filterMenuCounts.value.packages],
-        ["types", filterMenuCounts.value.types],
-      ] as Array<[ObjectFilter, number]>
-    )
-      .filter(([filter, count]) => filter === "all" || count > 0 || (filter === "triggers" && supportsExactTriggerDiscovery.value) || (filter === "indexes" && supportsSchemaIndexes.value))
-      .map(([filter]) => filter),
-  );
+  const counts = filterMenuCounts.value;
+  const filters: ObjectFilter[] = ["all", "tables", "views"];
+  if (counts.materializedViews > 0) filters.push("materializedViews");
+  filters.push("procedures", "functions", "triggers");
+  if (counts.events > 0) filters.push("events");
+  filters.push("sequences");
+  if (supportsSchemaIndexes.value) filters.push("indexes");
+  filters.push("packages", "types");
+  return objectFiltersForCounts(filters);
 });
 // A category other than 全部 that happens to be empty still needs its strip: that
 // chip row is the only control that can take the user back to 全部. A non-empty
