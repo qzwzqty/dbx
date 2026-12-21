@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import { usesLightweightMysqlBrowser } from "@/lib/database/mysqlBrowserLoading";
-import { createDatabaseCollationOptionsForCharset, parseCreateDatabaseCharsetMetadata, type CreateDatabaseCharsetMetadata } from "@/lib/database/createDatabaseCharsetOptions";
-import { MYSQL_CHARACTER_SETS_SQL, MYSQL_COLLATIONS_SQL, mysqlTableCharsetChangeSql, mysqlTableCharsetFromCollation, mysqlTableCollationBelongsToCharset } from "@/lib/table/mysqlTableCollation";
-import { MYSQL_STORAGE_ENGINES_SQL, mysqlTableEngineChangeSql, parseMysqlTableEngineMetadata, quoteMysqlTableIdentifier, supportsMysqlTableEngine } from "@/lib/table/mysqlTableEngine";
+import { mysqlTableCharsetFromCollation } from "@/lib/table/mysqlTableCollation";
 import { useTableCopyTaskStore } from "@/stores/tableCopyTaskStore";
 import { uuid } from "@/lib/common/utils";
 import { OBJECT_BROWSER_COMPACT_WIDTHS, normalizeObjectBrowserCompactWidth, type ObjectBrowserCompactWidth } from "@/lib/table/objectBrowserCompactWidth";
@@ -633,8 +631,6 @@ const showObjectSizeStats = computed(() => supportsObjectSizeStats.value && show
 const showMysqlTableCharsetColumns = computed(() => effectiveDatabaseType.value === "mysql" && showTableStatistics.value);
 // 存储引擎只在 MySQL 原生连接上既展示又可改；其它方言的统计接口不返回 engine。
 const showMysqlTableEngineColumn = computed(() => effectiveDatabaseType.value === "mysql" && showTableStatistics.value);
-// 表级元数据（引擎、字符集、排序规则）只在原生 MySQL 连接上可改，与后端 DDL 构造器一致。
-const canChangeMysqlTableMetadata = computed(() => showMysqlTableCharsetColumns.value && supportsMysqlTableEngine(props.connection));
 // Only the native MySQL statistics read returns AUTO_INCREMENT (same query and gate as the collation).
 const showMysqlAutoIncrementColumn = computed(() => effectiveDatabaseType.value === "mysql" && showTableStatistics.value);
 const isTiDb = computed(() => {
@@ -6610,186 +6606,7 @@ function normalizeStatisticNumber(value: number | null | undefined): number | nu
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-// ---- MySQL 存储引擎列：下拉选择后执行 ALTER TABLE ... ENGINE ----
-const mysqlEngineOptions = ref<string[]>([]);
-const mysqlEngineOptionsLoading = ref(false);
-const mysqlEngineOptionsError = ref("");
-let mysqlEngineOptionsRequestId = 0;
-/** 只允许同时打开一行引擎菜单，避免虚拟滚动复用行时残留多个弹层。 */
-const mysqlEngineMenuRowId = ref<string | null>(null);
-const mysqlEngineChangeTarget = ref<{ row: ObjectBrowserRow; engine: string } | null>(null);
-const showMysqlEngineChangeConfirm = ref(false);
-const mysqlEngineChangeExecuting = ref(false);
-const mysqlEngineChangeSql = computed(() => {
-  const target = mysqlEngineChangeTarget.value;
-  if (!target) return "";
-  return mysqlTableEngineChangeSql({ database: target.row.schema || props.database, table: target.row.name, engine: target.engine }) ?? "";
-});
-/** 确认弹窗展示带反引号的原始标识符，首尾空格不会被 HTML 折叠。 */
-const mysqlEngineChangeTableLabel = computed(() => (mysqlEngineChangeTarget.value ? quoteMysqlTableIdentifier(mysqlEngineChangeTarget.value.row.name) : ""));
-
-async function loadMysqlEngineOptions(force = false) {
-  if (!canChangeMysqlTableMetadata.value) return;
-  if (!force && (mysqlEngineOptionsLoading.value || mysqlEngineOptions.value.length > 0)) return;
-  const requestId = ++mysqlEngineOptionsRequestId;
-  mysqlEngineOptionsLoading.value = true;
-  mysqlEngineOptionsError.value = "";
-  try {
-    await connectionStore.ensureConnected(props.connection.id);
-    const result = await api.executeQuery(props.connection.id, props.database, MYSQL_STORAGE_ENGINES_SQL, undefined, undefined, { maxRows: 100 });
-    if (requestId !== mysqlEngineOptionsRequestId) return;
-    mysqlEngineOptions.value = parseMysqlTableEngineMetadata(result).engines;
-  } catch (e: any) {
-    if (requestId !== mysqlEngineOptionsRequestId) return;
-    mysqlEngineOptionsError.value = e?.message || String(e);
-  } finally {
-    if (requestId === mysqlEngineOptionsRequestId) mysqlEngineOptionsLoading.value = false;
-  }
-}
-
-function setMysqlEngineMenuOpen(row: ObjectBrowserRow, open: boolean) {
-  mysqlEngineMenuRowId.value = open ? row.id : mysqlEngineMenuRowId.value === row.id ? null : mysqlEngineMenuRowId.value;
-  if (open) void loadMysqlEngineOptions();
-}
-
-function selectMysqlTableEngine(row: ObjectBrowserRow, engine: string) {
-  mysqlEngineMenuRowId.value = null;
-  const next = engine.trim();
-  if (!next || next.toLowerCase() === (row.engine ?? "").trim().toLowerCase()) return;
-  mysqlEngineChangeTarget.value = { row, engine: next };
-  showMysqlEngineChangeConfirm.value = true;
-}
-
-async function confirmMysqlTableEngineChange() {
-  const target = mysqlEngineChangeTarget.value;
-  if (!target || mysqlEngineChangeExecuting.value) return;
-  const sql = mysqlTableEngineChangeSql({ database: target.row.schema || props.database, table: target.row.name, engine: target.engine });
-  if (!sql) {
-    toast(t("objects.engineChangeInvalid"), 5000);
-    return;
-  }
-  const schema = target.row.schema || selectedSchema.value;
-  mysqlEngineChangeExecuting.value = true;
-  try {
-    const executed = await executeObjectBrowserSqlWithProductionGuard(sql, () => api.executeQuery(props.connection.id, props.database, sql, schema));
-    if (!executed) return;
-    toast(t("objects.engineChangeSuccess", { name: target.row.name, engine: target.engine }));
-    showMysqlEngineChangeConfirm.value = false;
-    mysqlEngineChangeTarget.value = null;
-    await reload({ preserveExistingRows: true });
-    await connectionStore.refreshObjectListTreeNode(props.connection.id, props.database, schema);
-  } catch (e: any) {
-    toast(t("objects.engineChangeFailed", { message: e?.message || String(e) }), 5000);
-  } finally {
-    mysqlEngineChangeExecuting.value = false;
-  }
-}
-
-// ---- MySQL 字符集 / 排序规则列：下拉选择后执行 ALTER TABLE ... DEFAULT CHARACTER SET ----
-/** `SHOW CHARACTER SET` + `SHOW COLLATION` 的结果，两个下拉共用一次读取。 */
-const mysqlCharsetMetadata = ref<CreateDatabaseCharsetMetadata | undefined>();
-const mysqlCharsetMetadataLoading = ref(false);
-const mysqlCharsetMetadataError = ref("");
-let mysqlCharsetMetadataRequestId = 0;
-/** 同一时刻只允许打开一个字符集/排序规则弹层，避免虚拟滚动复用行时残留多个浮层。 */
-const mysqlCharsetMenuTarget = ref<{ rowId: string; kind: "charset" | "collation" } | null>(null);
-const mysqlTableCharsetOptions = computed<string[]>(() => mysqlCharsetMetadata.value?.charsets ?? []);
-const mysqlCharsetChangeTarget = ref<{ row: ObjectBrowserRow; charset: string; collation: string } | null>(null);
-const showMysqlCharsetChangeConfirm = ref(false);
-const mysqlCharsetChangeExecuting = ref(false);
-const mysqlCharsetChangeSql = computed(() => {
-  const target = mysqlCharsetChangeTarget.value;
-  if (!target) return "";
-  return mysqlTableCharsetChangeSql({ database: target.row.schema || props.database, table: target.row.name, charset: target.charset, collation: target.collation }) ?? "";
-});
-const mysqlCharsetChangeTableLabel = computed(() => (mysqlCharsetChangeTarget.value ? quoteMysqlTableIdentifier(mysqlCharsetChangeTarget.value.row.name) : ""));
-
-function mysqlCollationOptionsForCharset(charset: string): string[] {
-  const metadata = mysqlCharsetMetadata.value;
-  if (!metadata) return [];
-  // 统计信息里没有表排序规则时（例如权限不足），退回全量列表，选中后由排序规则反推字符集。
-  if (!charset.trim()) return Array.from(new Set(Object.values(metadata.collationsByCharset).flat()));
-  return createDatabaseCollationOptionsForCharset(charset, metadata.collationsByCharset);
-}
-
-async function loadMysqlCharsetMetadata(force = false) {
-  if (!canChangeMysqlTableMetadata.value) return;
-  if (!force && (mysqlCharsetMetadataLoading.value || mysqlCharsetMetadata.value)) return;
-  const requestId = ++mysqlCharsetMetadataRequestId;
-  mysqlCharsetMetadataLoading.value = true;
-  mysqlCharsetMetadataError.value = "";
-  try {
-    await connectionStore.ensureConnected(props.connection.id);
-    const [charsetResult, collationResult] = await Promise.all([
-      api.executeQuery(props.connection.id, props.database, MYSQL_CHARACTER_SETS_SQL, undefined, undefined, { maxRows: 1000 }),
-      api.executeQuery(props.connection.id, props.database, MYSQL_COLLATIONS_SQL, undefined, undefined, { maxRows: 10000 }),
-    ]);
-    if (requestId !== mysqlCharsetMetadataRequestId) return;
-    mysqlCharsetMetadata.value = parseCreateDatabaseCharsetMetadata(charsetResult, collationResult);
-  } catch (e: any) {
-    if (requestId !== mysqlCharsetMetadataRequestId) return;
-    mysqlCharsetMetadataError.value = e?.message || String(e);
-  } finally {
-    if (requestId === mysqlCharsetMetadataRequestId) mysqlCharsetMetadataLoading.value = false;
-  }
-}
-
-function setMysqlCharsetMenuOpen(row: ObjectBrowserRow, kind: "charset" | "collation", open: boolean) {
-  const current = mysqlCharsetMenuTarget.value;
-  mysqlCharsetMenuTarget.value = open ? { rowId: row.id, kind } : current?.rowId === row.id && current?.kind === kind ? null : current;
-  if (open) void loadMysqlCharsetMetadata();
-}
-
-/** 换字符集时保留仍然合法的排序规则，否则退回该字符集的默认排序规则（服务端返回的首项）。 */
-function mysqlCollationForCharset(row: ObjectBrowserRow, charset: string): string {
-  const current = (row.collation ?? "").trim();
-  if (current && mysqlTableCollationBelongsToCharset(current, charset)) return current;
-  return mysqlCollationOptionsForCharset(charset)[0] ?? "";
-}
-
-function selectMysqlTableCharset(row: ObjectBrowserRow, charset: string) {
-  mysqlCharsetMenuTarget.value = null;
-  const next = charset.trim();
-  if (!next) return;
-  const collation = mysqlCollationForCharset(row, next);
-  if (next.toLowerCase() === (row.characterSet ?? "").trim().toLowerCase() && collation.toLowerCase() === (row.collation ?? "").trim().toLowerCase()) return;
-  mysqlCharsetChangeTarget.value = { row, charset: next, collation };
-  showMysqlCharsetChangeConfirm.value = true;
-}
-
-function selectMysqlTableCollation(row: ObjectBrowserRow, collation: string) {
-  mysqlCharsetMenuTarget.value = null;
-  const next = collation.trim();
-  if (!next || next.toLowerCase() === (row.collation ?? "").trim().toLowerCase()) return;
-  const charset = (row.characterSet ?? "").trim() || mysqlTableCharsetFromCollation(next);
-  mysqlCharsetChangeTarget.value = { row, charset, collation: next };
-  showMysqlCharsetChangeConfirm.value = true;
-}
-
-async function confirmMysqlTableCharsetChange() {
-  const target = mysqlCharsetChangeTarget.value;
-  if (!target || mysqlCharsetChangeExecuting.value) return;
-  const sql = mysqlTableCharsetChangeSql({ database: target.row.schema || props.database, table: target.row.name, charset: target.charset, collation: target.collation });
-  if (!sql) {
-    toast(t("objects.charsetChangeInvalid"), 5000);
-    return;
-  }
-  const schema = target.row.schema || selectedSchema.value;
-  mysqlCharsetChangeExecuting.value = true;
-  try {
-    const executed = await executeObjectBrowserSqlWithProductionGuard(sql, () => api.executeQuery(props.connection.id, props.database, sql, schema));
-    if (!executed) return;
-    toast(t("objects.charsetChangeSuccess", { name: target.row.name, charset: target.charset, collation: target.collation }));
-    showMysqlCharsetChangeConfirm.value = false;
-    mysqlCharsetChangeTarget.value = null;
-    await reload({ preserveExistingRows: true });
-    await connectionStore.refreshObjectListTreeNode(props.connection.id, props.database, schema);
-  } catch (e: any) {
-    toast(t("objects.charsetChangeFailed", { message: e?.message || String(e) }), 5000);
-  } finally {
-    mysqlCharsetChangeExecuting.value = false;
-  }
-}
+// ---- MySQL 存储引擎列：只读展示（对象浏览器保持纯查询界面） ----
 
 async function reload(options?: { allowCachedObjects?: boolean; contextEpoch?: number; preserveExistingRows?: boolean }) {
   const contextEpoch = options?.contextEpoch ?? schemaListLoadGuard.invalidate();
@@ -7984,102 +7801,17 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
                       </span>
                     </div>
                     <div v-if="columnKey === 'engine'" class="min-w-0">
-                      <Popover v-if="canChangeMysqlTableMetadata && item.type === 'TABLE'" :open="mysqlEngineMenuRowId === item.id" @update:open="setMysqlEngineMenuOpen(item, $event)">
-                        <PopoverTrigger as-child>
-                          <button type="button" class="flex h-6 w-full min-w-0 items-center gap-1 truncate rounded px-1 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground" :title="t('objects.engineChangeTitle')" data-object-engine-trigger @click.stop>
-                            <span class="truncate">{{ item.engine || "—" }}</span>
-                            <ChevronDown class="h-3 w-3 shrink-0 opacity-60" />
-                          </button>
-                        </PopoverTrigger>
-                        <PopoverContent align="start" class="w-56 p-1" @click.stop>
-                          <div class="px-2 py-1.5 text-xs font-medium text-foreground">{{ t("objects.engineChangeTitle") }}</div>
-                          <div v-if="mysqlEngineOptionsLoading" class="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
-                            <Loader2 class="h-3.5 w-3.5 animate-spin" />
-                            {{ t("common.loading") }}
-                          </div>
-                          <div v-else-if="mysqlEngineOptionsError" class="space-y-2 px-2 py-2 text-xs text-destructive">
-                            <p class="whitespace-normal leading-4">{{ t("objects.engineLoadFailed", { message: mysqlEngineOptionsError }) }}</p>
-                            <Button variant="outline" size="sm" class="h-7 w-full text-xs" @click="loadMysqlEngineOptions(true)">{{ t("objects.engineLoadRetry") }}</Button>
-                          </div>
-                          <div v-else class="max-h-64 overflow-auto">
-                            <button v-for="engine in mysqlEngineOptions" :key="engine" type="button" class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent" :data-object-engine-option="engine" @click="selectMysqlTableEngine(item, engine)">
-                              <Check v-if="(item.engine || '').toLowerCase() === engine.toLowerCase()" class="h-3.5 w-3.5 shrink-0 text-primary" />
-                              <span v-else class="h-3.5 w-3.5 shrink-0" />
-                              <span class="truncate">{{ engine }}</span>
-                            </button>
-                          </div>
-                        </PopoverContent>
-                      </Popover>
-                      <div v-else class="truncate text-xs text-muted-foreground" :title="item.engine || ''">
+                      <div class="truncate text-xs text-muted-foreground" :title="item.engine || ''">
                         {{ item.engine || "" }}
                       </div>
                     </div>
                     <div v-if="columnKey === 'characterSet'" class="min-w-0">
-                      <Popover v-if="canChangeMysqlTableMetadata && item.type === 'TABLE'" :open="mysqlCharsetMenuTarget?.rowId === item.id && mysqlCharsetMenuTarget?.kind === 'charset'" @update:open="setMysqlCharsetMenuOpen(item, 'charset', $event)">
-                        <PopoverTrigger as-child>
-                          <button type="button" class="flex h-6 w-full min-w-0 items-center gap-1 truncate rounded px-1 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground" :title="t('objects.charsetChangeTitle')" data-object-charset-trigger @click.stop>
-                            <span class="truncate">{{ item.characterSet || "—" }}</span>
-                            <ChevronDown class="h-3 w-3 shrink-0 opacity-60" />
-                          </button>
-                        </PopoverTrigger>
-                        <PopoverContent align="start" class="w-64 p-1" @click.stop>
-                          <div class="px-2 py-1.5 text-xs font-medium text-foreground">{{ t("objects.charsetChangeTitle") }}</div>
-                          <div v-if="mysqlCharsetMetadataLoading" class="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
-                            <Loader2 class="h-3.5 w-3.5 animate-spin" />
-                            {{ t("common.loading") }}
-                          </div>
-                          <div v-else-if="mysqlCharsetMetadataError" class="space-y-2 px-2 py-2 text-xs text-destructive">
-                            <p class="whitespace-normal leading-4">{{ t("objects.charsetLoadFailed", { message: mysqlCharsetMetadataError }) }}</p>
-                            <Button variant="outline" size="sm" class="h-7 w-full text-xs" @click="loadMysqlCharsetMetadata(true)">{{ t("objects.engineLoadRetry") }}</Button>
-                          </div>
-                          <div v-else class="max-h-64 overflow-auto">
-                            <button v-for="charset in mysqlTableCharsetOptions" :key="charset" type="button" class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent" :data-object-charset-option="charset" @click="selectMysqlTableCharset(item, charset)">
-                              <Check v-if="(item.characterSet || '').toLowerCase() === charset.toLowerCase()" class="h-3.5 w-3.5 shrink-0 text-primary" />
-                              <span v-else class="h-3.5 w-3.5 shrink-0" />
-                              <span class="truncate">{{ charset }}</span>
-                            </button>
-                          </div>
-                        </PopoverContent>
-                      </Popover>
-                      <div v-else class="truncate text-xs text-muted-foreground" :title="item.characterSet || ''">
+                      <div class="truncate text-xs text-muted-foreground" :title="item.characterSet || ''">
                         {{ item.characterSet || "" }}
                       </div>
                     </div>
                     <div v-if="columnKey === 'collation'" class="min-w-0">
-                      <Popover v-if="canChangeMysqlTableMetadata && item.type === 'TABLE'" :open="mysqlCharsetMenuTarget?.rowId === item.id && mysqlCharsetMenuTarget?.kind === 'collation'" @update:open="setMysqlCharsetMenuOpen(item, 'collation', $event)">
-                        <PopoverTrigger as-child>
-                          <button type="button" class="flex h-6 w-full min-w-0 items-center gap-1 truncate rounded px-1 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground" :title="t('objects.collationChangeTitle')" data-object-collation-trigger @click.stop>
-                            <span class="truncate">{{ item.collation || "—" }}</span>
-                            <ChevronDown class="h-3 w-3 shrink-0 opacity-60" />
-                          </button>
-                        </PopoverTrigger>
-                        <PopoverContent align="start" class="w-64 p-1" @click.stop>
-                          <div class="px-2 py-1.5 text-xs font-medium text-foreground">{{ t("objects.collationChangeTitle") }}</div>
-                          <div v-if="mysqlCharsetMetadataLoading" class="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
-                            <Loader2 class="h-3.5 w-3.5 animate-spin" />
-                            {{ t("common.loading") }}
-                          </div>
-                          <div v-else-if="mysqlCharsetMetadataError" class="space-y-2 px-2 py-2 text-xs text-destructive">
-                            <p class="whitespace-normal leading-4">{{ t("objects.charsetLoadFailed", { message: mysqlCharsetMetadataError }) }}</p>
-                            <Button variant="outline" size="sm" class="h-7 w-full text-xs" @click="loadMysqlCharsetMetadata(true)">{{ t("objects.engineLoadRetry") }}</Button>
-                          </div>
-                          <div v-else class="max-h-64 overflow-auto">
-                            <button
-                              v-for="collation in mysqlCollationOptionsForCharset(item.characterSet || '')"
-                              :key="collation"
-                              type="button"
-                              class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
-                              :data-object-collation-option="collation"
-                              @click="selectMysqlTableCollation(item, collation)"
-                            >
-                              <Check v-if="(item.collation || '').toLowerCase() === collation.toLowerCase()" class="h-3.5 w-3.5 shrink-0 text-primary" />
-                              <span v-else class="h-3.5 w-3.5 shrink-0" />
-                              <span class="truncate">{{ collation }}</span>
-                            </button>
-                          </div>
-                        </PopoverContent>
-                      </Popover>
-                      <div v-else class="truncate text-xs text-muted-foreground" :title="item.collation || ''">
+                      <div class="truncate text-xs text-muted-foreground" :title="item.collation || ''">
                         {{ item.collation || "" }}
                       </div>
                     </div>
@@ -8854,26 +8586,6 @@ function getObjectBrowserMenuItems(item: ObjectBrowserRow): ContextMenuItem[] {
       </label>
     </template>
   </DangerConfirmDialog>
-
-  <DangerConfirmDialog
-    v-model:open="showMysqlEngineChangeConfirm"
-    :title="t('objects.engineChangeTitle')"
-    :message="t('objects.engineChangeMessage', { name: mysqlEngineChangeTableLabel, from: mysqlEngineChangeTarget?.row.engine || '—', to: mysqlEngineChangeTarget?.engine ?? '' })"
-    :sql="mysqlEngineChangeSql"
-    :loading="mysqlEngineChangeExecuting"
-    :confirm-label="t('objects.engineChangeConfirm')"
-    @confirm="confirmMysqlTableEngineChange"
-  />
-
-  <DangerConfirmDialog
-    v-model:open="showMysqlCharsetChangeConfirm"
-    :title="t('objects.charsetChangeTitle')"
-    :message="t('objects.charsetChangeMessage', { name: mysqlCharsetChangeTableLabel, charset: mysqlCharsetChangeTarget?.charset ?? '', collation: mysqlCharsetChangeTarget?.collation || '—' })"
-    :sql="mysqlCharsetChangeSql"
-    :loading="mysqlCharsetChangeExecuting"
-    :confirm-label="t('objects.charsetChangeConfirm')"
-    @confirm="confirmMysqlTableCharsetChange"
-  />
 
   <DangerConfirmDialog v-model:open="showEmptyConfirm" :title="t('contextMenu.confirmEmptyTableTitle')" :message="t('contextMenu.confirmEmptyTableMessage', { name: emptyTarget?.name ?? '' })" :sql="emptyPreviewSql" :confirm-label="t('contextMenu.emptyTable')" @confirm="confirmEmptyTable" />
 
