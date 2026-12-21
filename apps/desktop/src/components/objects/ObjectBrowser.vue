@@ -989,7 +989,8 @@ const objectCounts = computed(() => countObjectBrowserRowsByFilter(nameFilteredR
 const objectSearchSummary = computed(() => summarizeObjectBrowserSearch(nameFilteredRows.value, search.value));
 // Oracle triggers/indexes use server paging, whose rows only cover the active
 // type. Keep the full non-index list from the last full read so the type menu
-// stays complete (with counts) while a paged type is selected.
+// stays complete (with counts) while a paged type is selected and across the
+// reload that follows when switching to a client-filtered type.
 const fullObjectRowsSnapshot = shallowRef<{ scopeKey: string; rows: ObjectBrowserRow[] } | null>(null);
 let fullObjectRowsSnapshotToken = 0;
 let fullObjectRowsSnapshotLoading = false;
@@ -1008,8 +1009,8 @@ const snapshotMenuSourceRows = computed(() => {
   const snapshotRows = fullObjectRowsSnapshotForCurrentScope.value;
   return snapshotRows ? snapshotRows.filter((row) => matchesTableNameFilter(row.name, objectNameFilters.value[row.type])) : null;
 });
-const filterMenuSearchSummary = computed(() => (usesServerObjectPaging.value && snapshotMenuSourceRows.value ? summarizeObjectBrowserSearch(snapshotMenuSourceRows.value, search.value) : objectSearchSummary.value));
-const filterMenuCounts = computed(() => (usesServerObjectPaging.value && snapshotMenuSourceRows.value ? countObjectBrowserRowsByFilter(snapshotMenuSourceRows.value) : objectCounts.value));
+const filterMenuSearchSummary = computed(() => (snapshotMenuSourceRows.value ? summarizeObjectBrowserSearch(snapshotMenuSourceRows.value, search.value) : objectSearchSummary.value));
+const filterMenuCounts = computed(() => (snapshotMenuSourceRows.value ? countObjectBrowserRowsByFilter(snapshotMenuSourceRows.value) : objectCounts.value));
 const canOpenStructureEditor = computed(() => supportsTableStructureEditing(tableStructureDatabaseType.value));
 const canCreateSchemaIndex = computed(() => supportsSchemaIndexes.value && !connectionIsEffectivelyReadOnly(props.connection));
 const canOpenDiagram = computed(() => !!props.database && supportsSchemaDiagram(effectiveDatabaseType.value));
