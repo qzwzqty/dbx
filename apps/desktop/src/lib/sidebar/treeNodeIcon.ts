@@ -90,7 +90,7 @@ export function getTreeNodeIconInfo(node: TreeNode): TreeNodeIconInfo | null {
     case "object-browser":
       return { icon: TableProperties, colorClass: "text-primary" };
     case "sessions":
-      return { icon: Activity, colorClass: "text-primary" };
+      return { icon: Activity, colorClass: "text-blue-500" };
     case "user-admin":
       return { icon: UsersRound, colorClass: "text-primary" };
     case "xugu-user-admin":
