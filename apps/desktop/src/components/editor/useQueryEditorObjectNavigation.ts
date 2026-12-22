@@ -45,7 +45,7 @@ interface QueryEditorObjectNavigationOptions {
 
 export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigationOptions) {
   const { props, view, editorRef, settingsStore, connectionStore, metadata: completionMetadata, runtime: codeMirrorRuntime, dismissHoverTooltip, startEditorSelectionDrag, endNativeSelectionDrag, emit } = options;
-  const { getEditorSemanticModel, mergeCompletionTables, usesLocalOnlyCompletionMetadata, usesOracleSessionCompletionColumns, completionCacheKey, cachedColumnsByTable, completionMetadataTarget, listCompletionColumnsForEditor } = completionMetadata;
+  const { getEditorSemanticModel, mergeCompletionTables, usesLocalOnlyCompletionMetadata, usesOracleSessionCompletionColumns, completionCacheKey, completionMetadataTarget, listCompletionColumnsForEditor } = completionMetadata;
   const SEMANTIC_SQL_COMPLETION_ENABLED = options.semanticCompletionEnabled;
   const MAX_COMPLETION_TABLES = options.maxCompletionTables;
   const tableNavigationHoverClass = "query-editor--table-navigation-hover";
@@ -166,7 +166,9 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
     // Object navigation owns this press and may set the selection before mouseup.
     endNativeSelectionDrag();
     event.preventDefault();
+    const generation = completionMetadata.generation;
     setTimeout(async () => {
+      if (generation !== completionMetadata.generation) return;
       const pendingSequence = beginObjectNavigationPending(event);
       try {
         // A click on the qualifier jumps to its declaration. A click on the
@@ -419,11 +421,13 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
               try {
                 // Prefer package.member under session schema (Oracle common: PKG.MEMBER()).
                 const packageObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, props.schema, qualifierName, false, props.schema, ["routine"]);
+                if (generation !== completionMetadata.generation) return true;
                 matchedObject = matchSqlObject(identifier, packageObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
 
                 // Then schema.routine with qualifier as owner.
                 const schemaObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, qualifierName, undefined, false, props.schema, ["routine"]);
+                if (generation !== completionMetadata.generation) return true;
                 matchedObject = matchSqlObject(identifier, schemaObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
               } catch (error) {
@@ -443,6 +447,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
             if (!usesLocalOnlyCompletionMetadata()) {
               try {
                 const scopedObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, schemaName, parentName, false, props.schema, ["routine"]);
+                if (generation !== completionMetadata.generation) return true;
                 matchedObject = matchSqlObject(identifier, scopedObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
               } catch (error) {
@@ -466,16 +471,19 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
             try {
               if (!tableLookup.preferGlobalFirst) {
                 const scopedObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, unqualifiedObjectSchema, objectParentHint, false, props.schema, ["routine"]);
+                if (generation !== completionMetadata.generation) return true;
                 matchedObject = matchNavigationObject(scopedObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
 
                 if (tableLookup.allowGlobalFallback) {
                   const globalObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, undefined, objectParentHint, true, props.schema, ["routine"]);
+                  if (generation !== completionMetadata.generation) return true;
                   matchedObject = matchNavigationObject(globalObjects);
                   if (matchedObject && openMatchedObject(matchedObject)) return true;
                 }
               } else {
                 const globalObjects = await connectionStore.listCompletionObjects(props.connectionId!, props.database!, objectNameFilter, 20, undefined, objectParentHint, true, props.schema, ["routine"]);
+                if (generation !== completionMetadata.generation) return true;
                 matchedObject = matchNavigationObject(globalObjects);
                 if (matchedObject && openMatchedObject(matchedObject)) return true;
               }
@@ -490,6 +498,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           if (usesLocalOnlyCompletionMetadata()) return false;
           try {
             const scopedTables = await connectionStore.listCompletionTables(props.connectionId!, tableLookup.database, tableLookupFilter, limit, tableLookupSchema, tableLookup.preferGlobalFirst, props.schema, props.catalog);
+            if (generation !== completionMetadata.generation) return true;
             completionMetadata.cachedTables = mergeCompletionTables(scopedTables, completionMetadata.cachedTables);
             matchedTable = matchNavigationTable(scopedTables);
             if (matchedTable) {
@@ -498,6 +507,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
             }
             if (tableLookup.allowGlobalFallback && !tableLookup.preferGlobalFirst) {
               const globalTables = await connectionStore.listCompletionTables(props.connectionId!, tableLookup.database, tableLookupFilter, limit, undefined, true, props.schema, props.catalog);
+              if (generation !== completionMetadata.generation) return true;
               completionMetadata.cachedTables = mergeCompletionTables(completionMetadata.cachedTables, globalTables);
               matchedTable = matchNavigationTable(globalTables);
               if (matchedTable) {
@@ -588,7 +598,7 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
         // Enrich referenced tables with schema from cachedTables
         referencedTables = referencedTables.map((rt) => {
           if (usesOracleSessionCompletionColumns(rt.schema)) return rt;
-          const cached = completionMetadata.cachedTables.find((ct) => ct.name.toLowerCase() === rt.name.toLowerCase() && (!rt.schema || !ct.schema || ct.schema.toLowerCase() === rt.schema.toLowerCase()));
+          const cached = completionMetadata.cachedTables.find((ct) => (ct.database == null || ct.database === (rt.database ?? props.database)) && ct.name.toLowerCase() === rt.name.toLowerCase() && (!rt.schema || !ct.schema || ct.schema.toLowerCase() === rt.schema.toLowerCase()));
           if (!cached) return rt;
           return {
             ...rt,
@@ -662,13 +672,14 @@ export function useQueryEditorObjectNavigation(options: QueryEditorObjectNavigat
           const cacheKey = completionCacheKey(refTable);
 
           // Use persistent column cache; fetch only if missing
-          let cols = cachedColumnsByTable.get(cacheKey);
+          let cols = completionMetadata.cachedColumnsByTable.get(cacheKey);
           if (!cols) {
             try {
               const target = completionMetadataTarget(refTable);
               if (!target) continue;
               cols = await listCompletionColumnsForEditor(props.connectionId!, target.database, refTable.name, target.schema, target.catalog, refTable);
-              cachedColumnsByTable.set(cacheKey, cols);
+              if (generation !== completionMetadata.generation) return;
+              if (cols.length) completionMetadata.cachedColumnsByTable.set(cacheKey, cols);
             } catch {
               continue;
             }
