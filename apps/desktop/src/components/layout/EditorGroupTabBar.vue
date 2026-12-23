@@ -950,11 +950,6 @@ function tabTitleText(tab: QueryTab) {
   return joinTabTitleParts({ base: tabTitleBase(tab), suffix: tabTitleSuffixText(tab) });
 }
 
-/** Object-source tabs end in ` (DDL)`, which the label keeps when it elides. */
-function isObjectSourceTabEntry(tab: QueryTab) {
-  return !!tab.objectSource || !!tab.sourceLoad?.request;
-}
-
 function tabConnectionLabel(tab: QueryTab) {
   // 连接已删除但页签被保留时，回退到原连接名，避免显示成裸 uuid。
   return formatConnectionDisplayName(connectionStore.getConfig(tab.connectionId), tab.detachedConnectionName || tab.connectionId);
@@ -3059,7 +3054,7 @@ watch([() => props.specialPageTabs?.settingsActive, () => props.specialPageTabs?
                             <span v-else-if="!isTabBarCollapsed" class="inline-flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden text-foreground">
                               <span v-if="isDirtyTab(entry.tab)" aria-hidden="true" class="dirty-tab-marker">*</span>
                               <span class="flex min-w-0 flex-1 items-center overflow-hidden">
-                                <TabTitleText class="min-w-0" :style="tabTitleStyle(entry.tab)" :text="tabTitleBase(entry.tab)" :keep-tail="isObjectSourceTabEntry(entry.tab)" data-tab-title-base />
+                                <TabTitleText class="min-w-0" :style="tabTitleStyle(entry.tab)" :text="tabTitleBase(entry.tab)" data-tab-title-base />
                                 <span v-if="tabTitleSuffixText(entry.tab)" class="tab-title-suffix max-w-full shrink-0 overflow-hidden pl-1 text-ellipsis whitespace-nowrap" :style="tabTitleStyle(entry.tab)" data-tab-title-suffix>{{ tabTitleSuffixText(entry.tab) }}</span>
                               </span>
                             </span>

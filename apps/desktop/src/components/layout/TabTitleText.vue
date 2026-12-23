@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { middleEllipsisKeepingTail, middleEllipsisToWidth } from "@/lib/tabs/middleEllipsisToWidth";
+import { middleEllipsisToWidth } from "@/lib/tabs/middleEllipsisToWidth";
 
 /**
  * A tab label that shortens its *middle* only when it genuinely does not fit,
@@ -18,8 +18,6 @@ import { middleEllipsisKeepingTail, middleEllipsisToWidth } from "@/lib/tabs/mid
  */
 const props = defineProps<{
   text: string;
-  /** Keep the trailing ` (DDL)` marker of an object-source tab intact. */
-  keepTail?: boolean;
 }>();
 
 /** Absorbs fractional-pixel rounding: a label as wide as its box is a fit. */
@@ -46,7 +44,7 @@ function update() {
     return;
   }
   const budget = available + FIT_TOLERANCE_PX;
-  display.value = props.keepTail ? middleEllipsisKeepingTail(props.text, budget, measure) : middleEllipsisToWidth(props.text, budget, measure);
+  display.value = middleEllipsisToWidth(props.text, budget, measure);
   // The probe is a measuring stick, not content.
   if (probe.value) probe.value.textContent = "";
 }
@@ -60,7 +58,7 @@ function scheduleUpdate() {
   frame = typeof requestAnimationFrame === "function" ? requestAnimationFrame(run) : window.setTimeout(run, 0);
 }
 
-watch([() => props.text, () => props.keepTail], () => scheduleUpdate(), { flush: "post" });
+watch(() => props.text, () => scheduleUpdate(), { flush: "post" });
 
 onMounted(() => {
   if (typeof ResizeObserver !== "undefined" && host.value) {

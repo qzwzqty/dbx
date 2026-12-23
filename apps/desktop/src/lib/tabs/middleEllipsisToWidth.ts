@@ -29,19 +29,3 @@ export function middleEllipsisToWidth(text: string, maxWidth: number, measure: (
   }
   return best;
 }
-
-/** The trailing marker object-source tabs carry; it is never ellipsized away. */
-export const OBJECT_SOURCE_TAB_TITLE_TAIL = " (DDL)";
-
-/**
- * Middle-ellipsizes the object name while keeping the ` (DDL)` marker intact,
- * so a narrow tab still says what kind of tab it is.
- */
-export function middleEllipsisKeepingTail(text: string, maxWidth: number, measure: (candidate: string) => number): string {
-  if (!text.endsWith(OBJECT_SOURCE_TAB_TITLE_TAIL)) return middleEllipsisToWidth(text, maxWidth, measure);
-  const name = text.slice(0, -OBJECT_SOURCE_TAB_TITLE_TAIL.length);
-  const tail = OBJECT_SOURCE_TAB_TITLE_TAIL;
-  const budget = maxWidth - measure(tail);
-  if (budget <= 0) return middleEllipsisToWidth(text, maxWidth, measure);
-  return `${middleEllipsisToWidth(name, budget, measure)}${tail}`;
-}

@@ -166,11 +166,11 @@ export function joinTabTitleParts(parts: TabTitleParts): string {
 /**
  * Display titles for a whole tab list.
  *
- * Tabs whose plain title collides (most obviously several query tabs on the
- * same connection and database, which all render `connection@database`) get a
- * 1-based numeric suffix so the strip stays readable. The first tab keeps no
- * suffix when its title is unique, so single-tab windows look exactly as
- * before. A tab with a user-chosen `titleSuffix` shows that instead of a number.
+ * Every tab whose plain title does not already name its connection carries the
+ * connection marker `[connection]` as its suffix, the way DataGrip labels a
+ * table editor tab. Tabs whose plain title still collides (same object and
+ * connection) get a 1-based numeric suffix so the strip stays readable. A tab
+ * with a user-chosen `titleSuffix` shows that instead of a number.
  *
  * 编号不在这里计算，而是由 `syncTabTitleNumbers` 一次性写进标签（见该函数）：渲染
  * 函数只看标签上已有的编号，这样关闭一个重名标签不会让后面的标签被重新编号
@@ -203,6 +203,23 @@ function customTitleSuffix(tab: QueryTab): string | undefined {
 }
 
 /**
+ * DataGrip-style connection marker shown on the tab: `[connection]`, so tabs
+ * for the same object on different connections stay distinguishable. Tabs whose
+ * base title already contains the connection label (e.g. query tabs showing
+ * `connection@database`) omit it to avoid repeating the name.
+ */
+function connectionTitleSuffix(tab: QueryTab, title: string): string {
+  if (isPreviewTab(tab) || !tab.connectionId) return "";
+  const name = connectionDisplayName(tab.connectionId);
+  if (!name || title.includes(name)) return "";
+  return `[${name}]`;
+}
+
+function tabTitleGroupKey(tab: QueryTab, title: string): string {
+  return `${title}\u0000${connectionTitleSuffix(tab, title)}`;
+}
+
+/**
  * 在「对象名 + 连接名」策略下，挑出真正可以用连接名当后缀的标签。
  *
  * `syncTabTitleNumbers` 已经把「参与重名分组」记录在 `titleNumber` 上，这里只决定
@@ -220,7 +237,7 @@ function connectionNameSuffixTabIds(tabs: QueryTab[], t: Translate): Set<string>
   const groups = new Map<string, { tab: QueryTab; base: string }[]>();
   for (const tab of tabs) {
     const base = tabDisplayTitle(tab, t);
-    const key = `${tab.mode || "query"}\u0000${base}`;
+    const key = `${tab.mode || "query"}\u0000${tabTitleGroupKey(tab, base)}`;
     const group = groups.get(key);
     if (group) group.push({ tab, base });
     else groups.set(key, [{ tab, base }]);
@@ -237,14 +254,25 @@ function connectionNameSuffixTabIds(tabs: QueryTab[], t: Translate): Set<string>
   return ids;
 }
 
-/** The suffix a tab currently shows: its custom one, else the automatic disambiguator. */
+/** The suffix a tab currently shows: its custom one or the automatic disambiguator, then the connection marker. */
 function tabTitleSuffix(tab: QueryTab, title: string, mode: DuplicateTabTitleMode, useConnectionName = false): string {
+  const parts: string[] = [];
   const custom = customTitleSuffix(tab);
-  if (custom) return custom;
-  if (mode === "none") return "";
-  const number = tabTitleNumber(tab, title);
-  if (number === undefined) return "";
-  return useConnectionName ? connectionDisplayName(tab.connectionId) : String(number);
+  if (custom) {
+    parts.push(custom);
+  } else if (mode !== "none") {
+    const number = tabTitleNumber(tab, title);
+    if (number !== undefined) {
+      if (useConnectionName) {
+        if (!connectionTitleSuffix(tab, title)) parts.push(`[${connectionDisplayName(tab.connectionId)}]`);
+      } else {
+        parts.push(String(number));
+      }
+    }
+  }
+  const connectionSuffix = connectionTitleSuffix(tab, title);
+  if (connectionSuffix) parts.push(connectionSuffix);
+  return parts.join(" ");
 }
 
 /**
@@ -259,12 +287,14 @@ export function findTabWithSameTitleSuffix(tabs: QueryTab[], target: QueryTab, s
   const targetMode = target.mode || "query";
   const duplicateMode = useSettingsStore().editorSettings.duplicateTabTitleMode;
   const connectionNameIds = duplicateMode === "connection" ? connectionNameSuffixTabIds(tabs, t) : new Set<string>();
-  return tabs.find((tab) => tab.id !== target.id && (tab.mode || "query") === targetMode && tabDisplayTitle(tab, t) === base && tabTitleSuffix(tab, base, duplicateMode, connectionNameIds.has(tab.id)) === wanted);
+  const targetSuffix = [wanted, connectionTitleSuffix(target, base)].filter(Boolean).join(" ");
+  const targetLabel = joinTabTitleParts({ base, suffix: targetSuffix });
+  return tabs.find((tab) => tab.id !== target.id && (tab.mode || "query") === targetMode && tabDisplayTitle(tab, t) === base && joinTabTitleParts({ base, suffix: tabTitleSuffix(tab, base, duplicateMode, connectionNameIds.has(tab.id)) }) === targetLabel);
 }
 
 function tabTitleNumber(tab: QueryTab, title: string): number | undefined {
   if (isPreviewTab(tab)) return undefined;
-  return tab.titleNumber !== undefined && tab.titleNumberKey === title ? tab.titleNumber : undefined;
+  return tab.titleNumber !== undefined && tab.titleNumberKey === tabTitleGroupKey(tab, title) ? tab.titleNumber : undefined;
 }
 
 /**
@@ -286,14 +316,14 @@ function tabTitleNumber(tab: QueryTab, title: string): number | undefined {
  * any contributing title changes — never from a render/computed path.
  */
 export function syncTabTitleNumbers(tabs: QueryTab[], t: Translate): void {
-  const groups = new Map<string, QueryTab[]>();
+  const groups = new Map<string, { title: string; tabs: QueryTab[] }>();
   // Custom suffixes already shown under each title, so a freshly minted number
   // never lands on a label another tab has claimed (e.g. a custom suffix "2").
   const customSuffixes = new Map<string, Set<string>>();
   for (const tab of tabs) {
     if (isPreviewTab(tab)) continue;
     const title = tabDisplayTitle(tab, t);
-    const groupKey = `${tab.mode || "query"}\u0000${title}`;
+    const groupKey = `${tab.mode || "query"}\u0000${tabTitleGroupKey(tab, title)}`;
     const custom = customTitleSuffix(tab);
     if (custom) {
       // A custom suffix replaces the number, so the tab leaves the numbering
@@ -307,17 +337,17 @@ export function syncTabTitleNumbers(tabs: QueryTab[], t: Translate): void {
       continue;
     }
     const group = groups.get(groupKey);
-    if (group) group.push(tab);
-    else groups.set(groupKey, [tab]);
+    if (group) group.tabs.push(tab);
+    else groups.set(groupKey, { title, tabs: [tab] });
   }
 
   for (const [groupKey, group] of groups) {
-    const title = groupKey.slice(groupKey.indexOf("\u0000") + 1);
-    const numbered = group.filter((tab) => tabTitleNumber(tab, title) !== undefined);
-    if (group.length < 2 && numbered.length === 0) {
+    const title = group.title;
+    const numbered = group.tabs.filter((tab) => tabTitleNumber(tab, title) !== undefined);
+    if (group.tabs.length < 2 && numbered.length === 0) {
       // A lone, never-numbered tab shows its plain title; drop a number that a
       // previous title left behind so state does not accumulate stale suffixes.
-      for (const tab of group) {
+      for (const tab of group.tabs) {
         if (tab.titleNumber !== undefined) {
           tab.titleNumber = undefined;
           tab.titleNumberKey = undefined;
@@ -326,11 +356,11 @@ export function syncTabTitleNumbers(tabs: QueryTab[], t: Translate): void {
       continue;
     }
     let next = numbered.reduce((highest, tab) => Math.max(highest, tab.titleNumber ?? 0), 0) + 1;
-    for (const tab of group) {
+    for (const tab of group.tabs) {
       if (tabTitleNumber(tab, title) !== undefined) continue;
       while (customSuffixes.get(groupKey)?.has(String(next))) next += 1;
       tab.titleNumber = next;
-      tab.titleNumberKey = title;
+      tab.titleNumberKey = tabTitleGroupKey(tab, title);
       next += 1;
     }
   }
@@ -357,8 +387,9 @@ export function tabDisplayTitle(tab: QueryTab, t: Translate): string {
   if (tab.mode === "query") {
     const title = queryTitle(tab);
     const source = tab.objectSource ?? tab.sourceLoad?.request;
-    // An object-source tab is labelled `name (DDL)`; the routine signature stays
-    // in the identity/tooltip and only joins the label when explicitly asked for.
+    // An object-source tab is labelled with the object name; the routine
+    // signature stays in the identity/tooltip and only joins the label when
+    // explicitly asked for.
     if (title && source && isAutoObjectSourceTabTitle(title, source)) {
       return objectSourceTabTitle(source.name, source.objectType, source.signature, settingsStore.editorSettings.showProcedureTabSignatures);
     }

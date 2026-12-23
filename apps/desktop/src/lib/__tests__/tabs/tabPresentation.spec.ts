@@ -514,7 +514,23 @@ describe("tab group presentation", () => {
     const titles = titlesWithNumbers(tabs);
     expect(titles.get("tab-1")).toBe("PostgreSQL@db");
     expect(titles.get("tab-2")).toBe("PostgreSQL@other");
-    expect(titles.get("tab-3")).toBe("orders.sql");
+    expect(titles.get("tab-3")).toBe("orders.sql [PostgreSQL]");
+  });
+
+  it("labels object source tabs without DDL and marks their connection", () => {
+    const store = useConnectionStore();
+    store.connections = [
+      { id: "conn-1", name: "PostgreSQL", db_type: "postgres", driver_profile: "postgres", database: "app" } as ConnectionConfig,
+      { id: "conn-2", name: "Staging", db_type: "postgres", driver_profile: "postgres", database: "app" } as ConnectionConfig,
+    ];
+    const tabs = [
+      queryTab({ id: "tab-1", title: "TEST_KEY_NEXUS (DDL)", customTitle: true, objectSource: { name: "TEST_KEY_NEXUS", objectType: "PACKAGE" } }),
+      queryTab({ id: "tab-2", connectionId: "conn-2", title: "TEST_KEY_NEXUS", customTitle: true, objectSource: { name: "TEST_KEY_NEXUS", objectType: "PACKAGE" } }),
+    ];
+
+    const titles = titlesWithNumbers(tabs);
+    expect(titles.get("tab-1")).toBe("TEST_KEY_NEXUS [PostgreSQL]");
+    expect(titles.get("tab-2")).toBe("TEST_KEY_NEXUS [Staging]");
   });
 
   it("numbers duplicate custom titles in strip order and skips preview tabs", () => {
@@ -523,8 +539,8 @@ describe("tab group presentation", () => {
     const tabs = [queryTab({ id: "tab-1", customTitle: true, title: "orders.sql", savedSqlId: "sql-1" }), queryTab({ id: "tab-preview", connectionId: "conn-preview" }), queryTab({ id: "tab-2", customTitle: true, title: "orders.sql", savedSqlId: "sql-2" })];
 
     const titles = titlesWithNumbers(tabs);
-    expect(titles.get("tab-1")).toBe("orders.sql 1");
-    expect(titles.get("tab-2")).toBe("orders.sql 2");
+    expect(titles.get("tab-1")).toBe("orders.sql 1 [PostgreSQL]");
+    expect(titles.get("tab-2")).toBe("orders.sql 2 [PostgreSQL]");
     expect(titles.get("tab-preview")).toBe("SQL");
   });
 
@@ -540,12 +556,12 @@ describe("tab group presentation", () => {
     const queryTab2 = queryTab({ id: "tab-query-2", mode: "query", title: "test", customTitle: true });
 
     const titles = titlesWithNumbers([objectTab, dataTab, queryTab1, queryTab2]);
-    // Object and table tabs are not in query mode, so they must not be numbered or affected by query tabs
-    expect(titles.get("tab-obj")).toBe("test");
-    expect(titles.get("tab-data")).toBe("test");
+    // Object and table tabs are not in query mode, so they must not be numbered or affected by query tabs.
+    expect(titles.get("tab-obj")).toBe("test [PostgreSQL]");
+    expect(titles.get("tab-data")).toBe("test [PostgreSQL]");
     // Multiple query tabs with the same title still collide with each other and receive numeric suffixes
-    expect(titles.get("tab-query-1")).toBe("test 1");
-    expect(titles.get("tab-query-2")).toBe("test 2");
+    expect(titles.get("tab-query-1")).toBe("test 1 [PostgreSQL]");
+    expect(titles.get("tab-query-2")).toBe("test 2 [PostgreSQL]");
   });
 
   describe("duplicate tab title mode", () => {
@@ -558,43 +574,43 @@ describe("tab group presentation", () => {
       useSettingsStore().editorSettings.compactTabTitle = true;
     });
 
-    it("uses numbers by default so existing tab strips are unchanged", () => {
+    it("shows the connection marker by default and does not number tabs from different connections", () => {
       const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-stage")];
 
       const titles = titlesWithNumbers(tabs);
-      expect(titles.get("tab-1")).toBe("users 1");
-      expect(titles.get("tab-2")).toBe("users 2");
+      expect(titles.get("tab-1")).toBe("users [prod-db]");
+      expect(titles.get("tab-2")).toBe("users [staging-db]");
     });
 
-    it("shows the connection name instead of a number when the mode is connection", () => {
+    it("shows the connection name in brackets when the mode is connection", () => {
       useSettingsStore().editorSettings.duplicateTabTitleMode = "connection";
       const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-stage")];
 
       const titles = titlesWithNumbers(tabs);
-      expect(titles.get("tab-1")).toBe("users prod-db");
-      expect(titles.get("tab-2")).toBe("users staging-db");
+      expect(titles.get("tab-1")).toBe("users [prod-db]");
+      expect(titles.get("tab-2")).toBe("users [staging-db]");
     });
 
-    it("switches the suffix without renumbering the tabs", () => {
-      const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-stage")];
+    it("keeps stored numbers when switching the mode", () => {
+      const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-prod")];
       syncTabTitleNumbers(tabs, translate);
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1");
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1 [prod-db]");
 
       useSettingsStore().editorSettings.duplicateTabTitleMode = "connection";
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users prod-db");
-      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users staging-db");
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1 [prod-db]");
+      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users 2 [prod-db]");
 
       // The stored numbers must survive the switch so going back restores the labels.
       expect(tabs[0]!.titleNumber).toBe(1);
       useSettingsStore().editorSettings.duplicateTabTitleMode = "ordinal";
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1");
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1 [prod-db]");
     });
 
-    it("falls back to numbers when duplicate tabs share one connection", () => {
+    it("numbers duplicate tabs sharing one connection after the connection marker", () => {
       useSettingsStore().editorSettings.duplicateTabTitleMode = "connection";
       const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-prod"), dataTab("tab-3", "conn-prod")];
 
-      expect([...titlesWithNumbers(tabs).values()]).toEqual(["users 1", "users 2", "users 3"]);
+      expect([...titlesWithNumbers(tabs).values()]).toEqual(["users 1 [prod-db]", "users 2 [prod-db]", "users 3 [prod-db]"]);
     });
 
     it("falls back to numbers when the base title already contains the connection name", () => {
@@ -608,36 +624,36 @@ describe("tab group presentation", () => {
       expect(titles.get("query-2")).toBe("prod-db@db 2");
     });
 
-    it("leaves unique titles and custom suffixes untouched", () => {
+    it("adds the connection marker to unique titles and keeps custom suffixes", () => {
       useSettingsStore().editorSettings.duplicateTabTitleMode = "connection";
       const tabs = [dataTab("tab-1", "conn-prod", { titleSuffix: "pending" }), dataTab("tab-2", "conn-stage", { tableMeta: { schema: "public", tableName: "orders", columns: [], primaryKeys: [] } })];
 
       const titles = titlesWithNumbers(tabs);
-      expect(titles.get("tab-1")).toBe("users pending");
-      expect(titles.get("tab-2")).toBe("orders");
+      expect(titles.get("tab-1")).toBe("users pending [prod-db]");
+      expect(titles.get("tab-2")).toBe("orders [staging-db]");
     });
 
-    it("splits the connection name into the untruncated suffix part and detects suffix collisions", () => {
+    it("splits the connection marker into the untruncated suffix part and detects suffix collisions", () => {
       useSettingsStore().editorSettings.duplicateTabTitleMode = "connection";
       const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-stage")];
       syncTabTitleNumbers(tabs, translate);
 
-      expect(tabDisplayTitleParts(tabs, translate).get("tab-1")).toEqual({ base: "users", suffix: "prod-db" });
-      expect(findTabWithSameTitleSuffix(tabs, tabs[1]!, "prod-db", translate)?.id).toBe("tab-1");
+      expect(tabDisplayTitleParts(tabs, translate).get("tab-1")).toEqual({ base: "users", suffix: "[prod-db]" });
+      expect(findTabWithSameTitleSuffix(tabs, tabs[1]!, "custom", translate)).toBeUndefined();
       expect(findTabWithSameTitleSuffix(tabs, tabs[1]!, "1", translate)).toBeUndefined();
     });
 
     it("omits automatic suffixes when the mode is none while preserving custom suffixes and stored numbers", () => {
-      const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-stage"), dataTab("tab-3", "conn-prod", { titleSuffix: "custom" })];
+      const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-prod"), dataTab("tab-3", "conn-prod", { titleSuffix: "custom" })];
       syncTabTitleNumbers(tabs, translate);
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1");
-      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users 2");
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1 [prod-db]");
+      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users 2 [prod-db]");
 
       useSettingsStore().editorSettings.duplicateTabTitleMode = "none";
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users");
-      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users");
-      expect(tabDisplayTitles(tabs, translate).get("tab-3")).toBe("users custom");
-      expect(tabDisplayTitleParts(tabs, translate).get("tab-1")).toEqual({ base: "users", suffix: "" });
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users [prod-db]");
+      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users [prod-db]");
+      expect(tabDisplayTitles(tabs, translate).get("tab-3")).toBe("users custom [prod-db]");
+      expect(tabDisplayTitleParts(tabs, translate).get("tab-1")).toEqual({ base: "users", suffix: "[prod-db]" });
 
       // Automatic numbers are hidden, so custom suffix collision checks do not match hidden numbers,
       // while colliding with another explicit custom suffix is still detected.
@@ -648,28 +664,28 @@ describe("tab group presentation", () => {
       expect(tabs[0]!.titleNumber).toBe(1);
       expect(tabs[1]!.titleNumber).toBe(2);
       useSettingsStore().editorSettings.duplicateTabTitleMode = "connection";
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users prod-db");
-      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users staging-db");
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1 [prod-db]");
+      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users 2 [prod-db]");
       useSettingsStore().editorSettings.duplicateTabTitleMode = "ordinal";
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1");
-      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users 2");
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1 [prod-db]");
+      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users 2 [prod-db]");
     });
 
     it("keeps minting numbers in the background while mode is none so switching back distinguishes tabs", () => {
       useSettingsStore().editorSettings.duplicateTabTitleMode = "none";
-      const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-stage")];
+      const tabs = [dataTab("tab-1", "conn-prod"), dataTab("tab-2", "conn-prod")];
       syncTabTitleNumbers(tabs, translate);
 
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users");
-      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users");
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users [prod-db]");
+      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users [prod-db]");
 
       useSettingsStore().editorSettings.duplicateTabTitleMode = "connection";
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users prod-db");
-      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users staging-db");
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1 [prod-db]");
+      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users 2 [prod-db]");
 
       useSettingsStore().editorSettings.duplicateTabTitleMode = "ordinal";
-      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1");
-      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users 2");
+      expect(tabDisplayTitles(tabs, translate).get("tab-1")).toBe("users 1 [prod-db]");
+      expect(tabDisplayTitles(tabs, translate).get("tab-2")).toBe("users 2 [prod-db]");
     });
   });
 
@@ -706,7 +722,7 @@ describe("tab group presentation", () => {
       const titles = titlesWithNumbers(tabs);
       expect(titles.get("tab-dev")).toBe("dev_user@order-db");
       expect(titles.get("tab-test")).toBe("test_user@order-db");
-      expect(titles.get("tab-custom")).toBe("orders.sql");
+      expect(titles.get("tab-custom")).toBe("orders.sql [dev_user@order-db]");
 
       // Full mode preserves database/schema scope after the user@connection label.
       settings.compactTabTitle = false;
@@ -741,12 +757,12 @@ describe("tab group presentation", () => {
         queryTab({ id: "data-test", connectionId: "conn-test", mode: "data", title: "users", tableMeta: { schema: "public", tableName: "users", columns: [], primaryKeys: [] } }),
       ];
 
-      // Under default format both connections share "order-db", so duplicate tabs fall back to numbers.
-      expect([...titlesWithNumbers(dataTabs).values()]).toEqual(["users 1", "users 2"]);
+      // Under default format both connections share "order-db", so duplicate tabs are numbered within the shared marker.
+      expect([...titlesWithNumbers(dataTabs).values()]).toEqual(["users 1 [order-db]", "users 2 [order-db]"]);
 
-      // Under user-at-connection the connection labels are distinct, so the connection suffix applies cleanly.
+      // Under user-at-connection the connection labels are distinct, so the markers distinguish the tabs without numbers.
       settings.connectionTabTitleFormat = "user-at-connection";
-      expect([...titlesWithNumbers(dataTabs).values()]).toEqual(["users dev_user@order-db", "users test_user@order-db"]);
+      expect([...titlesWithNumbers(dataTabs).values()]).toEqual(["users [dev_user@order-db]", "users [test_user@order-db]"]);
 
       // Tooltips stay consistent with the active connection display format and fallback cleanly for SQLite.
       expect(tabTooltipLines(queryTab({ connectionId: "conn-dev", database: "orders" }), translate)).toContainEqual({ label: "Connection:", value: "dev_user@order-db" });
@@ -766,10 +782,10 @@ describe("tab group presentation", () => {
       const tabs = [dataTab("tab-1", { titleSuffix: "pending" }), dataTab("tab-2")];
 
       const titles = titlesWithNumbers(tabs);
-      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 pending");
+      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 pending [PostgreSQL]");
       // The custom tab leaves the numbered pool, so the other tab is alone in it
       // and keeps its plain title rather than becoming "… 1".
-      expect(titles.get("tab-2")).toBe("ticket_bug@db.feedback_v2");
+      expect(titles.get("tab-2")).toBe("ticket_bug@db.feedback_v2 [PostgreSQL]");
     });
 
     it("keeps numbering the remaining tabs when only some have a custom suffix", () => {
@@ -777,9 +793,9 @@ describe("tab group presentation", () => {
       const tabs = [dataTab("tab-1", { titleSuffix: "pending" }), dataTab("tab-2"), dataTab("tab-3")];
 
       const titles = titlesWithNumbers(tabs);
-      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 pending");
-      expect(titles.get("tab-2")).toBe("ticket_bug@db.feedback_v2 1");
-      expect(titles.get("tab-3")).toBe("ticket_bug@db.feedback_v2 2");
+      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 pending [PostgreSQL]");
+      expect(titles.get("tab-2")).toBe("ticket_bug@db.feedback_v2 1 [PostgreSQL]");
+      expect(titles.get("tab-3")).toBe("ticket_bug@db.feedback_v2 2 [PostgreSQL]");
     });
 
     it("splits the label into base and suffix so the suffix can be rendered untruncated", () => {
@@ -788,8 +804,8 @@ describe("tab group presentation", () => {
       syncTabTitleNumbers(tabs, translate);
 
       const parts = tabDisplayTitleParts(tabs, translate);
-      expect(parts.get("tab-1")).toEqual({ base: "ticket_bug@db.feedback_v2", suffix: "pending" });
-      expect(parts.get("tab-2")).toEqual({ base: "ticket_bug@db.feedback_v2", suffix: "1" });
+      expect(parts.get("tab-1")).toEqual({ base: "ticket_bug@db.feedback_v2", suffix: "pending [PostgreSQL]" });
+      expect(parts.get("tab-2")).toEqual({ base: "ticket_bug@db.feedback_v2", suffix: "1 [PostgreSQL]" });
     });
 
     it("falls back to a number when the custom suffix is cleared", () => {
@@ -799,8 +815,8 @@ describe("tab group presentation", () => {
 
       delete tabs[0]!.titleSuffix;
       const titles = titlesWithNumbers(tabs);
-      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 1");
-      expect(titles.get("tab-2")).toBe("ticket_bug@db.feedback_v2 2");
+      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 1 [PostgreSQL]");
+      expect(titles.get("tab-2")).toBe("ticket_bug@db.feedback_v2 2 [PostgreSQL]");
     });
 
     it("treats a blank custom suffix as no suffix", () => {
@@ -808,7 +824,7 @@ describe("tab group presentation", () => {
       const tabs = [dataTab("tab-1", { titleSuffix: "   " }), dataTab("tab-2")];
 
       const titles = titlesWithNumbers(tabs);
-      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 1");
+      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 1 [PostgreSQL]");
     });
 
     it("does not mint an automatic number that another tab already claimed as a custom suffix", () => {
@@ -816,9 +832,9 @@ describe("tab group presentation", () => {
       const tabs = [dataTab("tab-1", { titleSuffix: "1" }), dataTab("tab-2"), dataTab("tab-3")];
 
       const titles = titlesWithNumbers(tabs);
-      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 1");
-      expect(titles.get("tab-2")).toBe("ticket_bug@db.feedback_v2 2");
-      expect(titles.get("tab-3")).toBe("ticket_bug@db.feedback_v2 3");
+      expect(titles.get("tab-1")).toBe("ticket_bug@db.feedback_v2 1 [PostgreSQL]");
+      expect(titles.get("tab-2")).toBe("ticket_bug@db.feedback_v2 2 [PostgreSQL]");
+      expect(titles.get("tab-3")).toBe("ticket_bug@db.feedback_v2 3 [PostgreSQL]");
     });
 
     it("applies the custom suffix in compact mode too", () => {
@@ -826,7 +842,7 @@ describe("tab group presentation", () => {
       useSettingsStore().editorSettings.compactTabTitle = true;
       const tabs = [dataTab("tab-1", { titleSuffix: "pending" }), dataTab("tab-2")];
 
-      expect(titlesWithNumbers(tabs).get("tab-1")).toBe("ticket_bug pending");
+      expect(titlesWithNumbers(tabs).get("tab-1")).toBe("ticket_bug pending [PostgreSQL]");
     });
 
     it("lists the full custom suffix in the tab tooltip, because the strip may ellipsize it", () => {

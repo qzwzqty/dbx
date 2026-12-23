@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { middleEllipsisKeepingTail, middleEllipsisToWidth } from "@/lib/tabs/middleEllipsisToWidth";
+import { middleEllipsisToWidth } from "@/lib/tabs/middleEllipsisToWidth";
 
 /** A deterministic stand-in for canvas text measurement: 1px per character. */
 const measure = (text: string) => Array.from(text).length;
@@ -36,18 +36,5 @@ describe("middleEllipsisToWidth", () => {
 
   it("does not widen an empty budget", () => {
     expect(middleEllipsisToWidth("abcdefghij", 0, measure)).toBe("abcdefghij");
-  });
-});
-
-describe("middleEllipsisKeepingTail", () => {
-  it("elides the object name but keeps the (DDL) marker", () => {
-    const result = middleEllipsisKeepingTail("add_process_continuous_aggregate_policy (DDL)", 24, measure);
-    expect(result.length).toBeLessThanOrEqual(24);
-    expect(result.endsWith(" (DDL)")).toBe(true);
-    expect(result).toContain("…");
-  });
-
-  it("leaves a title without the marker to the plain middle ellipsis", () => {
-    expect(middleEllipsisKeepingTail("add_dimension", 40, measure)).toBe("add_dimension");
   });
 });
