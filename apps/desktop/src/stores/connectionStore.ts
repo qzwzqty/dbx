@@ -213,7 +213,7 @@ import { supportsMysqlTablePartitions } from "@/lib/database/mysqlBrowserLoading
 import { getTableMetadataCapabilities } from "@/lib/table/tableMetadataCapabilities";
 import { getTableStructureCapabilities } from "@/lib/table/tableStructureCapabilities";
 import { mergeRedisCommandDocumentation, parseRedisCommandCatalog, parseRedisCommandDocumentation, type RedisCommandDocumentation } from "@/lib/redis/redisCommandDocs";
-import { useSettingsStore } from "@/stores/settingsStore";
+import { isDatagripCacheScheme, useSettingsStore } from "@/stores/settingsStore";
 import { useSavedSqlStore } from "@/stores/savedSqlStore";
 import { decorateDatabaseSavedSqlTreeNodes, indexSavedSqlFilesByDatabase, stripDatabaseSavedSqlTreeNodes, supportsDatabaseSavedSqlTree, withDatabaseSavedSqlRoot } from "@/lib/savedSql/savedSqlDatabaseTree";
 import { encodeSqlServerLinkedSchema, parseSqlServerLinkedSchema } from "@/lib/database/sqlServerLinkedServers";
@@ -368,8 +368,11 @@ function saveSidebarTableNameFilters(filters: Record<string, TableNameFilter>) {
   localStorage.setItem(SIDEBAR_TABLE_NAME_FILTERS_STORAGE_KEY, JSON.stringify(filters));
 }
 
+const DATAGRIP_SIDEBAR_LOAD_ALL_PAGE_SIZE = 1_000_000;
+
 function sidebarObjectGroupPageSize(): number {
   const settingsStore = useSettingsStore();
+  if (isDatagripCacheScheme(settingsStore.desktopSettings)) return DATAGRIP_SIDEBAR_LOAD_ALL_PAGE_SIZE;
   const size = settingsStore.desktopSettings.sidebar_table_page_size;
   return typeof size === "number" && size > 0 ? size : 500;
 }
@@ -3979,7 +3982,8 @@ export const useConnectionStore = defineStore("connection", () => {
   // sidebar changes only on an explicit refresh (context menu / toolbar). DDL
   // executed inside DBX still invalidates through the force paths.
   function sidebarMetadataCacheOnlyEnabled(): boolean {
-    return useSettingsStore().desktopSettings.sidebar_metadata_cache_only === true;
+    const desktopSettings = useSettingsStore().desktopSettings;
+    return desktopSettings.sidebar_metadata_cache_only === true || isDatagripCacheScheme(desktopSettings);
   }
 
   // A cache hit skips the metadata request, but the session still has to be
@@ -8670,7 +8674,8 @@ export const useConnectionStore = defineStore("connection", () => {
   }
 
   async function loadObjectGroupChildren(node: TreeNode, options?: LoadTreeOptions): Promise<void> {
-    if (shouldAutoLoadAllTableGroupChildren(node, options)) {
+    const datagripAllObjects = isDatagripCacheScheme(useSettingsStore().desktopSettings) && !options?.sidebarSearch && !options?.sidebarTableSearchParentId && !activeTreeLoadSearchFilter(options);
+    if (datagripAllObjects || shouldAutoLoadAllTableGroupChildren(node, options)) {
       await loadAllObjectGroupChildren(node, options);
       return;
     }
@@ -13269,6 +13274,12 @@ export const useConnectionStore = defineStore("connection", () => {
     if (node) node.isLoading = false;
   }
 
+  function setTreeNodeIntrospectionLoading(nodeId: string | undefined, loading: boolean): void {
+    if (!nodeId) return;
+    const node = findNode(treeNodes.value, nodeId);
+    if (node) node.isLoading = loading;
+  }
+
   return {
     connections,
     activeConnectionId,
@@ -13291,6 +13302,7 @@ export const useConnectionStore = defineStore("connection", () => {
     refreshSidebarObjectPagination,
     refreshTreeNode,
     refreshConnectionTreeNode,
+    setTreeNodeIntrospectionLoading,
     refreshDatabaseTreeNode,
     refreshObjectListTreeNode,
     refreshTableColumnsTree,

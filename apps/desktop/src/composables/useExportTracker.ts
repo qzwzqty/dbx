@@ -8,7 +8,7 @@ import { releaseManualExport, submitManualExport, type ManualExportMode } from "
 import { acceptOraclePackageTransferApproval, acceptOraclePackageTransferPreflight, acceptOracleRoutineDeploymentOperation, type OracleRoutineDeployment } from "@/lib/schema/oracleRoutineDeploy";
 import { loadPersistedExportTasks, savePersistedExportTasks } from "@/lib/export/exportTaskPersistence";
 
-export type BackgroundTaskKind = "table-export" | "table-copy" | "database-export" | "data-dictionary" | "sql-file" | "data-transfer" | "data-generation" | "multi-db-execution" | "schema-diff" | "data-compare";
+export type BackgroundTaskKind = "table-export" | "table-copy" | "database-export" | "data-dictionary" | "sql-file" | "data-transfer" | "data-generation" | "multi-db-execution" | "schema-diff" | "data-compare" | "introspection";
 export type BackgroundTaskStatus = "Queued" | "Unknown" | "PreparingSnapshot" | "Running" | "Writing" | "Cancelling" | "Done" | "Error" | "Cancelled";
 export type DatabaseExportSource = "manual" | "scheduled";
 
@@ -116,6 +116,14 @@ export interface ExportTask {
   dictionaryCurrent?: string;
   dictionaryWarnings?: number;
   dictionaryProgressKnown?: boolean;
+  introspectionPhase?: string;
+  introspectionLevel?: number;
+  introspectionMode?: string;
+  introspectionCompleted?: number;
+  introspectionTotal?: number;
+  introspectionCurrent?: string;
+  introspectionWarnings?: string[];
+  introspectionProgressKnown?: boolean;
   canCancel?: boolean;
   canRemove?: boolean;
   canRecoverCancellation?: boolean;
@@ -168,6 +176,28 @@ export interface DataGenerationTaskProgress {
   rowsGenerated: number;
   totalRows: number;
   errorMessage?: string | null;
+}
+
+export interface IntrospectionTaskProgress {
+  phase: string;
+  mode: string;
+  level: number;
+  completed: number;
+  total: number;
+  currentObject: string | null;
+  warnings: string[];
+  cancelled: boolean;
+}
+
+export interface IntrospectionTaskResult {
+  cancelled: boolean;
+  total: number;
+  written: number;
+  skipped: number;
+  failed: number;
+  removed: number;
+  warnings: string[];
+  connectionDir: string;
 }
 
 export const MAX_TRANSFER_FAILURE_DETAILS = 100;
@@ -669,6 +699,82 @@ export function useExportTracker() {
     if (task.status === "Done" || task.status === "Error") finishExportTask(task);
   }
 
+  function addIntrospectionTask(exportId: string, label: string): ExportTask {
+    const task = reactive<ExportTask>({
+      exportId,
+      kind: "introspection",
+      tableName: label,
+      format: "",
+      filePath: "",
+      rowsExported: 0,
+      totalRows: null,
+      status: "Running",
+      errorMessage: null,
+      introspectionPhase: "enumerating",
+      introspectionLevel: 1,
+      introspectionMode: "full",
+      introspectionCompleted: 0,
+      introspectionTotal: 0,
+      introspectionCurrent: "",
+      introspectionWarnings: [],
+      introspectionProgressKnown: false,
+      canCancel: true,
+      startedAt: Date.now(),
+    });
+    taskMap.set(exportId, task);
+    return task;
+  }
+
+  function updateIntrospectionTask(exportId: string, progress: IntrospectionTaskProgress): void {
+    const task = taskMap.get(exportId);
+    if (!task || task.kind !== "introspection") return;
+    task.introspectionPhase = progress.phase;
+    task.introspectionMode = progress.mode;
+    task.introspectionLevel = progress.level;
+    task.introspectionCompleted = progress.completed;
+    task.introspectionTotal = progress.total;
+    task.introspectionCurrent = progress.currentObject ?? "";
+    task.introspectionWarnings = progress.warnings;
+    task.introspectionProgressKnown = progress.total > 0;
+    task.rowsExported = progress.completed;
+    task.totalRows = progress.total > 0 ? progress.total : null;
+    if (progress.cancelled || progress.phase === "cancelled") {
+      task.status = "Cancelled";
+      task.finishedAt = Date.now();
+      finishExportTask(task);
+    } else if (progress.phase === "done") {
+      task.status = "Done";
+      task.finishedAt = Date.now();
+      finishExportTask(task);
+    } else if (task.status !== "Cancelling") {
+      task.status = "Running";
+    }
+  }
+
+  function finishIntrospectionTask(exportId: string, result: IntrospectionTaskResult): void {
+    const task = taskMap.get(exportId);
+    if (!task || task.kind !== "introspection") return;
+    task.introspectionCompleted = result.total;
+    task.introspectionTotal = result.total;
+    task.introspectionWarnings = result.warnings;
+    task.introspectionProgressKnown = result.total > 0;
+    task.rowsExported = result.total;
+    task.totalRows = result.total > 0 ? result.total : null;
+    task.filePath = result.connectionDir;
+    task.status = result.cancelled ? "Cancelled" : "Done";
+    task.finishedAt = Date.now();
+    finishExportTask(task);
+  }
+
+  function failIntrospectionTask(exportId: string, error: unknown): void {
+    const task = taskMap.get(exportId);
+    if (!task || task.kind !== "introspection") return;
+    task.status = "Error";
+    task.errorMessage = error instanceof Error ? error.message : String(error);
+    task.finishedAt = Date.now();
+    finishExportTask(task);
+  }
+
   function addSqlFileTask(executionId: string, fileName: string, filePath: string): ExportTask {
     sqlFileFailureStates.delete(executionId);
     const task = reactive<ExportTask>({
@@ -1167,6 +1273,10 @@ export function useExportTracker() {
     addDatabaseExportTask,
     addDataDictionaryTask,
     updateDataDictionaryTask,
+    addIntrospectionTask,
+    updateIntrospectionTask,
+    finishIntrospectionTask,
+    failIntrospectionTask,
     addSqlFileTask,
     addDataTransferTask,
     addDataGenerationTask,

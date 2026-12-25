@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
-import { Loader2, Check, CheckCircle2, XCircle, AlertCircle, Clock, X, FileDown, Database, DatabaseBackup, FileCode2, ArrowRightLeft, Layers3, GitCompareArrows, ChevronRight, FolderOpen, Copy, RotateCcw } from "@lucide/vue";
+import { Loader2, Check, CheckCircle2, XCircle, AlertCircle, Clock, X, FileDown, Database, DatabaseBackup, FileCode2, ArrowRightLeft, Layers3, GitCompareArrows, ChevronRight, FolderOpen, Copy, RotateCcw, RefreshCw } from "@lucide/vue";
 import { canReexecuteDataTransferTask, formatDataTransferDuration, useExportTracker, type ExportTask } from "@/composables/useExportTracker";
 import { reexecuteDataTransferTask } from "@/composables/useDialogSources";
 import { dataTransferFailureCopyText } from "@/components/export/failureDetailCopyText";
@@ -105,6 +105,11 @@ const progressValue = (task: ExportTask) => {
     if (!task.compareTotal) return 0;
     return Math.min(95, Math.round(((task.compareCurrent ?? 0) / task.compareTotal) * 100));
   }
+  if (task.kind === "introspection") {
+    if (task.status === "Done" || task.status === "Error" || task.status === "Cancelled") return 100;
+    if (!task.introspectionTotal) return 0;
+    return Math.min(95, Math.round(((task.introspectionCompleted ?? 0) / task.introspectionTotal) * 100));
+  }
   return progressPercent(task.totalRows, task.rowsExported);
 };
 
@@ -134,6 +139,7 @@ const taskTitle = (task: ExportTask) => {
   if (task.kind === "multi-db-execution") return t("exportProgress.multiDbExecutionTitle", { name: task.tableName });
   if (task.kind === "schema-diff") return t("exportProgress.schemaDiffTitle", { name: task.tableName });
   if (task.kind === "data-compare") return t("exportProgress.dataCompareTitle", { name: task.tableName });
+  if (task.kind === "introspection") return t("exportProgress.introspectionTitle", { name: task.tableName });
   return taskFileName(task) || `${task.tableName}.${task.format}`;
 };
 
@@ -184,6 +190,24 @@ const rowsText = (task: ExportTask) => {
       removed: task.compareRemovedCount ?? 0,
       modified: task.compareModifiedCount ?? 0,
     });
+  }
+  if (task.kind === "introspection") {
+    const phaseKey: Record<string, string> = {
+      enumerating: "exportProgress.introspectionPhaseEnumerating",
+      fetching: "exportProgress.introspectionPhaseFetching",
+      writing: "exportProgress.introspectionPhaseWriting",
+      git: "exportProgress.introspectionPhaseGit",
+      done: "exportProgress.introspectionPhaseDone",
+      cancelled: "exportProgress.introspectionPhaseCancelled",
+    };
+    const phaseCode = task.introspectionPhase ?? "enumerating";
+    const phase = phaseKey[phaseCode] ? t(phaseKey[phaseCode]) : phaseCode;
+    const level = task.introspectionLevel ? t("exportProgress.introspectionLevelBadge", { level: task.introspectionLevel }) : "";
+    const total = task.introspectionTotal ?? 0;
+    const count = total > 0 ? t("exportProgress.introspectionObjectsCount", { current: (task.introspectionCompleted ?? 0).toLocaleString(), total: total.toLocaleString() }) : "";
+    const warnings = (task.introspectionWarnings?.length ?? 0) > 0 ? t("exportProgress.introspectionWarnings", { count: task.introspectionWarnings!.length }) : "";
+    const current = task.status === "Running" ? (task.introspectionCurrent ?? "") : "";
+    return [phase, level, count, current, warnings].filter(Boolean).join(" · ");
   }
   if (task.kind === "database-export") {
     if (task.overallPercent !== undefined) return `${task.overallPercent}%`;
@@ -275,6 +299,7 @@ const statusIcon = (task: ExportTask) => {
     if (task.kind === "data-generation") return Database;
     if (task.kind === "multi-db-execution") return Layers3;
     if (task.kind === "schema-diff" || task.kind === "data-compare") return GitCompareArrows;
+    if (task.kind === "introspection") return RefreshCw;
   }
   switch (task.status) {
     case "Queued":
@@ -321,7 +346,7 @@ function toggleShowAll() {
 // Reveal is offered only for tasks that produce one local output file.
 // sql-file filePath can be a "; "-joined list of input scripts (not an
 // output), and data-transfer has no local file at all.
-const canRevealTaskFile = (task: ExportTask) => (task.kind === "table-export" || task.kind === "database-export" || task.kind === "data-dictionary") && task.status === "Done" && !!task.filePath && isTauriRuntime();
+const canRevealTaskFile = (task: ExportTask) => (task.kind === "table-export" || task.kind === "database-export" || task.kind === "data-dictionary" || task.kind === "introspection") && task.status === "Done" && !!task.filePath && isTauriRuntime();
 
 async function revealTaskFile(task: ExportTask) {
   if (!canRevealTaskFile(task) || revealingTaskIds.value.includes(task.exportId)) return;
@@ -430,7 +455,8 @@ function retryFailedTransfer(task: ExportTask): void {
                   (task.kind === 'data-dictionary' && task.dictionaryPhase === 'collecting' && task.dictionaryProgressKnown && task.dictionaryTotal) ||
                   (task.kind === 'data-transfer' && task.totalTables) ||
                   (task.kind === 'multi-db-execution' && task.multiDbTotal) ||
-                  ((task.kind === 'schema-diff' || task.kind === 'data-compare') && task.compareTotal)
+                  ((task.kind === 'schema-diff' || task.kind === 'data-compare') && task.compareTotal) ||
+                  (task.kind === 'introspection' && task.introspectionTotal)
                 "
                 class="h-full bg-primary rounded-full transition-[width] duration-300"
                 :style="{ width: `${progressValue(task)}%` }"

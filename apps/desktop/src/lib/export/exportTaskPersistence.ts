@@ -71,6 +71,14 @@ const PERSISTED_FIELDS = [
   "dictionaryCurrent",
   "dictionaryWarnings",
   "dictionaryProgressKnown",
+  "introspectionPhase",
+  "introspectionLevel",
+  "introspectionMode",
+  "introspectionCompleted",
+  "introspectionTotal",
+  "introspectionCurrent",
+  "introspectionWarnings",
+  "introspectionProgressKnown",
   "multiDbTotal",
   "multiDbCompleted",
   "multiDbSuccessCount",
@@ -82,7 +90,7 @@ const PERSISTED_FIELDS = [
 
 export type PersistedExportTask = Record<string, unknown> & { exportId: string; status: BackgroundTaskStatus };
 
-const KNOWN_KINDS: readonly BackgroundTaskKind[] = ["table-export", "table-copy", "database-export", "data-dictionary", "sql-file", "data-transfer", "data-generation", "multi-db-execution", "schema-diff", "data-compare"];
+const KNOWN_KINDS: readonly BackgroundTaskKind[] = ["table-export", "table-copy", "database-export", "data-dictionary", "sql-file", "data-transfer", "data-generation", "multi-db-execution", "schema-diff", "data-compare", "introspection"];
 
 const KNOWN_STATUSES: readonly BackgroundTaskStatus[] = ["Queued", "Unknown", "PreparingSnapshot", "Running", "Writing", "Cancelling", "Done", "Error", "Cancelled"];
 
