@@ -92,6 +92,7 @@ import {
 } from "@lucide/vue";
 import type { ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
 import { CONNECTION_ATTEMPT_CANCELLED_MESSAGE, useConnectionStore } from "@/stores/connectionStore";
+import { introspectionEnabled, startIntrospectionForNode } from "@/lib/introspection/introspectionRunner";
 import { getTableMutationHistoryStoreOrNull, recordTableMutationHistory } from "@/lib/history/tableMutationHistory";
 import { useQueryStore } from "@/stores/queryStore";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -8279,6 +8280,14 @@ function buildConnectionSidebarMenu(context: SidebarMenuFactoryContext): boolean
       icon: RefreshCw,
       shortcut: shortcutRefresh.value,
     });
+    if (introspectionEnabled()) {
+      items.push({
+        sidebarActionId: "contextMenu.reintrospect",
+        label: t("contextMenu.reintrospect"),
+        action: () => startIntrospectionForNode(node),
+        icon: RefreshCw,
+      });
+    }
     const visibleFilterMenu = sidebarConnectionVisibleFilterMenu({
       canConfigureVisibleDatabases: canConfigureVisibleDatabases.value,
       canConfigureVisibleSchemas: canConfigureVisibleSchemas.value,
@@ -8576,6 +8585,14 @@ function buildDatabaseSidebarMenu(context: SidebarMenuFactoryContext): boolean {
       icon: RefreshCw,
       shortcut: shortcutRefresh.value,
     });
+    if (introspectionEnabled()) {
+      items.push({
+        sidebarActionId: "contextMenu.reintrospectScope",
+        label: t("contextMenu.reintrospectScope"),
+        action: () => startIntrospectionForNode(node),
+        icon: RefreshCw,
+      });
+    }
     if (canConfigureVisibleSchemas.value) {
       items.push({
         sidebarActionId: "visibleSchemas.title",
