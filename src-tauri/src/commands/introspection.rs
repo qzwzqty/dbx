@@ -1,0 +1,72 @@
+use std::sync::Arc;
+
+use dbx_core::connection::AppState;
+use dbx_core::introspection::{
+    cancel_introspection_task, default_introspection_root, migrate_introspection_root, register_introspection_task,
+    run_introspection, unregister_introspection_task, IntrospectionProgress, IntrospectionRootMigrationResult,
+    IntrospectionRunResult,
+};
+use dbx_core::storage::ConnectionIntrospectionSettings;
+use tauri::ipc::Channel;
+use tauri::State;
+
+#[tauri::command]
+pub async fn introspection_start(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    database: Option<String>,
+    schemas: Option<Vec<String>>,
+    task_id: String,
+    on_progress: Channel<IntrospectionProgress>,
+) -> Result<IntrospectionRunResult, String> {
+    let cancel = register_introspection_task(&task_id);
+    let result = run_introspection(
+        &state,
+        &connection_id,
+        database,
+        schemas,
+        &task_id,
+        &|event| {
+            let _ = on_progress.send(event);
+        },
+        cancel,
+    )
+    .await;
+    unregister_introspection_task(&task_id);
+    result
+}
+
+#[tauri::command]
+pub async fn introspection_cancel(task_id: String) -> Result<bool, String> {
+    Ok(cancel_introspection_task(&task_id))
+}
+
+#[tauri::command]
+pub async fn introspection_default_root_dir(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    Ok(default_introspection_root(state.storage.data_dir()))
+}
+
+#[tauri::command]
+pub async fn introspection_migrate_root(
+    state: State<'_, Arc<AppState>>,
+    new_root: String,
+) -> Result<IntrospectionRootMigrationResult, String> {
+    migrate_introspection_root(&state, &new_root).await
+}
+
+#[tauri::command]
+pub async fn load_connection_introspection_settings(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+) -> Result<ConnectionIntrospectionSettings, String> {
+    state.storage.load_connection_introspection_settings(&connection_id).await
+}
+
+#[tauri::command]
+pub async fn save_connection_introspection_settings(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    settings: ConnectionIntrospectionSettings,
+) -> Result<(), String> {
+    state.storage.save_connection_introspection_settings(&connection_id, &settings).await
+}

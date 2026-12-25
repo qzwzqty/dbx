@@ -26,6 +26,7 @@ pub mod fs_open;
 pub mod global_search;
 pub mod hbase_cmd;
 pub mod history;
+pub mod introspection;
 pub mod keychain;
 pub mod launch_args;
 #[cfg(target_os = "linux")]
