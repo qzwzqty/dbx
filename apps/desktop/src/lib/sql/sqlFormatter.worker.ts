@@ -3,7 +3,7 @@ import type { DialectOptions } from "sql-formatter/dist/esm/dialect.js";
 import { mapQueryEditorFormatSelection } from "@/lib/editor/queryEditorFormatSelection";
 import { extendClickHouseDialect, extendOracleDialect } from "@/lib/sql/dialectExtensions";
 import { formatDataGripSql, type DataGripDialect } from "@/lib/sql/datagrip";
-import { sqlFormatterOptions, type SqlFormatterSettings } from "@/lib/sql/sqlFormatterConfig";
+import type { SqlFormatterSettings } from "@/lib/sql/sqlFormatterConfig";
 
 const dialectOptions: Record<DataGripDialect, DialectOptions> = {
   postgres: postgresql,
@@ -31,7 +31,6 @@ self.onmessage = async (event: MessageEvent) => {
       dialect: request.dialect as DataGripDialect,
       dialectOptions: dialectOptions[request.dialect as DataGripDialect],
       settings: request.settings as SqlFormatterSettings,
-      paramTypes: sqlFormatterOptions(request.settings as SqlFormatterSettings).paramTypes,
     });
     self.postMessage({ requestId: request.requestId, formatted: result.formatted, metrics: result.metrics });
   } catch (error) {
