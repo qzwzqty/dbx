@@ -81,6 +81,7 @@ const desktopSettingCategories: Record<string, BackupSettingsCategoryId> = {
   close_action_prompted: "appearance",
   sidebar_table_page_size: "navigation",
   sidebar_metadata_cache_only: "navigation",
+  metadata_cache_scheme: "navigation",
   metadata_cache_max_memory_mb: "data",
   duckdb_worker_process_isolation: "data",
   duckdb_worker_max_processes: "data",

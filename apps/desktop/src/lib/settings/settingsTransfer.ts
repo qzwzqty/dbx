@@ -44,6 +44,7 @@ export const TRANSFERABLE_DESKTOP_SETTINGS_KEYS = [
   "duckdb_worker_max_processes",
   "sidebar_table_page_size",
   "sidebar_metadata_cache_only",
+  "metadata_cache_scheme",
 ] as const satisfies readonly (keyof DesktopSettings)[];
 
 export type TransferableDesktopSettingsKey = (typeof TRANSFERABLE_DESKTOP_SETTINGS_KEYS)[number];

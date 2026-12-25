@@ -419,6 +419,54 @@ export interface DesktopSettings {
   custom_ai_skill_auto_enabled?: boolean | null;
   sidebar_table_page_size?: number | null;
   sidebar_metadata_cache_only?: boolean | null;
+  metadata_cache_scheme?: "legacy" | "datagrip" | null;
+  introspection_root_dir?: string | null;
+}
+
+export type IntrospectionLevel = 1 | 2 | 3;
+
+export interface ConnectionIntrospectionSettings {
+  introspectionLevel: IntrospectionLevel;
+  writeOnOpen: boolean;
+  gitEnabled: boolean;
+  gitAutoCommit: boolean;
+}
+
+export interface IntrospectionProgress {
+  taskId: string;
+  connectionId: string;
+  connectionName: string;
+  phase: "enumerating" | "fetching" | "writing" | "git" | "done" | "cancelled" | string;
+  mode: string;
+  level: number;
+  database: string | null;
+  schema: string | null;
+  completed: number;
+  total: number;
+  currentObject: string | null;
+  warnings: string[];
+  cancelled: boolean;
+}
+
+export interface IntrospectionRunResult {
+  connectionId: string;
+  level: number;
+  rootDir: string;
+  connectionDir: string;
+  manifestPath: string;
+  total: number;
+  written: number;
+  skipped: number;
+  failed: number;
+  removed: number;
+  cancelled: boolean;
+  warnings: string[];
+}
+
+export interface IntrospectionRootMigrationResult {
+  moved: number;
+  from: string;
+  to: string;
 }
 
 export interface McpGlobalPolicy {
@@ -1020,6 +1068,32 @@ export async function loadDesktopSettings(): Promise<DesktopSettings> {
 
 export async function saveDesktopSettings(settings: DesktopSettings): Promise<void> {
   return invoke("save_desktop_settings", { settings });
+}
+
+export async function loadConnectionIntrospectionSettings(connectionId: string): Promise<ConnectionIntrospectionSettings> {
+  return invoke("load_connection_introspection_settings", { connectionId });
+}
+
+export async function saveConnectionIntrospectionSettings(connectionId: string, settings: ConnectionIntrospectionSettings): Promise<void> {
+  return invoke("save_connection_introspection_settings", { connectionId, settings });
+}
+
+export async function introspectionDefaultRootDir(): Promise<string> {
+  return invoke("introspection_default_root_dir");
+}
+
+export async function startIntrospection(connectionId: string, database: string | null, schemas: string[] | null, taskId: string, onProgress: (progress: IntrospectionProgress) => void): Promise<IntrospectionRunResult> {
+  const channel = new Channel<IntrospectionProgress>();
+  channel.onmessage = onProgress;
+  return invoke("introspection_start", { connectionId, database, schemas, taskId, onProgress: channel });
+}
+
+export async function cancelIntrospection(taskId: string): Promise<boolean> {
+  return invoke("introspection_cancel", { taskId });
+}
+
+export async function migrateIntrospectionRoot(newRoot: string): Promise<IntrospectionRootMigrationResult> {
+  return invoke("introspection_migrate_root", { newRoot });
 }
 
 export async function loadMcpGlobalPolicy(): Promise<McpGlobalPolicy> {

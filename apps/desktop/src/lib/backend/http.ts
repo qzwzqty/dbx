@@ -178,6 +178,10 @@ import type {
   AgentOfflineExportPreview,
   AgentOfflineExportResult,
   DesktopSettings,
+  ConnectionIntrospectionSettings,
+  IntrospectionProgress,
+  IntrospectionRunResult,
+  IntrospectionRootMigrationResult,
   McpGlobalPolicy,
   SavedSqlSyncRequest,
   DriverInstallProgress,
@@ -442,6 +446,8 @@ const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   custom_ai_skill_auto_enabled: false,
   sidebar_table_page_size: 1000,
   sidebar_metadata_cache_only: false,
+  metadata_cache_scheme: "legacy",
+  introspection_root_dir: null,
 };
 
 async function post<T>(url: string, body: unknown): Promise<T> {
@@ -2716,6 +2722,57 @@ export async function loadDesktopSettings(): Promise<DesktopSettings> {
 
 export async function saveDesktopSettings(settings: DesktopSettings): Promise<void> {
   safeLocalStorageSet(DESKTOP_SETTINGS_STORAGE_KEY, JSON.stringify({ ...DEFAULT_DESKTOP_SETTINGS, ...settings }));
+}
+
+const CONNECTION_INTROSPECTION_SETTINGS_KEY = "dbx-connection-introspection-settings";
+const DEFAULT_CONNECTION_INTROSPECTION_SETTINGS: ConnectionIntrospectionSettings = {
+  introspectionLevel: 1,
+  writeOnOpen: true,
+  gitEnabled: false,
+  gitAutoCommit: false,
+};
+
+export async function loadConnectionIntrospectionSettings(connectionId: string): Promise<ConnectionIntrospectionSettings> {
+  try {
+    const raw = safeLocalStorageGet(CONNECTION_INTROSPECTION_SETTINGS_KEY);
+    const all = raw ? (JSON.parse(raw) as Record<string, Partial<ConnectionIntrospectionSettings>>) : {};
+    const stored = all[connectionId];
+    return {
+      ...DEFAULT_CONNECTION_INTROSPECTION_SETTINGS,
+      ...stored,
+      introspectionLevel: stored?.introspectionLevel === 2 || stored?.introspectionLevel === 3 ? stored.introspectionLevel : 1,
+    };
+  } catch {
+    return { ...DEFAULT_CONNECTION_INTROSPECTION_SETTINGS };
+  }
+}
+
+export async function saveConnectionIntrospectionSettings(connectionId: string, settings: ConnectionIntrospectionSettings): Promise<void> {
+  let all: Record<string, ConnectionIntrospectionSettings> = {};
+  try {
+    const raw = safeLocalStorageGet(CONNECTION_INTROSPECTION_SETTINGS_KEY);
+    if (raw) all = JSON.parse(raw) as Record<string, ConnectionIntrospectionSettings>;
+  } catch {
+    all = {};
+  }
+  all[connectionId] = settings;
+  safeLocalStorageSet(CONNECTION_INTROSPECTION_SETTINGS_KEY, JSON.stringify(all));
+}
+
+export async function introspectionDefaultRootDir(): Promise<string> {
+  return "";
+}
+
+export async function startIntrospection(_connectionId: string, _database: string | null, _schemas: string[] | null, _taskId: string, _onProgress: (progress: IntrospectionProgress) => void): Promise<IntrospectionRunResult> {
+  throw new Error("introspectionDesktopOnly");
+}
+
+export async function cancelIntrospection(_taskId: string): Promise<boolean> {
+  return false;
+}
+
+export async function migrateIntrospectionRoot(_newRoot: string): Promise<IntrospectionRootMigrationResult> {
+  throw new Error("introspectionDesktopOnly");
 }
 
 export async function loadMcpGlobalPolicy(): Promise<McpGlobalPolicy> {

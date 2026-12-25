@@ -5,9 +5,9 @@ import { APP_CUSTOM_UI_COLOR_DEFS } from "@/lib/app/appTheme";
 import { MCP_TOOL_OPTIONS, MCP_EXECUTION_MODE_COLUMNS } from "@/lib/mcp/mcpPolicySelection";
 import type { McpCapabilityNavigationTarget } from "@/lib/mcp/mcpCapabilitySearch";
 
-export type SettingsCategory = "editor" | "formatter" | "appearance" | "navigation" | "data" | "backups" | "tunnels" | "shortcuts" | "snippets" | "sync" | "ai" | "mcp" | "updates" | "security" | "about";
+export type SettingsCategory = "editor" | "formatter" | "appearance" | "navigation" | "cache" | "data" | "backups" | "tunnels" | "shortcuts" | "snippets" | "sync" | "ai" | "mcp" | "updates" | "security" | "about";
 
-const SETTINGS_CATEGORIES: readonly SettingsCategory[] = ["editor", "formatter", "appearance", "navigation", "data", "backups", "tunnels", "shortcuts", "snippets", "sync", "ai", "mcp", "updates", "security", "about"];
+const SETTINGS_CATEGORIES: readonly SettingsCategory[] = ["editor", "formatter", "appearance", "navigation", "cache", "data", "backups", "tunnels", "shortcuts", "snippets", "sync", "ai", "mcp", "updates", "security", "about"];
 
 /**
  * Maps retired settings tabs to their current home so saved links and external
@@ -458,8 +458,10 @@ export const SETTINGS_SEARCH_DEFINITIONS: readonly SettingsSearchDefinition[] = 
   { id: "navigation-hidden-tables", category: "navigation", titleKey: "settings.sidebarHiddenTablePrefixes", descriptionKey: "settings.sidebarHiddenTablePrefixesDescription", targetId: "navigation" },
   { id: "history-retention", category: "data", titleKey: "settings.historyRetentionLimit", descriptionKey: "settings.historyRetentionDescription", targetId: "history-retention", keywordKeys: ["settings.historyRetentionUnlimited"] },
   { id: "mcp-history-retention", category: "data", titleKey: "settings.mcpHistoryRetentionLimit", descriptionKey: "settings.mcpHistoryRetentionDescription", targetId: "mcp-history-retention", keywordKeys: ["settings.historyRetentionUnlimited", "settings.mcpHistoryCleanup"] },
-  { id: "navigation-table-page-size", category: "navigation", titleKey: "settings.sidebarTablePageSize", descriptionKey: "settings.sidebarTablePageSizeDescription", targetId: "navigation" },
-  { id: "navigation-metadata-cache-only", category: "navigation", titleKey: "settings.sidebarMetadataCacheOnly", descriptionKey: "settings.sidebarMetadataCacheOnlyDescription", targetId: "navigation" },
+  { id: "cache-table-page-size", category: "cache", titleKey: "settings.sidebarTablePageSize", descriptionKey: "settings.sidebarTablePageSizeDescription", targetId: "cache" },
+  { id: "cache-metadata-cache-only", category: "cache", titleKey: "settings.sidebarMetadataCacheOnly", descriptionKey: "settings.sidebarMetadataCacheOnlyDescription", targetId: "cache" },
+  { id: "cache-metadata-scheme", category: "cache", titleKey: "settings.metadataCacheScheme", descriptionKey: "settings.metadataCacheSchemeDescription", targetId: "cache" },
+  { id: "cache-introspection-root-dir", category: "cache", titleKey: "settings.introspectionRootDir", descriptionKey: "settings.introspectionRootDirDescription", targetId: "cache" },
   {
     id: "navigation-disconnect-tabs",
     category: "navigation",

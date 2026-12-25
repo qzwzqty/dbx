@@ -17,6 +17,7 @@ const categoryLabels = {
   formatter: "SQL Formatter",
   appearance: "Appearance",
   navigation: "Navigation",
+  cache: "Cache",
   data: "Data",
   backups: "Backups",
   tunnels: "Tunnels",

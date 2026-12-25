@@ -121,6 +121,20 @@ export interface DesktopSettings {
    *  treated as stale and never triggers a background refetch, so the tree
    *  changes only on an explicit refresh. */
   sidebar_metadata_cache_only?: boolean | null;
+  /** Sidebar metadata cache strategy: legacy (existing) or datagrip (introspection cache). */
+  metadata_cache_scheme?: MetadataCacheScheme | null;
+  /** Root directory for per-connection introspection repositories; null = data_dir/introspection. */
+  introspection_root_dir?: string | null;
+}
+
+export type MetadataCacheScheme = "legacy" | "datagrip";
+
+export function normalizeMetadataCacheScheme(value: unknown): MetadataCacheScheme {
+  return value === "datagrip" ? "datagrip" : "legacy";
+}
+
+export function isDatagripCacheScheme(settings?: Partial<DesktopSettings> | null): boolean {
+  return settings?.metadata_cache_scheme === "datagrip";
 }
 
 export interface McpGlobalPolicy {
@@ -209,6 +223,8 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   custom_ai_skill_auto_enabled: false,
   sidebar_table_page_size: DEFAULT_SIDEBAR_TABLE_PAGE_SIZE,
   sidebar_metadata_cache_only: false,
+  metadata_cache_scheme: "legacy",
+  introspection_root_dir: null,
 };
 
 export const DEFAULT_MCP_GLOBAL_POLICY: McpGlobalPolicy = {
@@ -324,6 +340,8 @@ export function normalizeDesktopSettings(settings: Partial<DesktopSettings> | nu
     custom_ai_skill_auto_enabled: settings?.custom_ai_skill_auto_enabled ?? DEFAULT_DESKTOP_SETTINGS.custom_ai_skill_auto_enabled,
     sidebar_table_page_size: sidebarTablePageSize,
     sidebar_metadata_cache_only: settings?.sidebar_metadata_cache_only ?? DEFAULT_DESKTOP_SETTINGS.sidebar_metadata_cache_only,
+    metadata_cache_scheme: normalizeMetadataCacheScheme(settings?.metadata_cache_scheme),
+    introspection_root_dir: settings?.introspection_root_dir?.trim() || DEFAULT_DESKTOP_SETTINGS.introspection_root_dir,
   };
 }
 
