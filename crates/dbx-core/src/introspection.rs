@@ -1,0 +1,1007 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
+
+use crate::connection::AppState;
+use crate::models::connection::ConnectionConfig;
+use crate::schema;
+use crate::storage::ConnectionIntrospectionSettings;
+use crate::types::{ObjectInfo, ObjectSourceKind};
+
+const DEFAULT_ROOT_DIR_NAME: &str = "introspection";
+const MANIFEST_FILE_NAME: &str = ".dbx-introspect.json";
+const MANIFEST_VERSION: u32 = 1;
+const MAX_SOURCE_SEGMENT_LEN: usize = 120;
+
+static RUN_COORDINATOR: OnceLock<RwLock<()>> = OnceLock::new();
+static CONNECTION_LOCKS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+static TASK_CANCEL_FLAGS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+
+fn coordinator() -> &'static RwLock<()> {
+    RUN_COORDINATOR.get_or_init(|| RwLock::new(()))
+}
+
+fn connection_lock(connection_id: &str) -> Arc<AsyncMutex<()>> {
+    let locks = CONNECTION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.entry(connection_id.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+}
+
+fn cancel_registry() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    TASK_CANCEL_FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Registers a cancellable introspection run and returns its cancel flag.
+pub fn register_introspection_task(task_id: &str) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    cancel_registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(task_id.to_string(), flag.clone());
+    flag
+}
+
+pub fn cancel_introspection_task(task_id: &str) -> bool {
+    let registry = cancel_registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(flag) = registry.get(task_id) {
+        flag.store(true, Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn unregister_introspection_task(task_id: &str) {
+    cancel_registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(task_id);
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntrospectionProgress {
+    pub task_id: String,
+    pub connection_id: String,
+    pub connection_name: String,
+    pub phase: String,
+    pub mode: String,
+    pub level: u8,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub completed: usize,
+    pub total: usize,
+    pub current_object: Option<String>,
+    pub warnings: Vec<String>,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntrospectionRunResult {
+    pub connection_id: String,
+    pub level: u8,
+    pub root_dir: String,
+    pub connection_dir: String,
+    pub manifest_path: String,
+    pub total: usize,
+    pub written: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub removed: usize,
+    pub cancelled: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntrospectionRootMigrationResult {
+    pub moved: usize,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct IntrospectionManifest {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    connection_id: String,
+    #[serde(default)]
+    connection_name: String,
+    #[serde(default)]
+    level: u8,
+    #[serde(default)]
+    objects: BTreeMap<String, ManifestObject>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestObject {
+    object_type: String,
+    database: String,
+    schema: String,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
+    #[serde(default)]
+    level: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FetchKind {
+    Table,
+    Source(ObjectSourceKind),
+}
+
+struct PlannedObject {
+    info: ObjectInfo,
+    database: String,
+    schema: String,
+    object_type: String,
+    key: String,
+    fetch: Option<FetchKind>,
+}
+
+/// Resolves the configured introspection root, or the default `<data_dir>/introspection`.
+pub fn resolve_introspection_root(configured: Option<&str>, data_dir: &Path) -> PathBuf {
+    configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join(DEFAULT_ROOT_DIR_NAME))
+}
+
+/// Default root shown in the settings page.
+pub fn default_introspection_root(data_dir: &Path) -> String {
+    resolve_introspection_root(None, data_dir).to_string_lossy().to_string()
+}
+
+fn sanitize_segment(value: &str, fallback: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            ch if ch.is_control() => '_',
+            ch => ch,
+        })
+        .collect();
+    let trimmed = sanitized.trim().trim_end_matches(['.', ' ']).to_string();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit());
+    let mut result = if reserved { format!("_{trimmed}") } else { trimmed };
+    if result.chars().count() > MAX_SOURCE_SEGMENT_LEN {
+        result = result.chars().take(MAX_SOURCE_SEGMENT_LEN).collect();
+    }
+    result
+}
+
+fn connection_dir_name(config: &ConnectionConfig) -> String {
+    let short_id: String = config.id.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(8).collect();
+    let short_id = if short_id.is_empty() { "conn".to_string() } else { short_id.to_ascii_lowercase() };
+    format!("{}-{}", sanitize_segment(&config.name, "connection"), short_id)
+}
+
+/// Finds the existing directory for a connection (so a renamed connection keeps
+/// its repository instead of creating a second one), or computes the default name.
+fn resolve_connection_dir(root: &Path, config: &ConnectionConfig) -> PathBuf {
+    let short_id: String = config.id.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(8).collect();
+    let suffix = format!("-{}", if short_id.is_empty() { "conn".to_string() } else { short_id.to_ascii_lowercase() });
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if name.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+                    return entry.path();
+                }
+            }
+        }
+    }
+    root.join(connection_dir_name(config))
+}
+
+fn normalize_content(source: &str) -> String {
+    let lf = source.replace("\r\n", "\n").replace('\r', "\n");
+    lf.lines().map(|line| line.trim_end()).collect::<Vec<_>>().join("\n")
+}
+
+fn sha256_hex(content: &str) -> String {
+    format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
+fn short_hash(value: &str) -> String {
+    let hash = sha256_hex(value);
+    hash.chars().take(8).collect()
+}
+
+fn normalized_object_type(raw: &str) -> String {
+    raw.trim().to_ascii_uppercase().replace([' ', '-'], "_")
+}
+
+fn fetch_kind_for(object_type: &str) -> Option<FetchKind> {
+    match object_type {
+        "TABLE" => Some(FetchKind::Table),
+        "VIEW" => Some(FetchKind::Source(ObjectSourceKind::View)),
+        "MATERIALIZED_VIEW" | "MATERIALIZEDVIEW" => Some(FetchKind::Source(ObjectSourceKind::MaterializedView)),
+        "PROCEDURE" => Some(FetchKind::Source(ObjectSourceKind::Procedure)),
+        "FUNCTION" | "FUNCTION_INTERNAL" | "FUNCTION_UDF" => Some(FetchKind::Source(ObjectSourceKind::Function)),
+        "TRIGGER" => Some(FetchKind::Source(ObjectSourceKind::Trigger)),
+        "EVENT" => Some(FetchKind::Source(ObjectSourceKind::Event)),
+        "SEQUENCE" => Some(FetchKind::Source(ObjectSourceKind::Sequence)),
+        "SYNONYM" => Some(FetchKind::Source(ObjectSourceKind::Synonym)),
+        "JOB" => Some(FetchKind::Source(ObjectSourceKind::Job)),
+        "PACKAGE" | "PACKAGE_SPEC" => Some(FetchKind::Source(ObjectSourceKind::Package)),
+        "PACKAGE_BODY" | "PACKAGEBODY" => Some(FetchKind::Source(ObjectSourceKind::PackageBody)),
+        "TYPE" | "TYPE_SPEC" => Some(FetchKind::Source(ObjectSourceKind::Type)),
+        "TYPE_BODY" | "TYPEBODY" => Some(FetchKind::Source(ObjectSourceKind::TypeBody)),
+        _ => None,
+    }
+}
+
+fn is_structural_object(object_type: &str) -> bool {
+    matches!(object_type, "TABLE" | "VIEW" | "MATERIALIZED_VIEW" | "MATERIALIZEDVIEW")
+}
+
+fn group_dir_for(object_type: &str) -> Option<&'static str> {
+    match object_type {
+        "TABLE" => Some("tables"),
+        "VIEW" => Some("views"),
+        "MATERIALIZED_VIEW" | "MATERIALIZEDVIEW" => Some("materialized_views"),
+        "PROCEDURE" | "FUNCTION" | "FUNCTION_INTERNAL" | "FUNCTION_UDF" => Some("routines"),
+        "PACKAGE" | "PACKAGE_SPEC" | "PACKAGE_BODY" | "PACKAGEBODY" => Some("packages"),
+        "TYPE" | "TYPE_SPEC" | "TYPE_BODY" | "TYPEBODY" => Some("types"),
+        "TRIGGER" => Some("triggers"),
+        "EVENT" => Some("events"),
+        "SEQUENCE" => Some("sequences"),
+        "SYNONYM" => Some("synonyms"),
+        "JOB" => Some("jobs"),
+        _ => None,
+    }
+}
+
+fn file_name_for(object_type: &str, name: &str, signature: Option<&str>) -> String {
+    let base = sanitize_segment(name, "object");
+    match object_type {
+        "PACKAGE" | "PACKAGE_SPEC" => format!("{base}.spec.sql"),
+        "PACKAGE_BODY" | "PACKAGEBODY" => format!("{base}.body.sql"),
+        "TYPE" | "TYPE_SPEC" => format!("{base}.spec.sql"),
+        "TYPE_BODY" | "TYPEBODY" => format!("{base}.body.sql"),
+        "PROCEDURE" | "FUNCTION" | "FUNCTION_INTERNAL" | "FUNCTION_UDF" => {
+            match signature.filter(|value| !value.trim().is_empty()) {
+                Some(signature) => format!("{base}__{}.sql", short_hash(signature)),
+                None => format!("{base}.sql"),
+            }
+        }
+        _ => format!("{base}.sql"),
+    }
+}
+
+fn relative_object_path(
+    object_type: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+    signature: Option<&str>,
+) -> Option<String> {
+    let group = group_dir_for(object_type)?;
+    let database_segment = sanitize_segment(database, "default");
+    let schema_segment = sanitize_segment(schema, "default");
+    Some(format!("{database_segment}/{schema_segment}/{group}/{}", file_name_for(object_type, name, signature)))
+}
+
+fn object_key(database: &str, schema: &str, object_type: &str, name: &str, signature: Option<&str>) -> String {
+    format!("{database}\u{1f}{schema}\u{1f}{object_type}\u{1f}{name}\u{1f}{}", signature.unwrap_or(""))
+}
+
+fn safe_join(root: &Path, relative: &str) -> Option<PathBuf> {
+    let mut path = root.to_path_buf();
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(segment) => path.push(segment),
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| format!("Invalid target path: {}", path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("file");
+    let temp = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
+    if let Err(error) = fs::write(&temp, bytes) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("Failed to write {}: {error}", temp.display()));
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("Failed to replace {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+fn read_manifest(connection_dir: &Path) -> IntrospectionManifest {
+    let path = connection_dir.join(MANIFEST_FILE_NAME);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<IntrospectionManifest>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_manifest(connection_dir: &Path, manifest: &IntrospectionManifest) -> Result<(), String> {
+    let path = connection_dir.join(MANIFEST_FILE_NAME);
+    let text = serde_json::to_string_pretty(manifest).map_err(|e| format!("Failed to serialize manifest: {e}"))?;
+    atomic_write(&path, text.as_bytes())
+}
+
+fn disk_content_hash(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    Some(sha256_hex(&normalize_content(&text)))
+}
+
+/// Deletes a DBX-managed source file only when the file on disk still matches
+/// the hash recorded in the manifest, so user-modified/untracked files survive.
+fn remove_managed_file(connection_dir: &Path, entry: &ManifestObject) -> bool {
+    let Some(relative) = entry.path.as_deref() else {
+        return false;
+    };
+    let Some(path) = safe_join(connection_dir, relative) else {
+        return false;
+    };
+    let Some(expected) = entry.hash.as_deref() else {
+        return false;
+    };
+    if disk_content_hash(&path).as_deref() != Some(expected) {
+        return false;
+    }
+    fs::remove_file(&path).is_ok()
+}
+
+async fn fetch_source(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+    signature: Option<&str>,
+    fetch: FetchKind,
+) -> Result<String, String> {
+    match fetch {
+        FetchKind::Table => {
+            schema::get_table_display_ddl_core(state, connection_id, database, schema, name, None).await
+        }
+        FetchKind::Source(kind) => schema::get_object_source_core_with_options(
+            state,
+            connection_id,
+            database,
+            schema,
+            name,
+            kind,
+            signature,
+            None,
+            &Default::default(),
+        )
+        .await
+        .map(|source| source.source),
+    }
+}
+
+fn push_warning(warnings: &mut Vec<String>, message: String) {
+    if warnings.len() < 200 {
+        warnings.push(message);
+    }
+}
+
+async fn resolved_databases(
+    state: &AppState,
+    config: &ConnectionConfig,
+    selected_database: Option<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    if let Some(database) = selected_database.filter(|value| !value.trim().is_empty()) {
+        return vec![database];
+    }
+    let mut databases: Vec<String> = match schema::list_databases_core(state, &config.id).await {
+        Ok(items) => items.into_iter().map(|item| item.name).collect(),
+        Err(error) => {
+            push_warning(warnings, format!("database enumeration failed: {error}"));
+            Vec::new()
+        }
+    };
+    if let Some(visible) = config.visible_databases.as_ref().filter(|items| !items.is_empty()) {
+        let visible: HashSet<String> = visible.iter().cloned().collect();
+        databases.retain(|database| visible.contains(database));
+    }
+    if databases.is_empty() {
+        databases.push(config.database.clone().unwrap_or_default());
+    }
+    databases
+}
+
+async fn resolved_schemas(
+    state: &AppState,
+    config: &ConnectionConfig,
+    database: &str,
+    selected_schemas: Option<Vec<String>>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    if let Some(schemas) = selected_schemas.filter(|items| !items.is_empty()) {
+        return schemas;
+    }
+    let schemas: Vec<String> = match schema::list_schemas_core(state, &config.id, database).await {
+        Ok(items) => items.into_iter().filter(|schema| !schema.trim().is_empty()).collect(),
+        Err(error) => {
+            push_warning(warnings, format!("schema enumeration failed for {database}: {error}"));
+            Vec::new()
+        }
+    };
+    if !schemas.is_empty() {
+        return schemas;
+    }
+    if let Some(default_schema) = config.default_schema.clone().filter(|value| !value.trim().is_empty()) {
+        return vec![default_schema];
+    }
+    vec![String::new()]
+}
+
+async fn plan_objects(
+    state: &AppState,
+    config: &ConnectionConfig,
+    selected_database: Option<String>,
+    selected_schemas: Option<Vec<String>>,
+    warnings: &mut Vec<String>,
+) -> Vec<PlannedObject> {
+    let databases = resolved_databases(state, config, selected_database, warnings).await;
+    let mut planned: Vec<PlannedObject> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for database in databases {
+        let schemas = resolved_schemas(state, config, &database, selected_schemas.clone(), warnings).await;
+        for schema_name in schemas {
+            match schema::list_objects_core(state, &config.id, &database, &schema_name, None, None, None, None, None)
+                .await
+            {
+                Ok(objects) => {
+                    for info in objects {
+                        let object_type = normalized_object_type(&info.object_type);
+                        if object_type.is_empty() {
+                            continue;
+                        }
+                        let signature = info
+                            .signature
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string);
+                        let key = object_key(&database, &schema_name, &object_type, &info.name, signature.as_deref());
+                        if !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        planned.push(PlannedObject {
+                            fetch: fetch_kind_for(&object_type),
+                            info,
+                            database: database.clone(),
+                            schema: schema_name.clone(),
+                            object_type,
+                            key,
+                        });
+                    }
+                }
+                Err(error) => {
+                    let scope =
+                        if schema_name.is_empty() { database.clone() } else { format!("{database}.{schema_name}") };
+                    push_warning(warnings, format!("object enumeration failed for {scope}: {error}"));
+                }
+            }
+        }
+    }
+    planned
+}
+
+pub async fn load_connection_introspection_settings(
+    state: &AppState,
+    connection_id: &str,
+) -> Result<ConnectionIntrospectionSettings, String> {
+    state.storage.load_connection_introspection_settings(connection_id).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_introspection(
+    state: &AppState,
+    connection_id: &str,
+    selected_database: Option<String>,
+    selected_schemas: Option<Vec<String>>,
+    task_id: &str,
+    progress: &(dyn Fn(IntrospectionProgress) + Send + Sync),
+    cancel: Arc<AtomicBool>,
+) -> Result<IntrospectionRunResult, String> {
+    let config = {
+        let configs = state.configs.read().await;
+        configs.get(connection_id).cloned().ok_or_else(|| format!("Connection not found: {connection_id}"))?
+    };
+    let connection_settings = state.storage.load_connection_introspection_settings(connection_id).await?;
+    let level = connection_settings.introspection_level.clamp(1, 3);
+    let desktop_settings = state.storage.load_desktop_settings().await?;
+    let root = resolve_introspection_root(desktop_settings.introspection_root_dir.as_deref(), state.storage.data_dir());
+
+    let connection_guard = connection_lock(connection_id).lock_owned().await;
+    let _connection_guard = connection_guard;
+    let _global_guard = coordinator().read().await;
+
+    let connection_dir = resolve_connection_dir(&root, &config);
+    fs::create_dir_all(&connection_dir)
+        .map_err(|e| format!("Failed to create introspection directory {}: {e}", connection_dir.display()))?;
+    let manifest_path = connection_dir.join(MANIFEST_FILE_NAME);
+
+    let mut manifest = read_manifest(&connection_dir);
+    if manifest.connection_id != config.id {
+        manifest = IntrospectionManifest::default();
+    }
+    manifest.version = MANIFEST_VERSION;
+    manifest.connection_id = config.id.clone();
+    manifest.connection_name = config.name.clone();
+    manifest.level = level;
+    let previous_objects = manifest.objects.clone();
+
+    let mut warnings: Vec<String> = Vec::new();
+    macro_rules! emit_progress {
+        ($phase:expr, $database:expr, $schema_name:expr, $completed:expr, $total:expr, $current_object:expr, $cancelled:expr $(,)?) => {
+            progress(IntrospectionProgress {
+                task_id: task_id.to_string(),
+                connection_id: config.id.clone(),
+                connection_name: config.name.clone(),
+                phase: $phase.to_string(),
+                mode: "full".to_string(),
+                level,
+                database: $database,
+                schema: $schema_name,
+                completed: $completed,
+                total: $total,
+                current_object: $current_object,
+                warnings: warnings.clone(),
+                cancelled: $cancelled,
+            });
+        };
+    }
+
+    emit_progress!("enumerating", None, None, 0, 0, None, false);
+    let planned = plan_objects(state, &config, selected_database, selected_schemas, &mut warnings).await;
+    let total = planned.len();
+    emit_progress!("enumerating", None, None, 0, total, None, false);
+
+    let mut written = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut removed = 0usize;
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut completed = 0usize;
+    let mut cancelled = false;
+
+    for planned_object in planned {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        seen_keys.insert(planned_object.key.clone());
+        let current_object = if planned_object.schema.is_empty() {
+            format!("{}.{}", planned_object.database, planned_object.info.name)
+        } else {
+            format!("{}.{}.{}", planned_object.database, planned_object.schema, planned_object.info.name)
+        };
+        let signature = planned_object
+            .info
+            .signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+
+        let wants_file = match planned_object.fetch.as_ref() {
+            Some(FetchKind::Table) => level >= 2,
+            Some(FetchKind::Source(_)) => {
+                level >= 3 || (level >= 2 && is_structural_object(&planned_object.object_type))
+            }
+            None => false,
+        };
+        let fetch_plan = if wants_file { planned_object.fetch.clone() } else { None };
+
+        let relative_path = if wants_file {
+            relative_object_path(
+                &planned_object.object_type,
+                &planned_object.database,
+                &planned_object.schema,
+                &planned_object.info.name,
+                signature.as_deref(),
+            )
+        } else {
+            None
+        };
+
+        let previous_entry = manifest.objects.get(&planned_object.key).cloned();
+        let mut next_entry = ManifestObject {
+            object_type: planned_object.object_type.clone(),
+            database: planned_object.database.clone(),
+            schema: planned_object.schema.clone(),
+            name: planned_object.info.name.clone(),
+            signature: signature.clone(),
+            path: None,
+            hash: None,
+            level,
+        };
+
+        if let (Some(relative), Some(fetch)) = (relative_path.clone(), fetch_plan) {
+            emit_progress!(
+                "fetching",
+                Some(planned_object.database.clone()),
+                Some(planned_object.schema.clone()),
+                completed,
+                total,
+                Some(current_object.clone()),
+                false,
+            );
+            match fetch_source(
+                state,
+                &config.id,
+                &planned_object.database,
+                &planned_object.schema,
+                &planned_object.info.name,
+                signature.as_deref(),
+                fetch,
+            )
+            .await
+            {
+                Ok(source) => {
+                    let content = normalize_content(&source);
+                    let hash = sha256_hex(&content);
+                    next_entry.path = Some(relative.clone());
+                    next_entry.hash = Some(hash.clone());
+                    let target = safe_join(&connection_dir, &relative)
+                        .ok_or_else(|| format!("Unsafe introspection path: {relative}"))?;
+                    let existing = manifest.objects.get(&planned_object.key);
+                    let same_path = existing.and_then(|entry| entry.path.as_deref()) == Some(relative.as_str());
+                    let existing_file_matches =
+                        same_path && disk_content_hash(&target).as_deref() == Some(hash.as_str());
+                    if existing.and_then(|entry| entry.hash.as_deref()) == Some(hash.as_str()) && existing_file_matches
+                    {
+                        skipped += 1;
+                    } else {
+                        if let Err(error) = atomic_write(&target, content.as_bytes()) {
+                            failed += 1;
+                            push_warning(&mut warnings, format!("{current_object}: {error}"));
+                            if let Some(previous) = previous_entry {
+                                manifest.objects.insert(planned_object.key.clone(), previous);
+                            } else {
+                                manifest.objects.insert(planned_object.key.clone(), next_entry);
+                            }
+                            completed += 1;
+                            emit_progress!(
+                                "fetching",
+                                Some(planned_object.database.clone()),
+                                Some(planned_object.schema.clone()),
+                                completed,
+                                total,
+                                Some(current_object),
+                                false,
+                            );
+                            continue;
+                        }
+                        if let Some(previous) = previous_entry.as_ref() {
+                            if previous.path.as_deref() != Some(relative.as_str())
+                                && remove_managed_file(&connection_dir, previous)
+                            {
+                                removed += 1;
+                            }
+                        }
+                        written += 1;
+                    }
+                }
+                Err(error) => {
+                    failed += 1;
+                    push_warning(&mut warnings, format!("{current_object}: {error}"));
+                    if let Some(previous) = previous_entry {
+                        manifest.objects.insert(planned_object.key.clone(), previous);
+                    } else {
+                        manifest.objects.insert(planned_object.key.clone(), next_entry);
+                    }
+                    completed += 1;
+                    emit_progress!(
+                        "fetching",
+                        Some(planned_object.database.clone()),
+                        Some(planned_object.schema.clone()),
+                        completed,
+                        total,
+                        Some(current_object),
+                        false,
+                    );
+                    continue;
+                }
+            }
+        } else if let Some(previous) = previous_entry.as_ref() {
+            if previous.path.is_some() && remove_managed_file(&connection_dir, previous) {
+                removed += 1;
+            }
+        }
+
+        manifest.objects.insert(planned_object.key.clone(), next_entry);
+        if let Err(error) = write_manifest(&connection_dir, &manifest) {
+            push_warning(&mut warnings, format!("manifest write failed: {error}"));
+        }
+        completed += 1;
+        emit_progress!(
+            "writing",
+            Some(planned_object.database.clone()),
+            Some(planned_object.schema.clone()),
+            completed,
+            total,
+            Some(current_object),
+            false,
+        );
+    }
+
+    if !cancelled {
+        let mut pruned = Vec::new();
+        for (key, entry) in &previous_objects {
+            if !seen_keys.contains(key) {
+                pruned.push((key.clone(), entry.clone()));
+            }
+        }
+        for (key, entry) in pruned {
+            if remove_managed_file(&connection_dir, &entry) {
+                removed += 1;
+            }
+            manifest.objects.remove(&key);
+        }
+    }
+
+    manifest.level = level;
+    write_manifest(&connection_dir, &manifest)?;
+    emit_progress!(if cancelled { "cancelled" } else { "done" }, None, None, completed, total, None, cancelled,);
+
+    Ok(IntrospectionRunResult {
+        connection_id: config.id,
+        level,
+        root_dir: root.to_string_lossy().to_string(),
+        connection_dir: connection_dir.to_string_lossy().to_string(),
+        manifest_path: manifest_path.to_string_lossy().to_string(),
+        total,
+        written,
+        skipped,
+        failed,
+        removed,
+        cancelled,
+        warnings,
+    })
+}
+
+fn absolute_normalized(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    if let Some(parent) = path.parent() {
+        if let Ok(canonical_parent) = fs::canonicalize(parent) {
+            if let Some(name) = path.file_name() {
+                return canonical_parent.join(name);
+            }
+            return canonical_parent;
+        }
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    }
+}
+
+fn copy_dir_recursive(source: &Path, target: &Path) -> Result<(), String> {
+    fs::create_dir_all(target).map_err(|e| format!("Failed to create {}: {e}", target.display()))?;
+    for entry in fs::read_dir(source).map_err(|e| format!("Failed to read {}: {e}", source.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        let destination = target.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &destination)?;
+        } else {
+            fs::copy(entry.path(), &destination)
+                .map_err(|e| format!("Failed to copy {} to {}: {e}", entry.path().display(), destination.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn move_directory(source: &Path, target: &Path) -> Result<(), String> {
+    if target.exists() {
+        return Err(format!("Target already exists: {}", target.display()));
+    }
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            copy_dir_recursive(source, target)?;
+            if let Err(error) = fs::remove_dir_all(source) {
+                let _ = fs::remove_dir_all(target);
+                return Err(format!("Failed to remove source {}: {error}", source.display()));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Moves every per-connection repository under the old root into `new_root`,
+/// then persists the new setting. Cancels/wait for running introspections via
+/// the coordinator write lock.
+pub async fn migrate_introspection_root(
+    state: &AppState,
+    new_root: &str,
+) -> Result<IntrospectionRootMigrationResult, String> {
+    let new_root_text = new_root.trim();
+    if new_root_text.is_empty() {
+        return Err("Introspection root directory must not be empty".to_string());
+    }
+    let _write_guard = coordinator().write().await;
+    let mut desktop_settings = state.storage.load_desktop_settings().await?;
+    let old_root =
+        resolve_introspection_root(desktop_settings.introspection_root_dir.as_deref(), state.storage.data_dir());
+    let new_path = PathBuf::from(new_root_text);
+
+    let old_abs = absolute_normalized(&old_root);
+    let new_abs = absolute_normalized(&new_path);
+    let old_cmp = old_abs.to_string_lossy().to_ascii_lowercase();
+    let new_cmp = new_abs.to_string_lossy().to_ascii_lowercase();
+    if old_cmp == new_cmp {
+        desktop_settings.introspection_root_dir = Some(new_root_text.to_string());
+        state.storage.save_desktop_settings(&desktop_settings).await?;
+        return Ok(IntrospectionRootMigrationResult {
+            moved: 0,
+            from: old_root.to_string_lossy().to_string(),
+            to: new_path.to_string_lossy().to_string(),
+        });
+    }
+    if new_cmp.starts_with(&format!("{old_cmp}{}", std::path::MAIN_SEPARATOR))
+        || old_cmp.starts_with(&format!("{new_cmp}{}", std::path::MAIN_SEPARATOR))
+        || new_cmp.starts_with(&format!("{old_cmp}/"))
+        || old_cmp.starts_with(&format!("{new_cmp}/"))
+    {
+        return Err("The new introspection root must not be nested inside the old root (or vice versa)".to_string());
+    }
+
+    fs::create_dir_all(&new_path).map_err(|e| format!("Failed to create {}: {e}", new_path.display()))?;
+    let mut directories: Vec<PathBuf> = Vec::new();
+    if old_root.is_dir() {
+        for entry in fs::read_dir(&old_root).map_err(|e| format!("Failed to read {}: {e}", old_root.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            // Only migrate directories DBX created for introspection; unrelated
+            // folders under a user-chosen root must stay untouched.
+            if path.is_dir() && path.join(MANIFEST_FILE_NAME).is_file() {
+                directories.push(path);
+            }
+        }
+    }
+    directories.sort();
+    for directory in &directories {
+        let Some(name) = directory.file_name() else { continue };
+        let target = new_path.join(name);
+        if target.exists() {
+            return Err(format!("Target directory already exists: {}", target.display()));
+        }
+    }
+
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for directory in &directories {
+        let name = directory.file_name().unwrap_or_default();
+        let target = new_path.join(name);
+        if let Err(error) = move_directory(directory, &target) {
+            for (source, destination) in moved.iter().rev() {
+                let _ = move_directory(destination, source);
+            }
+            return Err(error);
+        }
+        moved.push((directory.clone(), target));
+    }
+
+    desktop_settings.introspection_root_dir = Some(new_root_text.to_string());
+    if let Err(error) = state.storage.save_desktop_settings(&desktop_settings).await {
+        for (source, destination) in moved.iter().rev() {
+            let _ = move_directory(destination, source);
+        }
+        return Err(error);
+    }
+
+    Ok(IntrospectionRootMigrationResult {
+        moved: moved.len(),
+        from: old_root.to_string_lossy().to_string(),
+        to: new_path.to_string_lossy().to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_root_uses_default_under_data_dir() {
+        let root = resolve_introspection_root(None, Path::new("/data/dbx"));
+        assert_eq!(root, Path::new("/data/dbx/introspection"));
+        let custom = resolve_introspection_root(Some("  /tmp/repos  "), Path::new("/data/dbx"));
+        assert_eq!(custom, Path::new("/tmp/repos"));
+    }
+
+    #[test]
+    fn sanitize_segment_handles_invalid_and_reserved_names() {
+        assert_eq!(sanitize_segment("a/b:c", "fallback"), "a_b_c");
+        assert_eq!(sanitize_segment("CON", "fallback"), "_CON");
+        assert_eq!(sanitize_segment("  ", "fallback"), "fallback");
+        assert_eq!(sanitize_segment("pkg.", "fallback"), "pkg");
+    }
+
+    #[test]
+    fn relative_paths_separate_kinds_and_overloads() {
+        assert_eq!(
+            relative_object_path("PACKAGE", "DB1", "HR", "EMP_PKG", None).as_deref(),
+            Some("DB1/HR/packages/EMP_PKG.spec.sql")
+        );
+        assert_eq!(
+            relative_object_path("PACKAGE_BODY", "DB1", "HR", "EMP_PKG", None).as_deref(),
+            Some("DB1/HR/packages/EMP_PKG.body.sql")
+        );
+        let overload_a = relative_object_path("PROCEDURE", "DB1", "HR", "P", Some("p(a number)")).unwrap();
+        let overload_b = relative_object_path("PROCEDURE", "DB1", "HR", "P", Some("p(b varchar2)")).unwrap();
+        assert_ne!(overload_a, overload_b);
+        assert!(overload_a.starts_with("DB1/HR/routines/P__"));
+        assert_eq!(relative_object_path("TABLE", "DB1", "HR", "EMP", None).as_deref(), Some("DB1/HR/tables/EMP.sql"));
+        assert_eq!(relative_object_path("INDEX", "DB1", "HR", "IDX", None), None);
+    }
+
+    #[test]
+    fn normalize_content_uses_lf_and_trims_trailing_whitespace() {
+        assert_eq!(normalize_content("a  \r\nb\t\r\n\r\n"), "a\nb\n");
+        assert_eq!(sha256_hex(&normalize_content("a\r\nb")), sha256_hex(&normalize_content("a\nb")));
+    }
+
+    #[test]
+    fn safe_join_rejects_parent_and_absolute_paths() {
+        let root = Path::new("/data/repo");
+        assert_eq!(safe_join(root, "a/b.sql"), Some(root.join("a").join("b.sql")));
+        assert_eq!(safe_join(root, "../escape.sql"), None);
+        assert_eq!(safe_join(root, "/abs.sql"), None);
+    }
+
+    #[test]
+    fn manifest_roundtrips_without_timestamps() {
+        let mut manifest = IntrospectionManifest {
+            version: MANIFEST_VERSION,
+            connection_id: "conn".to_string(),
+            connection_name: "Conn".to_string(),
+            level: 3,
+            objects: BTreeMap::new(),
+        };
+        manifest.objects.insert(
+            "k".to_string(),
+            ManifestObject {
+                object_type: "TABLE".to_string(),
+                database: "DB".to_string(),
+                schema: "HR".to_string(),
+                name: "EMP".to_string(),
+                signature: None,
+                path: Some("DB/HR/tables/EMP.sql".to_string()),
+                hash: Some("abc".to_string()),
+                level: 3,
+            },
+        );
+        let text = serde_json::to_string(&manifest).unwrap();
+        assert!(!text.contains("timestamp"));
+        let decoded: IntrospectionManifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(decoded.objects["k"].path.as_deref(), Some("DB/HR/tables/EMP.sql"));
+    }
+}
