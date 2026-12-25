@@ -2,7 +2,8 @@
 import ToolbarSettingsList from "@/components/editor/ToolbarSettingsList.vue";
 import { TOOLBAR_SETTINGS_GROUPS, toolbarGroupOrder, replaceToolbarItemOrder, mergeToolbarItemOrder, type ToolbarSettingsGroup, type ToolbarItemKey, type ToolbarMenuItemKey } from "@/lib/settings/toolbarCustomization";
 import { SIDEBAR_HOVER_DELAY_MIN, SIDEBAR_HOVER_DELAY_MAX, normalizeSidebarHoverDelay } from "@/lib/sidebar/sidebarHoverSettings";
-import { cleanupMcpHistoryRetention, loadMcpHistoryRetentionLimit, saveMcpHistoryRetentionLimit } from "@/lib/backend/api";
+import { cleanupMcpHistoryRetention, introspectionDefaultRootDir, loadMcpHistoryRetentionLimit, migrateIntrospectionRoot, saveMcpHistoryRetentionLimit } from "@/lib/backend/api";
+import { cancelActiveIntrospectionTasks, startIntrospectionForAllConnections } from "@/lib/introspection/introspectionRunner";
 import { HISTORY_RETENTION_LIMITS, useHistoryRetentionSetting } from "@/composables/useHistoryRetentionSetting";
 import { appUpdateCheckError, deriveAppUpdateStatus } from "@/composables/useAppUpdater";
 import { ref, watch, shallowRef, computed, onMounted, onUnmounted, nextTick } from "vue";
@@ -153,6 +154,7 @@ import {
   type SidebarConnectionIconStyle,
   MAX_COMPLETION_AUTO_ACTIVATION_DELAY_MS,
   MIN_COMPLETION_AUTO_ACTIVATION_DELAY_MS,
+  type MetadataCacheScheme,
 } from "@/stores/settingsStore";
 import { EDITOR_FONT_FAMILY_CSS_VAR, EDITOR_FONT_SIZE_CSS_VAR, createRunStatementButtonDom, loadEditorTheme, editorFontTheme } from "@/lib/editor/editorThemes";
 import { MAX_SQL_EDITOR_LINE_HEIGHT, MIN_SQL_EDITOR_LINE_HEIGHT, SQL_EDITOR_LINE_HEIGHT_CSS_VAR } from "@/lib/editor/sqlEditorLineHeight";
@@ -955,6 +957,12 @@ const duckDbWorkerStartupCaptured = ref(false);
 const duckDbRestarting = ref(false);
 const editSidebarTablePageSize = ref(settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE);
 const editSidebarMetadataCacheOnly = ref(settingsStore.desktopSettings.sidebar_metadata_cache_only === true);
+const editMetadataCacheScheme = ref<MetadataCacheScheme>(settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy");
+const editIntrospectionRootDir = ref(settingsStore.desktopSettings.introspection_root_dir ?? "");
+const defaultIntrospectionRootDir = ref("");
+const cacheSchemeConfirmOpen = ref(false);
+const rootMigrationConfirmOpen = ref(false);
+const introspectionRootMigrating = ref(false);
 const debugLogCopied = ref(false);
 const debugLogDownloaded = ref(false);
 const editShowColumnCommentsInHeader = ref(settingsStore.editorSettings.showColumnCommentsInHeader);
@@ -2790,6 +2798,15 @@ watch(
       editDuckDbWorkerProcessIsolation.value = settingsStore.desktopSettings.duckdb_worker_process_isolation;
       editSidebarTablePageSize.value = settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
       editSidebarMetadataCacheOnly.value = settingsStore.desktopSettings.sidebar_metadata_cache_only === true;
+      editMetadataCacheScheme.value = settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
+      editIntrospectionRootDir.value = settingsStore.desktopSettings.introspection_root_dir ?? "";
+      if (isTauriRuntime()) {
+        void introspectionDefaultRootDir()
+          .then((value) => {
+            defaultIntrospectionRootDir.value = value;
+          })
+          .catch(() => undefined);
+      }
     } else {
       historyRetention.discard();
       mcpHistoryRetention.discard();
@@ -3090,11 +3107,80 @@ function hasChanges(): boolean {
     normalizeDuckDbWorkerMaxProcesses(editDuckDbWorkerMaxProcesses.value) !== settingsStore.desktopSettings.duckdb_worker_max_processes ||
     editSidebarTablePageSize.value !== (settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE) ||
     editSidebarMetadataCacheOnly.value !== (settingsStore.desktopSettings.sidebar_metadata_cache_only === true) ||
+    editMetadataCacheScheme.value !== (settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy") ||
+    editIntrospectionRootDir.value.trim() !== (settingsStore.desktopSettings.introspection_root_dir ?? "").trim() ||
     mcpPolicyHasUnsavedChanges()
   );
 }
 
-async function persistSettings() {
+let pendingCacheSchemeConfirm: ((ok: boolean) => void) | null = null;
+let pendingRootMigrationConfirm: ((ok: boolean) => void) | null = null;
+
+function resolveCacheSchemeConfirm(ok: boolean) {
+  const resolve = pendingCacheSchemeConfirm;
+  pendingCacheSchemeConfirm = null;
+  cacheSchemeConfirmOpen.value = false;
+  resolve?.(ok);
+}
+
+function resolveRootMigrationConfirm(ok: boolean) {
+  const resolve = pendingRootMigrationConfirm;
+  pendingRootMigrationConfirm = null;
+  rootMigrationConfirmOpen.value = false;
+  resolve?.(ok);
+}
+
+function waitForCacheSchemeConfirm(): Promise<boolean> {
+  cacheSchemeConfirmOpen.value = true;
+  return new Promise<boolean>((resolve) => {
+    pendingCacheSchemeConfirm = resolve;
+  });
+}
+
+function waitForRootMigrationConfirm(): Promise<boolean> {
+  rootMigrationConfirmOpen.value = true;
+  return new Promise<boolean>((resolve) => {
+    pendingRootMigrationConfirm = resolve;
+  });
+}
+
+const cacheSchemeSwitchMessage = computed(() => (editMetadataCacheScheme.value === "datagrip" ? t("settings.metadataCacheSchemeSwitchLegacyToDatagrip") : t("settings.metadataCacheSchemeSwitchDatagripToLegacy")));
+
+const rootMigrationFrom = computed(() => settingsStore.desktopSettings.introspection_root_dir?.trim() || defaultIntrospectionRootDir.value || t("settings.introspectionRootDirDefault"));
+const rootMigrationTo = computed(() => editIntrospectionRootDir.value.trim() || defaultIntrospectionRootDir.value || t("settings.introspectionRootDirDefault"));
+
+async function persistSettings(): Promise<boolean> {
+  if (hasApplyBlocker.value) return false;
+  const currentScheme: MetadataCacheScheme = settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
+  const schemeChanged = editMetadataCacheScheme.value !== currentScheme;
+  const rootChanged = editIntrospectionRootDir.value.trim() !== (settingsStore.desktopSettings.introspection_root_dir ?? "").trim();
+  if (schemeChanged) {
+    const confirmed = await waitForCacheSchemeConfirm();
+    if (!confirmed) return false;
+  }
+  if (rootChanged) {
+    const confirmed = await waitForRootMigrationConfirm();
+    if (!confirmed) return false;
+  }
+  if (rootChanged) {
+    cancelActiveIntrospectionTasks();
+    introspectionRootMigrating.value = true;
+    try {
+      let targetRoot = editIntrospectionRootDir.value.trim();
+      if (!targetRoot) {
+        targetRoot = defaultIntrospectionRootDir.value || (await introspectionDefaultRootDir());
+      }
+      const result = await migrateIntrospectionRoot(targetRoot);
+      toast(t("settings.introspectionRootDirMigrateSuccess", { count: result.moved }));
+    } finally {
+      introspectionRootMigrating.value = false;
+    }
+  }
+  await persistSettingsNow();
+  return true;
+}
+
+async function persistSettingsNow() {
   if (hasApplyBlocker.value) return;
   await historyRetention.save();
   await mcpHistoryRetention.save();
@@ -3148,6 +3234,7 @@ async function persistSettings() {
     void clearBackgroundImage(cleanupPath).catch(() => {});
   }
   const metadataCacheMaxMemoryMb = normalizeMetadataCacheMemoryMb(editMetadataCacheMaxMemoryMb.value);
+  const previousCacheScheme: MetadataCacheScheme = settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
   await settingsStore.updateDesktopSettings({
     show_tray_icon: editShowTrayIcon.value,
     linux_floating_frame_enabled: editLinuxFloatingFrameEnabled.value,
@@ -3160,19 +3247,31 @@ async function persistSettings() {
     duckdb_worker_max_processes: normalizeDuckDbWorkerMaxProcesses(editDuckDbWorkerMaxProcesses.value),
     sidebar_table_page_size: editSidebarTablePageSize.value,
     sidebar_metadata_cache_only: editSidebarMetadataCacheOnly.value,
+    metadata_cache_scheme: editMetadataCacheScheme.value,
+    introspection_root_dir: editIntrospectionRootDir.value.trim() || null,
   });
   editMetadataCacheMaxMemoryMb.value = settingsStore.desktopSettings.metadata_cache_max_memory_mb;
   // 同理：≤0 会被 normalizeDesktopSettings 回退默认值，回填草稿避免 hasChanges() 粘住
   // （与 #9881 快捷键 / #13233 超时同一类）。
   editSidebarTablePageSize.value = settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
   editSidebarMetadataCacheOnly.value = settingsStore.desktopSettings.sidebar_metadata_cache_only === true;
+  editMetadataCacheScheme.value = settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
+  editIntrospectionRootDir.value = settingsStore.desktopSettings.introspection_root_dir ?? "";
+  const cacheSchemeChanged = previousCacheScheme !== editMetadataCacheScheme.value;
   desktopCloseBehaviorResetPending.value = false;
   hasImportedSettingsPendingApply.value = false;
-  if (sidebarObjectDisplayChanged) {
+  let startedIntrospection = 0;
+  if (cacheSchemeChanged && editMetadataCacheScheme.value === "datagrip") {
+    startedIntrospection = startIntrospectionForAllConnections();
+  } else if (cacheSchemeChanged) {
+    cancelActiveIntrospectionTasks();
+  }
+  if (sidebarObjectDisplayChanged || cacheSchemeChanged) {
     await connectionStore.refreshAllTree();
   } else if (sidebarTablePageSizeChanged) {
     await connectionStore.refreshSidebarObjectPagination();
   }
+  if (startedIntrospection > 0) toast(t("settings.introspectionAutoStarted", { count: startedIntrospection }));
   await commitMcpPolicyDraft();
 }
 
@@ -3188,8 +3287,7 @@ function applySettingsErrorToast(error: unknown) {
 // once the settings are actually saved.
 async function applySettingsForResult(): Promise<boolean> {
   try {
-    await persistSettings();
-    return true;
+    return await persistSettings();
   } catch (error) {
     applySettingsErrorToast(error);
     return false;
@@ -3226,7 +3324,7 @@ async function restartDbxForDuckDbIsolation() {
   if (duckDbRestarting.value || hasApplyBlocker.value || isWeb) return;
   duckDbRestarting.value = true;
   try {
-    await persistSettings();
+    if (!(await persistSettings())) return;
     await relaunchApp();
   } catch (e: any) {
     toast(t("settings.restartDbxFailed", { error: e?.message || String(e) }), 5000);
@@ -3337,9 +3435,12 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editIconTheme.value = DEFAULT_DESKTOP_SETTINGS.icon_theme;
     editDebugLoggingEnabled.value = DEFAULT_DESKTOP_SETTINGS.debug_logging_enabled;
     editMetadataCacheMaxMemoryMb.value = DEFAULT_DESKTOP_SETTINGS.metadata_cache_max_memory_mb;
-  } else if (tab === "navigation") {
+  } else if (tab === "cache") {
     editSidebarTablePageSize.value = DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
     editSidebarMetadataCacheOnly.value = DEFAULT_DESKTOP_SETTINGS.sidebar_metadata_cache_only === true;
+    editMetadataCacheScheme.value = "legacy";
+    editIntrospectionRootDir.value = "";
+  } else if (tab === "navigation") {
     editSidebarActivation.value = DEFAULT_EDITOR_SETTINGS.sidebarActivation;
     editSidebarColumnDoubleClickAction.value = DEFAULT_EDITOR_SETTINGS.sidebarColumnDoubleClickAction;
     editSidebarObjectDisplay.value = DEFAULT_EDITOR_SETTINGS.sidebarObjectDisplay;
@@ -3556,6 +3657,8 @@ function resetAllDefaults() {
   editDuckDbWorkerMaxProcesses.value = DEFAULT_DESKTOP_SETTINGS.duckdb_worker_max_processes;
   editSidebarTablePageSize.value = DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
   editSidebarMetadataCacheOnly.value = DEFAULT_DESKTOP_SETTINGS.sidebar_metadata_cache_only === true;
+  editMetadataCacheScheme.value = "legacy";
+  editIntrospectionRootDir.value = "";
   editShowColumnCommentsInHeader.value = DEFAULT_EDITOR_SETTINGS.showColumnCommentsInHeader;
   editDataGridColumnCommentsInInfoArea.value = DEFAULT_EDITOR_SETTINGS.dataGridColumnCommentsInInfoArea;
   editShowColumnTypesInHeader.value = DEFAULT_EDITOR_SETTINGS.showColumnTypesInHeader;
@@ -4331,6 +4434,19 @@ async function pickCustomSkillRoot() {
   await settingsStore.updateDesktopSettings({ custom_ai_skill_root: selected });
 }
 
+async function pickIntrospectionRootDir() {
+  if (!isTauriRuntime()) return;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: t("settings.introspectionRootDirChoose"),
+    defaultPath: editIntrospectionRootDir.value.trim() || defaultIntrospectionRootDir.value || undefined,
+  });
+  if (typeof selected !== "string" || !selected.trim()) return;
+  editIntrospectionRootDir.value = selected.trim();
+}
+
 const activeSettingsTab = ref("appearance");
 const settingsContentScrollRef = ref<HTMLElement | null>(null);
 const isWeb = !isTauriRuntime();
@@ -4374,6 +4490,7 @@ const settingsCategoryNav = computed<{ value: SettingsCategory; label: string }[
   { value: "editor", label: t("settings.editorTab") },
   { value: "formatter", label: t("settings.sqlFormatterTab") },
   { value: "navigation", label: t("settings.navigationTab") },
+  { value: "cache", label: t("settings.cacheTab") },
   { value: "data", label: t("settings.dataTab") },
   { value: "backups" as const, label: t("databaseBackup.title") },
   { value: "tunnels", label: t("settings.tunnelsTab") },
@@ -4386,7 +4503,7 @@ const settingsCategoryNav = computed<{ value: SettingsCategory; label: string }[
   ...(isWeb ? [{ value: "security" as const, label: t("settings.securityTab") }] : []),
   { value: "about", label: t("settings.aboutTab") },
 ]);
-const settingsTabsWithApplyFooter = new Set<SettingsCategory>(["editor", "formatter", "appearance", "navigation", "data", "shortcuts", "snippets", "updates"]);
+const settingsTabsWithApplyFooter = new Set<SettingsCategory>(["editor", "formatter", "appearance", "navigation", "cache", "data", "shortcuts", "snippets", "updates"]);
 
 function hasSettingsApplyFooter(value: SettingsCategory): boolean {
   return settingsTabsWithApplyFooter.has(value);
@@ -4780,6 +4897,7 @@ function applyImportedDesktopSettings(desktop: Partial<TransferableDesktopSettin
   if (desktop.duckdb_worker_max_processes !== undefined) editDuckDbWorkerMaxProcesses.value = desktop.duckdb_worker_max_processes;
   if (desktop.sidebar_table_page_size !== undefined) editSidebarTablePageSize.value = desktop.sidebar_table_page_size;
   if (desktop.sidebar_metadata_cache_only !== undefined) editSidebarMetadataCacheOnly.value = desktop.sidebar_metadata_cache_only === true;
+  if (desktop.metadata_cache_scheme !== undefined) editMetadataCacheScheme.value = desktop.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
 }
 
 // The app-wide theme mode has no draft state: it applies immediately through
@@ -4815,6 +4933,7 @@ function importedDesktopKeysTouchDraft(desktop: Partial<TransferableDesktopSetti
   if (desktop.duckdb_worker_max_processes !== undefined && editDuckDbWorkerMaxProcesses.value !== settingsStore.desktopSettings.duckdb_worker_max_processes) return true;
   if (desktop.sidebar_table_page_size !== undefined && editSidebarTablePageSize.value !== (settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE)) return true;
   if (desktop.sidebar_metadata_cache_only !== undefined && editSidebarMetadataCacheOnly.value !== (settingsStore.desktopSettings.sidebar_metadata_cache_only === true)) return true;
+  if (desktop.metadata_cache_scheme !== undefined && editMetadataCacheScheme.value !== (settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy")) return true;
   return false;
 }
 
@@ -7013,6 +7132,8 @@ watch(
       }
       editSidebarTablePageSize.value = settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE;
       editSidebarMetadataCacheOnly.value = settingsStore.desktopSettings.sidebar_metadata_cache_only === true;
+      editMetadataCacheScheme.value = settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
+      editIntrospectionRootDir.value = settingsStore.desktopSettings.introspection_root_dir ?? "";
       webdavPassword.value = "";
       snippetToken.value = "";
       snippetPassphrase.value = "";
@@ -11248,37 +11369,76 @@ onUnmounted(() => {
                 </div>
                 <Switch id="sidebar-copy-table-name-include-schema" v-model="editSidebarCopyTableNameIncludeSchema" class="mt-0.5" />
               </div>
-              <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+            </section>
+
+            <!-- Cache Tab -->
+            <section v-else-if="activeSettingsTab === 'cache'" data-settings-search-id="cache" :class="['flex flex-col gap-5 py-2', settingsSearchTargetClass('cache')]">
+              <div class="settings-item space-y-3 rounded-md border bg-muted/20 px-3 py-3">
                 <div class="space-y-1">
-                  <Label for="sidebar-table-page-size">{{ t("settings.sidebarTablePageSize") }}</Label>
-                  <p class="text-xs text-muted-foreground">
-                    {{ t("settings.sidebarTablePageSizeDescription") }}
-                  </p>
+                  <Label>{{ t("settings.metadataCacheScheme") }}</Label>
+                  <p class="text-xs text-muted-foreground">{{ t("settings.metadataCacheSchemeDescription") }}</p>
                 </div>
-                <Input
-                  id="sidebar-table-page-size"
-                  type="number"
-                  class="w-24 text-right"
-                  :min="100"
-                  :max="10000"
-                  :step="100"
-                  :model-value="editSidebarTablePageSize"
-                  @update:model-value="
-                    (value: string | number) => {
-                      const n = typeof value === 'string' ? parseInt(value) : value;
-                      if (!isNaN(n)) editSidebarTablePageSize = n;
-                    }
-                  "
-                />
+                <div class="grid grid-cols-2 gap-2">
+                  <Button type="button" variant="outline" class="h-auto justify-start overflow-hidden whitespace-normal border p-3 text-left" :class="editMetadataCacheScheme === 'legacy' ? 'dbx-choice-selected' : ''" @click="editMetadataCacheScheme = 'legacy'">
+                    <div class="text-left">
+                      <div class="text-sm font-medium">{{ t("settings.metadataCacheSchemeLegacy") }}</div>
+                      <div class="mt-1 text-xs font-normal text-muted-foreground">{{ t("settings.metadataCacheSchemeLegacyDescription") }}</div>
+                    </div>
+                  </Button>
+                  <Button type="button" variant="outline" class="h-auto justify-start overflow-hidden whitespace-normal border p-3 text-left" :class="editMetadataCacheScheme === 'datagrip' ? 'dbx-choice-selected' : ''" @click="editMetadataCacheScheme = 'datagrip'">
+                    <div class="text-left">
+                      <div class="text-sm font-medium">{{ t("settings.metadataCacheSchemeDatagrip") }}</div>
+                      <div class="mt-1 text-xs font-normal text-muted-foreground">{{ t("settings.metadataCacheSchemeDatagripDescription") }}</div>
+                    </div>
+                  </Button>
+                </div>
               </div>
-              <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
-                <div class="space-y-1">
-                  <Label for="sidebar-metadata-cache-only">{{ t("settings.sidebarMetadataCacheOnly") }}</Label>
-                  <p class="text-xs text-muted-foreground">
-                    {{ t("settings.sidebarMetadataCacheOnlyDescription") }}
-                  </p>
+
+              <template v-if="editMetadataCacheScheme === 'legacy'">
+                <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                  <div class="space-y-1">
+                    <Label for="sidebar-table-page-size">{{ t("settings.sidebarTablePageSize") }}</Label>
+                    <p class="text-xs text-muted-foreground">
+                      {{ t("settings.sidebarTablePageSizeDescription") }}
+                    </p>
+                  </div>
+                  <Input
+                    id="sidebar-table-page-size"
+                    type="number"
+                    class="w-24 text-right"
+                    :min="100"
+                    :max="10000"
+                    :step="100"
+                    :model-value="editSidebarTablePageSize"
+                    @update:model-value="
+                      (value: string | number) => {
+                        const n = typeof value === 'string' ? parseInt(value) : value;
+                        if (!isNaN(n)) editSidebarTablePageSize = n;
+                      }
+                    "
+                  />
                 </div>
-                <Switch id="sidebar-metadata-cache-only" v-model="editSidebarMetadataCacheOnly" class="mt-0.5" />
+                <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                  <div class="space-y-1">
+                    <Label for="sidebar-metadata-cache-only">{{ t("settings.sidebarMetadataCacheOnly") }}</Label>
+                    <p class="text-xs text-muted-foreground">
+                      {{ t("settings.sidebarMetadataCacheOnlyDescription") }}
+                    </p>
+                  </div>
+                  <Switch id="sidebar-metadata-cache-only" v-model="editSidebarMetadataCacheOnly" class="mt-0.5" />
+                </div>
+              </template>
+
+              <div v-else class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                <div class="min-w-0 space-y-1">
+                  <Label for="introspection-root-dir">{{ t("settings.introspectionRootDir") }}</Label>
+                  <p class="text-xs text-muted-foreground">{{ t("settings.introspectionRootDirDescription") }}</p>
+                </div>
+                <div class="flex min-w-0 shrink-0 items-center gap-2">
+                  <Input id="introspection-root-dir" v-model="editIntrospectionRootDir" class="w-72 max-w-[36vw] text-xs" :placeholder="defaultIntrospectionRootDir || t('settings.introspectionRootDirDefault')" :title="editIntrospectionRootDir || defaultIntrospectionRootDir" />
+                  <Button type="button" variant="outline" size="sm" @click="pickIntrospectionRootDir">{{ t("settings.introspectionRootDirChoose") }}</Button>
+                  <Button v-if="editIntrospectionRootDir" type="button" variant="ghost" size="sm" @click="editIntrospectionRootDir = ''">{{ t("settings.introspectionRootDirDefault") }}</Button>
+                </div>
               </div>
             </section>
 
@@ -15477,6 +15637,39 @@ LIMIT 100;</pre>
       @update:open="onMcpPolicyConfirmationOpenChange"
       @confirm="confirmMcpPolicyChange"
     />
+
+    <Dialog :open="cacheSchemeConfirmOpen" @update:open="(value: boolean) => !value && resolveCacheSchemeConfirm(false)">
+      <DialogContent class="sm:max-w-[460px]" @interact-outside.prevent>
+        <DialogHeader>
+          <DialogTitle>{{ t("settings.metadataCacheSchemeSwitchTitle") }}</DialogTitle>
+        </DialogHeader>
+        <p class="text-sm text-muted-foreground">{{ cacheSchemeSwitchMessage }}</p>
+        <DialogFooter class="gap-2">
+          <Button variant="outline" size="sm" @click="resolveCacheSchemeConfirm(false)">{{ t("common.cancel") }}</Button>
+          <Button size="sm" @click="resolveCacheSchemeConfirm(true)">{{ t("settings.metadataCacheSchemeSwitchConfirm") }}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <Dialog :open="rootMigrationConfirmOpen" @update:open="(value: boolean) => !value && resolveRootMigrationConfirm(false)">
+      <DialogContent class="sm:max-w-[500px]" @interact-outside.prevent>
+        <DialogHeader>
+          <DialogTitle>{{ t("settings.introspectionRootDirMigrateTitle") }}</DialogTitle>
+        </DialogHeader>
+        <p class="text-sm text-muted-foreground">{{ t("settings.introspectionRootDirMigrateMessage", { from: rootMigrationFrom, to: rootMigrationTo }) }}</p>
+        <DialogFooter class="gap-2">
+          <Button variant="outline" size="sm" @click="resolveRootMigrationConfirm(false)">{{ t("common.cancel") }}</Button>
+          <Button size="sm" @click="resolveRootMigrationConfirm(true)">{{ t("settings.introspectionRootDirMigrateConfirm") }}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <div v-if="introspectionRootMigrating" class="fixed inset-0 z-[200] flex items-center justify-center bg-background/80 backdrop-blur-sm" role="alert" aria-live="assertive">
+      <div class="flex items-center gap-2 rounded-md border bg-background px-4 py-3 text-sm shadow-lg">
+        <Loader2 class="h-4 w-4 animate-spin" />
+        <span>{{ t("settings.introspectionRootDirMigrateInProgress") }}</span>
+      </div>
+    </div>
 
     <!-- Unsaved settings confirmation: guards every close path (Escape, outside click, the X button, and the footer "Close" button) so an unapplied draft is never silently discarded. -->
     <Dialog :open="showUnsavedSettingsCloseConfirm" @update:open="(value: boolean) => !value && cancelUnsavedSettingsClose()">

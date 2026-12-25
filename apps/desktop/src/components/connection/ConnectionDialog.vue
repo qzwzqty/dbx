@@ -452,6 +452,7 @@ const connectionErrorDetail = ref("");
 const testResultCopied = ref(false);
 const connectionErrorCopied = ref(false);
 const editingId = ref<string | null>(null);
+const introspectionLevel = ref<"1" | "2" | "3">("1");
 const pluginFormValues = ref<Record<string, PluginFormFieldValue>>({});
 const pluginLoadError = ref("");
 const runningPluginActionId = ref<string | null>(null);
@@ -3363,6 +3364,31 @@ function connectionUpdateExternalConfigPreserved(config: Pick<ConnectionConfig, 
   return patchedPort === undefined || patchedPort === config.port;
 }
 
+async function loadIntrospectionLevelForConnection(connectionId: string) {
+  try {
+    const settings = await api.loadConnectionIntrospectionSettings(connectionId);
+    if (editingId.value === connectionId) {
+      introspectionLevel.value = (settings.introspectionLevel === 2 || settings.introspectionLevel === 3 ? String(settings.introspectionLevel) : "1") as "1" | "2" | "3";
+    }
+  } catch {
+    if (editingId.value === connectionId) introspectionLevel.value = "1";
+  }
+}
+
+async function saveIntrospectionLevelForConnection(connectionId: string) {
+  const current = await api.loadConnectionIntrospectionSettings(connectionId).catch(() => ({
+    introspectionLevel: 1 as const,
+    writeOnOpen: true,
+    gitEnabled: false,
+    gitAutoCommit: false,
+  }));
+  const level = Number(introspectionLevel.value);
+  await api.saveConnectionIntrospectionSettings(connectionId, {
+    ...current,
+    introspectionLevel: (level === 2 || level === 3 ? level : 1) as 1 | 2 | 3,
+  });
+}
+
 watch(
   [() => props.editConfig, open],
   ([savedConfig, isOpen], [, wasOpen]) => {
@@ -3395,6 +3421,7 @@ watch(
       const oceanbaseMode = profile === "oceanbase" ? oceanbaseSubModeFromConfig(config) : "mysql";
       const oceanbasePatch = profile === "oceanbase" ? oceanbaseModeConnectionPatch(oceanbaseMode) : null;
       editingId.value = config.id;
+      void loadIntrospectionLevelForConnection(config.id);
       const profileConfig = driverProfiles[profile];
       // Only the legacy MySQL-backed TDengine profile treated 6030 as a migration default.
       const useTdengineDefaultPort = profile === "tdengine" && (config.port === 0 || (config.db_type === "mysql" && config.port === 6030));
@@ -3571,6 +3598,7 @@ watch(
       appliedConnectionUpdate = null;
       clearSavedDatabaseInfo();
       editingId.value = null;
+      introspectionLevel.value = "1";
       selectedConnectionGroupId.value = initialConnectionGroupId();
       form.value = defaultForm();
       redisKeyTemplatesText.value = "";
@@ -7507,6 +7535,7 @@ async function save(options: SaveConnectionOptions = {}): Promise<boolean> {
       await store.updateConnection(updated);
       savedConfig = updated;
       connectionSaved = true;
+      await saveIntrospectionLevelForConnection(savedConfig.id);
       if (changedSqlSaveDirectory !== undefined) {
         saveSqlFileDefaultSaveDirectory(updated.id, changedSqlSaveDirectory);
         initialSqlSaveDirectory = changedSqlSaveDirectory;
@@ -7521,6 +7550,7 @@ async function save(options: SaveConnectionOptions = {}): Promise<boolean> {
       await store.addConnection(config, selectedConnectionGroupId.value);
       savedConfig = config;
       connectionSaved = true;
+      await saveIntrospectionLevelForConnection(savedConfig.id);
       await persistConnectionNoteVisibilityDraft();
       draftTestConnectionId.value = uuid();
     }
@@ -11174,6 +11204,22 @@ function openExternalUrl(url: string) {
 
             <TabsContent value="advanced" class="m-0 flex min-h-0 flex-1 flex-col overflow-hidden">
               <div class="connection-form-body grid min-h-0 flex-1 scroll-pb-6 gap-4 overflow-y-auto pt-4 pr-2 pb-6" :class="{ 'connection-form-body--nacos': form.db_type === 'nacos' }">
+                <div class="grid grid-cols-4 items-start gap-4">
+                  <Label for="connection-introspection-level" :class="connectionLabelSmallClass">{{ t("connection.introspectionLevel") }}</Label>
+                  <div class="col-span-3 space-y-1">
+                    <Select v-model="introspectionLevel">
+                      <SelectTrigger id="connection-introspection-level" class="h-9 w-full min-w-0">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="1">{{ t("connection.introspectionLevel1") }}</SelectItem>
+                        <SelectItem value="2">{{ t("connection.introspectionLevel2") }}</SelectItem>
+                        <SelectItem value="3">{{ t("connection.introspectionLevel3") }}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <p class="text-xs leading-5 text-muted-foreground">{{ t("connection.introspectionLevelHint") }}</p>
+                  </div>
+                </div>
                 <div v-if="isDesktop && editingId" class="grid grid-cols-4 items-center gap-4">
                   <Label for="connection-default-sql-save-directory" :class="connectionLabelSmallClass">{{ t("connection.defaultSqlSaveDirectory") }}</Label>
                   <div class="col-span-3 flex min-w-0 items-center gap-2">
