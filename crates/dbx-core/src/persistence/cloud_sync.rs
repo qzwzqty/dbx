@@ -81,6 +81,7 @@ const DESKTOP_DEVICE_LOCAL_SETTINGS: &[&str] = &[
     // files reach the prompt, so a synced "on" would inject another machine's
     // catalog here.
     "custom_ai_skill_auto_enabled",
+    "introspection_root_dir",
 ];
 const NON_SYNCABLE_DESKTOP_SETTINGS: &[&str] = &["debug_logging_enabled"];
 const NON_SYNCABLE_EDITOR_SETTINGS: &[&str] = &[
@@ -1001,6 +1002,7 @@ fn syncable_desktop_settings(mut settings: DesktopSettings) -> DesktopSettings {
     settings.custom_ai_skill_root_enabled = false;
     settings.custom_ai_skill_root = None;
     settings.custom_ai_skill_auto_enabled = false;
+    settings.introspection_root_dir = None;
     settings.debug_logging_enabled = false;
     settings
 }

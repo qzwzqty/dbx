@@ -608,6 +608,14 @@ pub struct DesktopSettings {
     /// changes only on an explicit refresh.
     #[serde(default)]
     pub sidebar_metadata_cache_only: bool,
+    /// Sidebar metadata cache strategy: `legacy` (existing behavior) or
+    /// `datagrip` (introspection cache scheme).
+    #[serde(default)]
+    pub metadata_cache_scheme: String,
+    /// Root directory holding per-connection introspection repositories.
+    /// Empty means the default `<data_dir>/introspection`.
+    #[serde(default)]
+    pub introspection_root_dir: Option<String>,
 }
 
 /// Appearance preferences are kept separately from device-specific desktop
@@ -1168,6 +1176,65 @@ fn default_sidebar_table_page_size() -> usize {
     1000
 }
 
+pub const METADATA_CACHE_SCHEME_LEGACY: &str = "legacy";
+pub const METADATA_CACHE_SCHEME_DATAGRIP: &str = "datagrip";
+
+pub fn normalize_metadata_cache_scheme(value: &str) -> String {
+    if value.trim().eq_ignore_ascii_case(METADATA_CACHE_SCHEME_DATAGRIP) {
+        METADATA_CACHE_SCHEME_DATAGRIP.to_string()
+    } else {
+        METADATA_CACHE_SCHEME_LEGACY.to_string()
+    }
+}
+
+fn default_introspection_level() -> u8 {
+    1
+}
+
+fn default_introspection_write_on_open() -> bool {
+    true
+}
+
+pub fn normalize_introspection_level(level: u8) -> u8 {
+    level.clamp(1, 3)
+}
+
+/// Per-connection introspection cache configuration. Stored separately from
+/// `ConnectionConfig` so connection-config struct literals across the
+/// workspace do not have to carry cache-only fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionIntrospectionSettings {
+    #[serde(default = "default_introspection_level")]
+    pub introspection_level: u8,
+    #[serde(default = "default_introspection_write_on_open")]
+    pub write_on_open: bool,
+    #[serde(default)]
+    pub git_enabled: bool,
+    #[serde(default)]
+    pub git_auto_commit: bool,
+}
+
+impl Default for ConnectionIntrospectionSettings {
+    fn default() -> Self {
+        Self {
+            introspection_level: default_introspection_level(),
+            write_on_open: default_introspection_write_on_open(),
+            git_enabled: false,
+            git_auto_commit: false,
+        }
+    }
+}
+
+impl ConnectionIntrospectionSettings {
+    pub fn normalized(mut self) -> Self {
+        self.introspection_level = normalize_introspection_level(self.introspection_level);
+        self
+    }
+}
+
+const CONNECTION_INTROSPECTION_SETTINGS_KEY: &str = "connection_introspection_settings_v1";
+
 pub const METADATA_CACHE_MEMORY_MIN_MB: usize = 16;
 pub const METADATA_CACHE_MEMORY_RECOMMENDED_MAX_MB: usize = 256;
 pub const METADATA_CACHE_MEMORY_HARD_MAX_MB: usize = 512;
@@ -1223,6 +1290,8 @@ impl Default for DesktopSettings {
             custom_ai_skill_auto_enabled: false,
             sidebar_table_page_size: default_sidebar_table_page_size(),
             sidebar_metadata_cache_only: false,
+            metadata_cache_scheme: METADATA_CACHE_SCHEME_LEGACY.to_string(),
+            introspection_root_dir: None,
         }
     }
 }
@@ -6178,6 +6247,18 @@ impl Storage {
             "sidebar_metadata_cache_only".to_string(),
             serde_json::Value::Bool(desktop_settings.sidebar_metadata_cache_only),
         );
+        settings.insert(
+            "metadata_cache_scheme".to_string(),
+            serde_json::Value::String(normalize_metadata_cache_scheme(&desktop_settings.metadata_cache_scheme)),
+        );
+        match desktop_settings.introspection_root_dir.as_ref().map(|path| path.trim()).filter(|path| !path.is_empty()) {
+            Some(path) => {
+                settings.insert("introspection_root_dir".to_string(), serde_json::Value::String(path.to_string()));
+            }
+            None => {
+                settings.remove("introspection_root_dir");
+            }
+        }
         self.save_app_settings_json(&settings).await
     }
 
@@ -6275,7 +6356,46 @@ impl Storage {
                 .get("sidebar_metadata_cache_only")
                 .and_then(|value| value.as_bool())
                 .unwrap_or_else(|| DesktopSettings::default().sidebar_metadata_cache_only),
+            metadata_cache_scheme: normalize_metadata_cache_scheme(
+                settings
+                    .get("metadata_cache_scheme")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(METADATA_CACHE_SCHEME_LEGACY),
+            ),
+            introspection_root_dir: settings
+                .get("introspection_root_dir")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string),
         })
+    }
+
+    pub async fn load_connection_introspection_settings(
+        &self,
+        connection_id: &str,
+    ) -> Result<ConnectionIntrospectionSettings, String> {
+        let all = self.load_app_state_value(CONNECTION_INTROSPECTION_SETTINGS_KEY).await?;
+        Ok(all
+            .and_then(|value| value.get(connection_id).cloned())
+            .and_then(|value| serde_json::from_value::<ConnectionIntrospectionSettings>(value).ok())
+            .unwrap_or_default()
+            .normalized())
+    }
+
+    pub async fn save_connection_introspection_settings(
+        &self,
+        connection_id: &str,
+        settings: &ConnectionIntrospectionSettings,
+    ) -> Result<(), String> {
+        let mut all = self
+            .load_app_state_value(CONNECTION_INTROSPECTION_SETTINGS_KEY)
+            .await?
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        let normalized = settings.clone().normalized();
+        all.insert(connection_id.to_string(), serde_json::to_value(&normalized).map_err(|e| e.to_string())?);
+        self.save_app_state_value(CONNECTION_INTROSPECTION_SETTINGS_KEY, &serde_json::Value::Object(all)).await
     }
 
     pub async fn save_pinned_tree_node_ids(&self, ids: &[String]) -> Result<(), String> {
@@ -15894,6 +16014,8 @@ mod tests {
                 custom_ai_skill_auto_enabled: DesktopSettings::default().custom_ai_skill_auto_enabled,
                 sidebar_table_page_size: DesktopSettings::default().sidebar_table_page_size,
                 sidebar_metadata_cache_only: DesktopSettings::default().sidebar_metadata_cache_only,
+                metadata_cache_scheme: DesktopSettings::default().metadata_cache_scheme,
+                introspection_root_dir: None,
             })
             .await
             .unwrap();
@@ -15921,6 +16043,8 @@ mod tests {
                 custom_ai_skill_auto_enabled: DesktopSettings::default().custom_ai_skill_auto_enabled,
                 sidebar_table_page_size: DesktopSettings::default().sidebar_table_page_size,
                 sidebar_metadata_cache_only: DesktopSettings::default().sidebar_metadata_cache_only,
+                metadata_cache_scheme: DesktopSettings::default().metadata_cache_scheme,
+                introspection_root_dir: None,
             }
         );
     }
@@ -16067,6 +16191,69 @@ mod tests {
             .unwrap();
 
         assert!(storage.load_desktop_settings().await.unwrap().sidebar_metadata_cache_only);
+    }
+
+    #[tokio::test]
+    async fn desktop_settings_persist_cache_scheme_and_root_dir() {
+        let path = temp_db_path("desktop-settings-cache-scheme");
+        let storage = crate::persistence::test_storage::open(&path).await.unwrap();
+
+        let defaults = storage.load_desktop_settings().await.unwrap();
+        assert_eq!(defaults.metadata_cache_scheme, "legacy");
+        assert_eq!(defaults.introspection_root_dir, None);
+
+        storage
+            .save_desktop_settings(&DesktopSettings {
+                metadata_cache_scheme: "datagrip".to_string(),
+                introspection_root_dir: Some("D:/cache-repos".to_string()),
+                ..DesktopSettings::default()
+            })
+            .await
+            .unwrap();
+        let loaded = storage.load_desktop_settings().await.unwrap();
+        assert_eq!(loaded.metadata_cache_scheme, "datagrip");
+        assert_eq!(loaded.introspection_root_dir.as_deref(), Some("D:/cache-repos"));
+
+        storage
+            .save_desktop_settings(&DesktopSettings {
+                metadata_cache_scheme: "unknown".to_string(),
+                introspection_root_dir: Some("  ".to_string()),
+                ..DesktopSettings::default()
+            })
+            .await
+            .unwrap();
+        let loaded = storage.load_desktop_settings().await.unwrap();
+        assert_eq!(loaded.metadata_cache_scheme, "legacy");
+        assert_eq!(loaded.introspection_root_dir, None);
+    }
+
+    #[tokio::test]
+    async fn connection_introspection_settings_default_to_level_one_and_roundtrip() {
+        let path = temp_db_path("connection-introspection-settings");
+        let storage = crate::persistence::test_storage::open(&path).await.unwrap();
+
+        let defaults = storage.load_connection_introspection_settings("conn-1").await.unwrap();
+        assert_eq!(defaults, super::ConnectionIntrospectionSettings::default());
+        assert_eq!(defaults.introspection_level, 1);
+
+        storage
+            .save_connection_introspection_settings(
+                "conn-1",
+                &super::ConnectionIntrospectionSettings {
+                    introspection_level: 9,
+                    write_on_open: false,
+                    git_enabled: true,
+                    git_auto_commit: true,
+                },
+            )
+            .await
+            .unwrap();
+        let loaded = storage.load_connection_introspection_settings("conn-1").await.unwrap();
+        assert_eq!(loaded.introspection_level, 3);
+        assert!(!loaded.write_on_open);
+        assert!(loaded.git_enabled);
+        assert!(loaded.git_auto_commit);
+        assert_eq!(storage.load_connection_introspection_settings("conn-2").await.unwrap().introspection_level, 1);
     }
 
     #[tokio::test]
