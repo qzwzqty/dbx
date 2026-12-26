@@ -421,6 +421,7 @@ export interface DesktopSettings {
   sidebar_metadata_cache_only?: boolean | null;
   metadata_cache_scheme?: "legacy" | "datagrip" | null;
   introspection_root_dir?: string | null;
+  warn_outdated_ddl?: boolean | null;
 }
 
 export type IntrospectionLevel = 1 | 2 | 3;
@@ -483,6 +484,22 @@ export interface OpenIntrospectionObjectResult {
   written: boolean;
   skipped: boolean;
   path: string | null;
+}
+
+export interface FreshObjectSourceRequest {
+  connectionId: string;
+  database: string;
+  schema: string;
+  name: string;
+  objectType: ObjectSourceKind;
+  signature?: string | null;
+  catalog?: string | null;
+}
+
+export interface FreshObjectSourceResult {
+  found: boolean;
+  source: string;
+  objectType: ObjectSourceKind;
 }
 
 export interface McpGlobalPolicy {
@@ -1110,6 +1127,10 @@ export async function cancelIntrospection(taskId: string): Promise<boolean> {
 
 export async function writeOpenIntrospectionObject(request: OpenIntrospectionObjectRequest): Promise<OpenIntrospectionObjectResult> {
   return invoke("introspection_write_open_object", { request });
+}
+
+export async function fetchFreshObjectSource(request: FreshObjectSourceRequest): Promise<FreshObjectSourceResult> {
+  return invoke("introspection_fetch_fresh_source", { request });
 }
 
 export async function migrateIntrospectionRoot(newRoot: string): Promise<IntrospectionRootMigrationResult> {

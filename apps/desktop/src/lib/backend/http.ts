@@ -184,6 +184,8 @@ import type {
   IntrospectionRootMigrationResult,
   OpenIntrospectionObjectRequest,
   OpenIntrospectionObjectResult,
+  FreshObjectSourceRequest,
+  FreshObjectSourceResult,
   McpGlobalPolicy,
   SavedSqlSyncRequest,
   DriverInstallProgress,
@@ -450,6 +452,7 @@ const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   sidebar_metadata_cache_only: false,
   metadata_cache_scheme: "legacy",
   introspection_root_dir: null,
+  warn_outdated_ddl: true,
 };
 
 async function post<T>(url: string, body: unknown): Promise<T> {
@@ -2775,6 +2778,10 @@ export async function cancelIntrospection(_taskId: string): Promise<boolean> {
 
 export async function writeOpenIntrospectionObject(_request: OpenIntrospectionObjectRequest): Promise<OpenIntrospectionObjectResult> {
   return { written: false, skipped: true, path: null };
+}
+
+export async function fetchFreshObjectSource(_request: FreshObjectSourceRequest): Promise<FreshObjectSourceResult> {
+  throw new Error("introspectionDesktopOnly");
 }
 
 export async function migrateIntrospectionRoot(_newRoot: string): Promise<IntrospectionRootMigrationResult> {

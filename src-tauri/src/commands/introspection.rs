@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use dbx_core::connection::AppState;
 use dbx_core::introspection::{
-    cancel_introspection_task, default_introspection_root, migrate_introspection_root, register_introspection_task,
-    run_introspection, unregister_introspection_task, write_open_object, IntrospectionProgress,
-    IntrospectionRootMigrationResult, IntrospectionRunResult, OpenObjectWriteRequest, OpenObjectWriteResult,
+    cancel_introspection_task, default_introspection_root, fetch_fresh_object_source, migrate_introspection_root,
+    register_introspection_task, run_introspection, unregister_introspection_task, write_open_object,
+    FreshObjectSourceRequest, FreshObjectSourceResult, IntrospectionProgress, IntrospectionRootMigrationResult,
+    IntrospectionRunResult, OpenObjectWriteRequest, OpenObjectWriteResult,
 };
 use dbx_core::storage::ConnectionIntrospectionSettings;
 use tauri::ipc::Channel;
@@ -42,6 +43,14 @@ pub async fn introspection_write_open_object(
     request: OpenObjectWriteRequest,
 ) -> Result<OpenObjectWriteResult, String> {
     write_open_object(&state, request).await
+}
+
+#[tauri::command]
+pub async fn introspection_fetch_fresh_source(
+    state: State<'_, Arc<AppState>>,
+    request: FreshObjectSourceRequest,
+) -> Result<FreshObjectSourceResult, String> {
+    fetch_fresh_object_source(&state, request).await
 }
 
 #[tauri::command]
