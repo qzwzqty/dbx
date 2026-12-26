@@ -1,4 +1,5 @@
 import * as api from "@/lib/backend/api";
+import { cacheOpenedObjectSource } from "@/lib/introspection/writeOnOpen";
 import { ActiveCacheReadTracker } from "./activeCacheReadTracker";
 import { metadataLoadBudgetMs, waitForMetadata } from "./metadataLoadBudget";
 import type { ObjectSourceKind } from "@/types/database";
@@ -190,7 +191,16 @@ async function loadRemoteDdl(request: ObjectDdlRequest, cacheKey: string, force:
 export async function loadObjectDdl(request: ObjectDdlRequest, options?: { force?: boolean }): Promise<ObjectDdlLoadResult> {
   const token = activeLoads.begin(objectDdlCacheKey(request));
   try {
-    return await waitForMetadata(loadObjectDdlInternal(request, token.controller.signal, options), metadataLoadBudgetMs(request.queryTimeoutSecs), token.controller.signal);
+    const result = await waitForMetadata(loadObjectDdlInternal(request, token.controller.signal, options), metadataLoadBudgetMs(request.queryTimeoutSecs), token.controller.signal);
+    cacheOpenedObjectSource({
+      connectionId: request.connectionId,
+      database: request.database,
+      schema: request.schema,
+      name: request.tableName,
+      objectType: request.objectType ?? "TABLE",
+      source: result.ddl,
+    });
+    return result;
   } catch (error) {
     token.controller.abort(error);
     throw error;

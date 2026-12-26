@@ -1,5 +1,6 @@
 import type { DatabaseType, MetadataReadOptions, ObjectSource, ObjectSourceKind } from "@/types/database";
 import * as api from "@/lib/backend/api";
+import { cacheOpenedObjectSource } from "@/lib/introspection/writeOnOpen";
 import { exactOracleTriggerMetadata } from "@/lib/database/oracleTriggerIdentity";
 import { oracleTriggerSourceBinding, oracleTriggerSourceScopeMatches, type OracleTriggerDatabaseType, type PreparedOracleTriggerSql } from "@/lib/database/oracleTriggerSql";
 import { tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
@@ -59,6 +60,18 @@ export function oracleTriggerErrorEditorOffset(raw: Readonly<ObjectSource>, edit
   return start + sourceOffset - unitStart;
 }
 
+function rememberOpenedSource(connectionId: string, database: string, schema: string, requestedName: string, signature: string | undefined, raw: ObjectSource, resolvedType: ObjectSourceKind): void {
+  cacheOpenedObjectSource({
+    connectionId,
+    database,
+    schema: raw.schema || schema,
+    name: raw.name || requestedName,
+    objectType: resolvedType,
+    signature: signature ?? null,
+    source: raw.source,
+  });
+}
+
 /**
  * Load object source, retrying common routine type mismatches.
  * Optimistic Ctrl/Cmd+click often assumes PROCEDURE; Oracle functions and package bodies need a second try.
@@ -76,6 +89,7 @@ export async function loadObjectSourceWithRoutineFallback(
 ): Promise<{ source: ObjectSource; objectType: ObjectSourceKind }> {
   const primary = options ? await getObjectSource(connectionId, database, schema, name, objectType, signature, relationName, options) : await getObjectSource(connectionId, database, schema, name, objectType, signature, relationName);
   if (primary.source?.trim() || primary.routine_parameters !== undefined) {
+    rememberOpenedSource(connectionId, database, schema, name, signature, primary, objectType);
     return { source: primary, objectType };
   }
 
@@ -85,6 +99,7 @@ export async function loadObjectSourceWithRoutineFallback(
     try {
       const alternate = options ? await getObjectSource(connectionId, database, schema, name, fallbackType, signature, relationName, options) : await getObjectSource(connectionId, database, schema, name, fallbackType, signature, relationName);
       if (alternate.source?.trim() || alternate.routine_parameters !== undefined) {
+        rememberOpenedSource(connectionId, database, schema, name, signature, alternate, fallbackType);
         return { source: alternate, objectType: fallbackType };
       }
     } catch {
@@ -92,6 +107,7 @@ export async function loadObjectSourceWithRoutineFallback(
     }
   }
 
+  rememberOpenedSource(connectionId, database, schema, name, signature, primary, objectType);
   return { source: primary, objectType };
 }
 
