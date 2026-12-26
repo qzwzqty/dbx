@@ -1,17 +1,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::connection::AppState;
+use crate::introspection_git;
 use crate::models::connection::ConnectionConfig;
 use crate::schema;
-use crate::storage::ConnectionIntrospectionSettings;
+use crate::storage::{ConnectionIntrospectionSettings, METADATA_CACHE_SCHEME_DATAGRIP};
 use crate::types::{ObjectInfo, ObjectSourceKind};
 
 const DEFAULT_ROOT_DIR_NAME: &str = "introspection";
@@ -31,6 +33,97 @@ fn connection_lock(connection_id: &str) -> Arc<AsyncMutex<()>> {
     let locks = CONNECTION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.entry(connection_id.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+}
+
+struct PendingGitCommit {
+    generation: u64,
+    count: usize,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+static PENDING_GIT_COMMITS: OnceLock<Mutex<HashMap<String, PendingGitCommit>>> = OnceLock::new();
+static NEXT_GIT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn pending_git_commits() -> &'static Mutex<HashMap<String, PendingGitCommit>> {
+    PENDING_GIT_COMMITS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cancel_pending_git_commit(connection_id: &str) {
+    let removed = pending_git_commits().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(connection_id);
+    if let Some(mut pending) = removed {
+        if let Some(handle) = pending.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn cancel_all_pending_git_commits() {
+    let removed: Vec<PendingGitCommit> = pending_git_commits()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .drain()
+        .map(|(_, pending)| pending)
+        .collect();
+    for mut pending in removed {
+        if let Some(handle) = pending.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Coalesces write-on-open cache updates into one git commit per connection.
+fn schedule_git_auto_commit(connection_id: &str, connection_dir: &Path, connection_name: &str) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let generation = NEXT_GIT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let count = {
+        let mut map = pending_git_commits().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry =
+            map.entry(connection_id.to_string()).or_insert(PendingGitCommit { generation, count: 0, handle: None });
+        if let Some(handle) = entry.handle.take() {
+            handle.abort();
+        }
+        entry.generation = generation;
+        entry.count += 1;
+        entry.count
+    };
+    let map_key = connection_id.to_string();
+    let connection_id = map_key.clone();
+    let connection_name = connection_name.to_string();
+    let directory = connection_dir.to_path_buf();
+    let lock = connection_lock(&connection_id);
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _connection_guard = lock.lock_owned().await;
+        let _global_guard = coordinator().read().await;
+        let still_current = {
+            let mut map = pending_git_commits().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match map.get(&connection_id) {
+                Some(pending) if pending.generation == generation => {
+                    map.remove(&connection_id);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !still_current {
+            return;
+        }
+        let message =
+            format!("cache: update {} object{} for {}", count, if count == 1 { "" } else { "s" }, connection_name);
+        match tokio::task::spawn_blocking(move || introspection_git::commit(&directory, &message)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => log::warn!("[introspection] git auto-commit failed for {connection_id}: {error}"),
+            Err(error) => log::warn!("[introspection] git auto-commit task failed for {connection_id}: {error}"),
+        }
+    });
+    let mut map = pending_git_commits().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = map.get_mut(&map_key) {
+        if entry.generation == generation {
+            entry.handle = Some(handle);
+        }
+    }
 }
 
 fn cancel_registry() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
@@ -99,6 +192,28 @@ pub struct IntrospectionRootMigrationResult {
     pub moved: usize,
     pub from: String,
     pub to: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenObjectWriteRequest {
+    pub connection_id: String,
+    pub database: String,
+    #[serde(default)]
+    pub schema: String,
+    pub name: String,
+    pub object_type: String,
+    #[serde(default)]
+    pub signature: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenObjectWriteResult {
+    pub written: bool,
+    pub skipped: bool,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -317,7 +432,7 @@ fn safe_join(root: &Path, relative: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| format!("Invalid target path: {}", path.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
     let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("file");
@@ -539,6 +654,7 @@ pub async fn run_introspection(
     let connection_guard = connection_lock(connection_id).lock_owned().await;
     let _connection_guard = connection_guard;
     let _global_guard = coordinator().read().await;
+    cancel_pending_git_commit(connection_id);
 
     let connection_dir = resolve_connection_dir(&root, &config);
     fs::create_dir_all(&connection_dir)
@@ -556,6 +672,9 @@ pub async fn run_introspection(
     let previous_objects = manifest.objects.clone();
 
     let mut warnings: Vec<String> = Vec::new();
+    if let Err(error) = introspection_git::ensure_git_attributes(&connection_dir) {
+        push_warning(&mut warnings, format!("git: {error}"));
+    }
     macro_rules! emit_progress {
         ($phase:expr, $database:expr, $schema_name:expr, $completed:expr, $total:expr, $current_object:expr, $cancelled:expr $(,)?) => {
             progress(IntrospectionProgress {
@@ -767,6 +886,16 @@ pub async fn run_introspection(
 
     manifest.level = level;
     write_manifest(&connection_dir, &manifest)?;
+    if connection_settings.git_enabled && !cancelled {
+        emit_progress!("git", None, None, completed, total, None, false);
+        let message = format!(
+            "cache: introspect {} (level {}, written {}, skipped {}, removed {})",
+            config.name, level, written, skipped, removed
+        );
+        if let Err(error) = introspection_git::commit(&connection_dir, &message) {
+            push_warning(&mut warnings, format!("git: {error}"));
+        }
+    }
     emit_progress!(if cancelled { "cancelled" } else { "done" }, None, None, completed, total, None, cancelled,);
 
     Ok(IntrospectionRunResult {
@@ -783,6 +912,114 @@ pub async fn run_introspection(
         cancelled,
         warnings,
     })
+}
+
+/// Best-effort write of an opened object into the optional source cache. Honours
+/// the DataGrip scheme switch, the connection's `writeOnOpen` and level settings,
+/// deduplicates by content hash, and schedules a debounced git commit when the
+/// connection opts in to automatic commits.
+pub async fn write_open_object(
+    state: &AppState,
+    request: OpenObjectWriteRequest,
+) -> Result<OpenObjectWriteResult, String> {
+    let desktop_settings = state.storage.load_desktop_settings().await?;
+    if desktop_settings.metadata_cache_scheme != METADATA_CACHE_SCHEME_DATAGRIP {
+        return Ok(OpenObjectWriteResult { written: false, skipped: true, path: None });
+    }
+    let connection_settings = state.storage.load_connection_introspection_settings(&request.connection_id).await?;
+    if !connection_settings.write_on_open {
+        return Ok(OpenObjectWriteResult { written: false, skipped: true, path: None });
+    }
+    let config = {
+        let configs = state.configs.read().await;
+        configs
+            .get(&request.connection_id)
+            .cloned()
+            .ok_or_else(|| format!("Connection not found: {}", request.connection_id))?
+    };
+    let level = connection_settings.introspection_level.clamp(1, 3);
+    let root = resolve_introspection_root(desktop_settings.introspection_root_dir.as_deref(), state.storage.data_dir());
+    let connection_dir = resolve_connection_dir(&root, &config);
+    fs::create_dir_all(&connection_dir)
+        .map_err(|error| format!("Failed to create introspection directory {}: {error}", connection_dir.display()))?;
+
+    let _connection_guard = connection_lock(&request.connection_id).lock_owned().await;
+    let _global_guard = coordinator().read().await;
+    let _ = introspection_git::ensure_git_attributes(&connection_dir);
+
+    let object_type = normalized_object_type(&request.object_type);
+    if object_type.is_empty() {
+        return Ok(OpenObjectWriteResult { written: false, skipped: true, path: None });
+    }
+    let signature = request.signature.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+    let key = object_key(&request.database, &request.schema, &object_type, &request.name, signature.as_deref());
+    let fetch = fetch_kind_for(&object_type);
+    let wants_file = match fetch.as_ref() {
+        Some(FetchKind::Table) => level >= 2,
+        Some(FetchKind::Source(_)) => level >= 3 || (level >= 2 && is_structural_object(&object_type)),
+        None => false,
+    };
+
+    let mut manifest = read_manifest(&connection_dir);
+    if manifest.connection_id != config.id {
+        manifest = IntrospectionManifest::default();
+    }
+    manifest.version = MANIFEST_VERSION;
+    manifest.connection_id = config.id.clone();
+    manifest.connection_name = config.name.clone();
+    manifest.level = level;
+    let previous_entry = manifest.objects.get(&key).cloned();
+    let mut next_entry = ManifestObject {
+        object_type: object_type.clone(),
+        database: request.database.clone(),
+        schema: request.schema.clone(),
+        name: request.name.clone(),
+        signature: signature.clone(),
+        path: None,
+        hash: None,
+        level,
+    };
+    let mut written = false;
+    let mut skipped = true;
+    let mut changed = false;
+    if wants_file {
+        if let Some(relative) =
+            relative_object_path(&object_type, &request.database, &request.schema, &request.name, signature.as_deref())
+        {
+            let content = normalize_content(&request.source);
+            let hash = sha256_hex(&content);
+            next_entry.path = Some(relative.clone());
+            next_entry.hash = Some(hash.clone());
+            let target = safe_join(&connection_dir, &relative)
+                .ok_or_else(|| format!("Unsafe introspection path: {relative}"))?;
+            let existing = manifest.objects.get(&key);
+            let same_path = existing.and_then(|entry| entry.path.as_deref()) == Some(relative.as_str());
+            let existing_file_matches = same_path && disk_content_hash(&target).as_deref() == Some(hash.as_str());
+            if existing.and_then(|entry| entry.hash.as_deref()) != Some(hash.as_str()) || !existing_file_matches {
+                atomic_write(&target, content.as_bytes())?;
+                written = true;
+                skipped = false;
+                changed = true;
+            }
+            if let Some(previous) = previous_entry.as_ref() {
+                if previous.path.as_deref() != Some(relative.as_str()) && remove_managed_file(&connection_dir, previous)
+                {
+                    changed = true;
+                }
+            }
+        }
+    } else if let Some(previous) = previous_entry.as_ref() {
+        if previous.path.is_some() && remove_managed_file(&connection_dir, previous) {
+            changed = true;
+        }
+    }
+    manifest.objects.insert(key.clone(), next_entry);
+    write_manifest(&connection_dir, &manifest)?;
+    if changed && connection_settings.git_enabled && connection_settings.git_auto_commit {
+        schedule_git_auto_commit(&config.id, &connection_dir, &config.name);
+    }
+    let path = manifest.objects.get(&key).and_then(|entry| entry.path.clone());
+    Ok(OpenObjectWriteResult { written, skipped, path })
 }
 
 fn absolute_normalized(path: &Path) -> PathBuf {
@@ -849,6 +1086,7 @@ pub async fn migrate_introspection_root(
         return Err("Introspection root directory must not be empty".to_string());
     }
     let _write_guard = coordinator().write().await;
+    cancel_all_pending_git_commits();
     let mut desktop_settings = state.storage.load_desktop_settings().await?;
     let old_root =
         resolve_introspection_root(desktop_settings.introspection_root_dir.as_deref(), state.storage.data_dir());

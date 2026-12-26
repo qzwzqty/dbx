@@ -6,6 +6,7 @@ pub mod cc_switch;
 pub mod data;
 pub mod host;
 pub mod introspection;
+pub mod introspection_git;
 pub mod observability;
 pub mod persistence;
 pub mod safety;
