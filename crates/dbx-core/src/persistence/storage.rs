@@ -616,6 +616,9 @@ pub struct DesktopSettings {
     /// Empty means the default `<data_dir>/introspection`.
     #[serde(default)]
     pub introspection_root_dir: Option<String>,
+    /// Warn or block when editing/saving source whose database object changed.
+    #[serde(default = "default_warn_outdated_ddl")]
+    pub warn_outdated_ddl: bool,
 }
 
 /// Appearance preferences are kept separately from device-specific desktop
@@ -1195,6 +1198,10 @@ fn default_introspection_write_on_open() -> bool {
     true
 }
 
+fn default_warn_outdated_ddl() -> bool {
+    true
+}
+
 pub fn normalize_introspection_level(level: u8) -> u8 {
     level.clamp(1, 3)
 }
@@ -1234,6 +1241,7 @@ impl ConnectionIntrospectionSettings {
 }
 
 const CONNECTION_INTROSPECTION_SETTINGS_KEY: &str = "connection_introspection_settings_v1";
+const INTROSPECTION_OBJECT_TIMESTAMPS_KEY: &str = "introspection_object_timestamps_v1";
 
 pub const METADATA_CACHE_MEMORY_MIN_MB: usize = 16;
 pub const METADATA_CACHE_MEMORY_RECOMMENDED_MAX_MB: usize = 256;
@@ -1292,6 +1300,7 @@ impl Default for DesktopSettings {
             sidebar_metadata_cache_only: false,
             metadata_cache_scheme: METADATA_CACHE_SCHEME_LEGACY.to_string(),
             introspection_root_dir: None,
+            warn_outdated_ddl: default_warn_outdated_ddl(),
         }
     }
 }
@@ -6259,6 +6268,7 @@ impl Storage {
                 settings.remove("introspection_root_dir");
             }
         }
+        settings.insert("warn_outdated_ddl".to_string(), serde_json::Value::Bool(desktop_settings.warn_outdated_ddl));
         self.save_app_settings_json(&settings).await
     }
 
@@ -6368,6 +6378,10 @@ impl Storage {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(ToString::to_string),
+            warn_outdated_ddl: settings
+                .get("warn_outdated_ddl")
+                .and_then(|value| value.as_bool())
+                .unwrap_or_else(|| DesktopSettings::default().warn_outdated_ddl),
         })
     }
 
@@ -6396,6 +6410,35 @@ impl Storage {
         let normalized = settings.clone().normalized();
         all.insert(connection_id.to_string(), serde_json::to_value(&normalized).map_err(|e| e.to_string())?);
         self.save_app_state_value(CONNECTION_INTROSPECTION_SETTINGS_KEY, &serde_json::Value::Object(all)).await
+    }
+
+    pub async fn load_introspection_object_timestamps(
+        &self,
+        connection_id: &str,
+    ) -> Result<HashMap<String, String>, String> {
+        let all = self.load_app_state_value(INTROSPECTION_OBJECT_TIMESTAMPS_KEY).await?;
+        Ok(all
+            .and_then(|value| value.get(connection_id).cloned())
+            .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value).ok())
+            .unwrap_or_default())
+    }
+
+    pub async fn save_introspection_object_timestamps(
+        &self,
+        connection_id: &str,
+        timestamps: &HashMap<String, String>,
+    ) -> Result<(), String> {
+        let mut all = self
+            .load_app_state_value(INTROSPECTION_OBJECT_TIMESTAMPS_KEY)
+            .await?
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        if timestamps.is_empty() {
+            all.remove(connection_id);
+        } else {
+            all.insert(connection_id.to_string(), serde_json::to_value(timestamps).map_err(|e| e.to_string())?);
+        }
+        self.save_app_state_value(INTROSPECTION_OBJECT_TIMESTAMPS_KEY, &serde_json::Value::Object(all)).await
     }
 
     pub async fn save_pinned_tree_node_ids(&self, ids: &[String]) -> Result<(), String> {
@@ -16016,6 +16059,7 @@ mod tests {
                 sidebar_metadata_cache_only: DesktopSettings::default().sidebar_metadata_cache_only,
                 metadata_cache_scheme: DesktopSettings::default().metadata_cache_scheme,
                 introspection_root_dir: None,
+                warn_outdated_ddl: DesktopSettings::default().warn_outdated_ddl,
             })
             .await
             .unwrap();
@@ -16045,6 +16089,7 @@ mod tests {
                 sidebar_metadata_cache_only: DesktopSettings::default().sidebar_metadata_cache_only,
                 metadata_cache_scheme: DesktopSettings::default().metadata_cache_scheme,
                 introspection_root_dir: None,
+                warn_outdated_ddl: DesktopSettings::default().warn_outdated_ddl,
             }
         );
     }
@@ -16254,6 +16299,31 @@ mod tests {
         assert!(loaded.git_enabled);
         assert!(loaded.git_auto_commit);
         assert_eq!(storage.load_connection_introspection_settings("conn-2").await.unwrap().introspection_level, 1);
+    }
+
+    #[tokio::test]
+    async fn introspection_object_timestamps_and_outdated_warning_roundtrip() {
+        let path = temp_db_path("introspection-timestamps-warning");
+        let storage = crate::persistence::test_storage::open(&path).await.unwrap();
+
+        let defaults = storage.load_desktop_settings().await.unwrap();
+        assert!(defaults.warn_outdated_ddl);
+        assert!(storage.load_introspection_object_timestamps("conn-1").await.unwrap().is_empty());
+
+        storage
+            .save_desktop_settings(&DesktopSettings { warn_outdated_ddl: false, ..DesktopSettings::default() })
+            .await
+            .unwrap();
+        assert!(!storage.load_desktop_settings().await.unwrap().warn_outdated_ddl);
+
+        let mut timestamps = std::collections::HashMap::new();
+        timestamps.insert("key-1".to_string(), "2026-12-26 10:00:00".to_string());
+        storage.save_introspection_object_timestamps("conn-1", &timestamps).await.unwrap();
+        assert_eq!(storage.load_introspection_object_timestamps("conn-1").await.unwrap(), timestamps);
+        assert!(storage.load_introspection_object_timestamps("conn-2").await.unwrap().is_empty());
+
+        storage.save_introspection_object_timestamps("conn-1", &std::collections::HashMap::new()).await.unwrap();
+        assert!(storage.load_introspection_object_timestamps("conn-1").await.unwrap().is_empty());
     }
 
     #[tokio::test]

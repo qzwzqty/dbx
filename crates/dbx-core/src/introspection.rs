@@ -216,6 +216,75 @@ pub struct OpenObjectWriteResult {
     pub path: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreshObjectSourceRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub object_type: ObjectSourceKind,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub catalog: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreshObjectSourceResult {
+    pub found: bool,
+    pub source: String,
+    pub object_type: ObjectSourceKind,
+}
+
+fn error_looks_like_missing_object(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "not found",
+        "does not exist",
+        "doesn't exist",
+        "no such",
+        "ora-04043",
+        "ora-00942",
+        "unknown object",
+        "不存在",
+        "未找到",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Reads the live database source for drift checks without consulting the
+/// introspection directory or the 24h DDL/object caches.
+pub async fn fetch_fresh_object_source(
+    state: &AppState,
+    request: FreshObjectSourceRequest,
+) -> Result<FreshObjectSourceResult, String> {
+    let options = schema::MetadataReadOptions { identity_mode: None, catalog: request.catalog.clone() };
+    match schema::get_object_source_core_with_options(
+        state,
+        &request.connection_id,
+        &request.database,
+        &request.schema,
+        &request.name,
+        request.object_type.clone(),
+        request.signature.as_deref(),
+        None,
+        &options,
+    )
+    .await
+    {
+        Ok(source) => {
+            Ok(FreshObjectSourceResult { found: true, source: source.source, object_type: source.object_type })
+        }
+        Err(error) if error_looks_like_missing_object(&error) => {
+            Ok(FreshObjectSourceResult { found: false, source: String::new(), object_type: request.object_type })
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct IntrospectionManifest {
@@ -671,6 +740,11 @@ pub async fn run_introspection(
     manifest.level = level;
     let previous_objects = manifest.objects.clone();
 
+    let previous_timestamps = state.storage.load_introspection_object_timestamps(&config.id).await.unwrap_or_default();
+    let incremental = !previous_timestamps.is_empty();
+    let mode = if incremental { "incremental" } else { "full" };
+    let mut next_timestamps = previous_timestamps.clone();
+
     let mut warnings: Vec<String> = Vec::new();
     if let Err(error) = introspection_git::ensure_git_attributes(&connection_dir) {
         push_warning(&mut warnings, format!("git: {error}"));
@@ -682,7 +756,7 @@ pub async fn run_introspection(
                 connection_id: config.id.clone(),
                 connection_name: config.name.clone(),
                 phase: $phase.to_string(),
-                mode: "full".to_string(),
+                mode: mode.to_string(),
                 level,
                 database: $database,
                 schema: $schema_name,
@@ -759,6 +833,46 @@ pub async fn run_introspection(
             hash: None,
             level,
         };
+        let timestamp = planned_object
+            .info
+            .updated_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let timestamp_unchanged = incremental
+            && timestamp
+                .as_deref()
+                .is_some_and(|value| previous_timestamps.get(&planned_object.key).map(String::as_str) == Some(value));
+        let skip_entry_ok = match (relative_path.as_deref(), previous_entry.as_ref()) {
+            (Some(relative), Some(previous)) => {
+                previous.level == level
+                    && previous.path.as_deref() == Some(relative)
+                    && previous.hash.as_deref().is_some_and(|hash| {
+                        safe_join(&connection_dir, relative).and_then(|path| disk_content_hash(&path)).as_deref()
+                            == Some(hash)
+                    })
+            }
+            (None, Some(previous)) => previous.level == level && previous.path.is_none(),
+            _ => false,
+        };
+        if timestamp_unchanged && skip_entry_ok {
+            skipped += 1;
+            completed += 1;
+            if let Some(value) = timestamp.as_ref() {
+                next_timestamps.insert(planned_object.key.clone(), value.clone());
+            }
+            emit_progress!(
+                "writing",
+                Some(planned_object.database.clone()),
+                Some(planned_object.schema.clone()),
+                completed,
+                total,
+                Some(current_object.clone()),
+                false,
+            );
+            continue;
+        }
 
         if let (Some(relative), Some(fetch)) = (relative_path.clone(), fetch_plan) {
             emit_progress!(
@@ -853,6 +967,11 @@ pub async fn run_introspection(
             }
         }
 
+        if let Some(value) = timestamp.as_ref() {
+            next_timestamps.insert(planned_object.key.clone(), value.clone());
+        } else {
+            next_timestamps.remove(&planned_object.key);
+        }
         manifest.objects.insert(planned_object.key.clone(), next_entry);
         if let Err(error) = write_manifest(&connection_dir, &manifest) {
             push_warning(&mut warnings, format!("manifest write failed: {error}"));
@@ -882,6 +1001,12 @@ pub async fn run_introspection(
             }
             manifest.objects.remove(&key);
         }
+        next_timestamps.retain(|key, _| seen_keys.contains(key));
+    }
+    if next_timestamps != previous_timestamps {
+        if let Err(error) = state.storage.save_introspection_object_timestamps(&config.id, &next_timestamps).await {
+            push_warning(&mut warnings, format!("timestamp state write failed: {error}"));
+        }
     }
 
     manifest.level = level;
@@ -889,8 +1014,8 @@ pub async fn run_introspection(
     if connection_settings.git_enabled && !cancelled {
         emit_progress!("git", None, None, completed, total, None, false);
         let message = format!(
-            "cache: introspect {} (level {}, written {}, skipped {}, removed {})",
-            config.name, level, written, skipped, removed
+            "cache: introspect {} (level {}, mode {}, written {}, skipped {}, removed {})",
+            config.name, level, mode, written, skipped, removed
         );
         if let Err(error) = introspection_git::commit(&connection_dir, &message) {
             push_warning(&mut warnings, format!("git: {error}"));
