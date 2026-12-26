@@ -125,6 +125,8 @@ export interface DesktopSettings {
   metadata_cache_scheme?: MetadataCacheScheme | null;
   /** Root directory for per-connection introspection repositories; null = data_dir/introspection. */
   introspection_root_dir?: string | null;
+  /** DataGrip scheme: warn/block when editing or saving source changed in the database. */
+  warn_outdated_ddl?: boolean | null;
 }
 
 export type MetadataCacheScheme = "legacy" | "datagrip";
@@ -225,6 +227,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   sidebar_metadata_cache_only: false,
   metadata_cache_scheme: "legacy",
   introspection_root_dir: null,
+  warn_outdated_ddl: true,
 };
 
 export const DEFAULT_MCP_GLOBAL_POLICY: McpGlobalPolicy = {
@@ -342,6 +345,7 @@ export function normalizeDesktopSettings(settings: Partial<DesktopSettings> | nu
     sidebar_metadata_cache_only: settings?.sidebar_metadata_cache_only ?? DEFAULT_DESKTOP_SETTINGS.sidebar_metadata_cache_only,
     metadata_cache_scheme: normalizeMetadataCacheScheme(settings?.metadata_cache_scheme),
     introspection_root_dir: settings?.introspection_root_dir?.trim() || DEFAULT_DESKTOP_SETTINGS.introspection_root_dir,
+    warn_outdated_ddl: settings?.warn_outdated_ddl ?? DEFAULT_DESKTOP_SETTINGS.warn_outdated_ddl,
   };
 }
 

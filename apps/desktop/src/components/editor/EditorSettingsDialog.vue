@@ -959,6 +959,7 @@ const editSidebarTablePageSize = ref(settingsStore.desktopSettings.sidebar_table
 const editSidebarMetadataCacheOnly = ref(settingsStore.desktopSettings.sidebar_metadata_cache_only === true);
 const editMetadataCacheScheme = ref<MetadataCacheScheme>(settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy");
 const editIntrospectionRootDir = ref(settingsStore.desktopSettings.introspection_root_dir ?? "");
+const editOutdatedDdlWarning = ref(settingsStore.desktopSettings.warn_outdated_ddl !== false);
 const defaultIntrospectionRootDir = ref("");
 const cacheSchemeConfirmOpen = ref(false);
 const rootMigrationConfirmOpen = ref(false);
@@ -2800,6 +2801,7 @@ watch(
       editSidebarMetadataCacheOnly.value = settingsStore.desktopSettings.sidebar_metadata_cache_only === true;
       editMetadataCacheScheme.value = settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
       editIntrospectionRootDir.value = settingsStore.desktopSettings.introspection_root_dir ?? "";
+      editOutdatedDdlWarning.value = settingsStore.desktopSettings.warn_outdated_ddl !== false;
       if (isTauriRuntime()) {
         void introspectionDefaultRootDir()
           .then((value) => {
@@ -3109,6 +3111,7 @@ function hasChanges(): boolean {
     editSidebarMetadataCacheOnly.value !== (settingsStore.desktopSettings.sidebar_metadata_cache_only === true) ||
     editMetadataCacheScheme.value !== (settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy") ||
     editIntrospectionRootDir.value.trim() !== (settingsStore.desktopSettings.introspection_root_dir ?? "").trim() ||
+    editOutdatedDdlWarning.value !== (settingsStore.desktopSettings.warn_outdated_ddl !== false) ||
     mcpPolicyHasUnsavedChanges()
   );
 }
@@ -3249,6 +3252,7 @@ async function persistSettingsNow() {
     sidebar_metadata_cache_only: editSidebarMetadataCacheOnly.value,
     metadata_cache_scheme: editMetadataCacheScheme.value,
     introspection_root_dir: editIntrospectionRootDir.value.trim() || null,
+    warn_outdated_ddl: editOutdatedDdlWarning.value,
   });
   editMetadataCacheMaxMemoryMb.value = settingsStore.desktopSettings.metadata_cache_max_memory_mb;
   // 同理：≤0 会被 normalizeDesktopSettings 回退默认值，回填草稿避免 hasChanges() 粘住
@@ -3257,6 +3261,7 @@ async function persistSettingsNow() {
   editSidebarMetadataCacheOnly.value = settingsStore.desktopSettings.sidebar_metadata_cache_only === true;
   editMetadataCacheScheme.value = settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
   editIntrospectionRootDir.value = settingsStore.desktopSettings.introspection_root_dir ?? "";
+  editOutdatedDdlWarning.value = settingsStore.desktopSettings.warn_outdated_ddl !== false;
   const cacheSchemeChanged = previousCacheScheme !== editMetadataCacheScheme.value;
   desktopCloseBehaviorResetPending.value = false;
   hasImportedSettingsPendingApply.value = false;
@@ -3440,6 +3445,7 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editSidebarMetadataCacheOnly.value = DEFAULT_DESKTOP_SETTINGS.sidebar_metadata_cache_only === true;
     editMetadataCacheScheme.value = "legacy";
     editIntrospectionRootDir.value = "";
+    editOutdatedDdlWarning.value = true;
   } else if (tab === "navigation") {
     editSidebarActivation.value = DEFAULT_EDITOR_SETTINGS.sidebarActivation;
     editSidebarColumnDoubleClickAction.value = DEFAULT_EDITOR_SETTINGS.sidebarColumnDoubleClickAction;
@@ -3659,6 +3665,7 @@ function resetAllDefaults() {
   editSidebarMetadataCacheOnly.value = DEFAULT_DESKTOP_SETTINGS.sidebar_metadata_cache_only === true;
   editMetadataCacheScheme.value = "legacy";
   editIntrospectionRootDir.value = "";
+  editOutdatedDdlWarning.value = true;
   editShowColumnCommentsInHeader.value = DEFAULT_EDITOR_SETTINGS.showColumnCommentsInHeader;
   editDataGridColumnCommentsInInfoArea.value = DEFAULT_EDITOR_SETTINGS.dataGridColumnCommentsInInfoArea;
   editShowColumnTypesInHeader.value = DEFAULT_EDITOR_SETTINGS.showColumnTypesInHeader;
@@ -4898,6 +4905,7 @@ function applyImportedDesktopSettings(desktop: Partial<TransferableDesktopSettin
   if (desktop.sidebar_table_page_size !== undefined) editSidebarTablePageSize.value = desktop.sidebar_table_page_size;
   if (desktop.sidebar_metadata_cache_only !== undefined) editSidebarMetadataCacheOnly.value = desktop.sidebar_metadata_cache_only === true;
   if (desktop.metadata_cache_scheme !== undefined) editMetadataCacheScheme.value = desktop.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
+  if (desktop.warn_outdated_ddl !== undefined) editOutdatedDdlWarning.value = desktop.warn_outdated_ddl !== false;
 }
 
 // The app-wide theme mode has no draft state: it applies immediately through
@@ -4934,6 +4942,7 @@ function importedDesktopKeysTouchDraft(desktop: Partial<TransferableDesktopSetti
   if (desktop.sidebar_table_page_size !== undefined && editSidebarTablePageSize.value !== (settingsStore.desktopSettings.sidebar_table_page_size ?? DEFAULT_SIDEBAR_TABLE_PAGE_SIZE)) return true;
   if (desktop.sidebar_metadata_cache_only !== undefined && editSidebarMetadataCacheOnly.value !== (settingsStore.desktopSettings.sidebar_metadata_cache_only === true)) return true;
   if (desktop.metadata_cache_scheme !== undefined && editMetadataCacheScheme.value !== (settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy")) return true;
+  if (desktop.warn_outdated_ddl !== undefined && editOutdatedDdlWarning.value !== (settingsStore.desktopSettings.warn_outdated_ddl !== false)) return true;
   return false;
 }
 
@@ -7134,6 +7143,7 @@ watch(
       editSidebarMetadataCacheOnly.value = settingsStore.desktopSettings.sidebar_metadata_cache_only === true;
       editMetadataCacheScheme.value = settingsStore.desktopSettings.metadata_cache_scheme === "datagrip" ? "datagrip" : "legacy";
       editIntrospectionRootDir.value = settingsStore.desktopSettings.introspection_root_dir ?? "";
+      editOutdatedDdlWarning.value = settingsStore.desktopSettings.warn_outdated_ddl !== false;
       webdavPassword.value = "";
       snippetToken.value = "";
       snippetPassphrase.value = "";
@@ -11429,17 +11439,26 @@ onUnmounted(() => {
                 </div>
               </template>
 
-              <div v-else class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
-                <div class="min-w-0 space-y-1">
-                  <Label for="introspection-root-dir">{{ t("settings.introspectionRootDir") }}</Label>
-                  <p class="text-xs text-muted-foreground">{{ t("settings.introspectionRootDirDescription") }}</p>
+              <template v-else>
+                <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                  <div class="min-w-0 space-y-1">
+                    <Label for="introspection-root-dir">{{ t("settings.introspectionRootDir") }}</Label>
+                    <p class="text-xs text-muted-foreground">{{ t("settings.introspectionRootDirDescription") }}</p>
+                  </div>
+                  <div class="flex min-w-0 shrink-0 items-center gap-2">
+                    <Input id="introspection-root-dir" v-model="editIntrospectionRootDir" class="w-72 max-w-[36vw] text-xs" :placeholder="defaultIntrospectionRootDir || t('settings.introspectionRootDirDefault')" :title="editIntrospectionRootDir || defaultIntrospectionRootDir" />
+                    <Button type="button" variant="outline" size="sm" @click="pickIntrospectionRootDir">{{ t("settings.introspectionRootDirChoose") }}</Button>
+                    <Button v-if="editIntrospectionRootDir" type="button" variant="ghost" size="sm" @click="editIntrospectionRootDir = ''">{{ t("settings.introspectionRootDirDefault") }}</Button>
+                  </div>
                 </div>
-                <div class="flex min-w-0 shrink-0 items-center gap-2">
-                  <Input id="introspection-root-dir" v-model="editIntrospectionRootDir" class="w-72 max-w-[36vw] text-xs" :placeholder="defaultIntrospectionRootDir || t('settings.introspectionRootDirDefault')" :title="editIntrospectionRootDir || defaultIntrospectionRootDir" />
-                  <Button type="button" variant="outline" size="sm" @click="pickIntrospectionRootDir">{{ t("settings.introspectionRootDirChoose") }}</Button>
-                  <Button v-if="editIntrospectionRootDir" type="button" variant="ghost" size="sm" @click="editIntrospectionRootDir = ''">{{ t("settings.introspectionRootDirDefault") }}</Button>
+                <div class="settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2">
+                  <div class="min-w-0 space-y-1">
+                    <Label for="outdated-ddl-warning">{{ t("settings.outdatedDdlWarning") }}</Label>
+                    <p class="text-xs text-muted-foreground">{{ t("settings.outdatedDdlWarningDescription") }}</p>
+                  </div>
+                  <Switch id="outdated-ddl-warning" v-model="editOutdatedDdlWarning" class="mt-0.5" />
                 </div>
-              </div>
+              </template>
             </section>
 
             <!-- Data Tab -->

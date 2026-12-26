@@ -45,6 +45,7 @@ export const TRANSFERABLE_DESKTOP_SETTINGS_KEYS = [
   "sidebar_table_page_size",
   "sidebar_metadata_cache_only",
   "metadata_cache_scheme",
+  "warn_outdated_ddl",
 ] as const satisfies readonly (keyof DesktopSettings)[];
 
 export type TransferableDesktopSettingsKey = (typeof TRANSFERABLE_DESKTOP_SETTINGS_KEYS)[number];

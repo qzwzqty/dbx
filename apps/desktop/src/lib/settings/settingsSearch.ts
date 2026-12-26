@@ -462,6 +462,7 @@ export const SETTINGS_SEARCH_DEFINITIONS: readonly SettingsSearchDefinition[] = 
   { id: "cache-metadata-cache-only", category: "cache", titleKey: "settings.sidebarMetadataCacheOnly", descriptionKey: "settings.sidebarMetadataCacheOnlyDescription", targetId: "cache" },
   { id: "cache-metadata-scheme", category: "cache", titleKey: "settings.metadataCacheScheme", descriptionKey: "settings.metadataCacheSchemeDescription", targetId: "cache" },
   { id: "cache-introspection-root-dir", category: "cache", titleKey: "settings.introspectionRootDir", descriptionKey: "settings.introspectionRootDirDescription", targetId: "cache" },
+  { id: "cache-outdated-ddl-warning", category: "cache", titleKey: "settings.outdatedDdlWarning", descriptionKey: "settings.outdatedDdlWarningDescription", targetId: "cache" },
   {
     id: "navigation-disconnect-tabs",
     category: "navigation",
