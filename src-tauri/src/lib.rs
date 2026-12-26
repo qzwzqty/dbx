@@ -3283,6 +3283,7 @@ pub fn run() {
             commands::docs::docs_save_annotations,
             commands::docs::docs_export_html,
             commands::introspection::introspection_start,
+            commands::introspection::introspection_write_open_object,
             commands::introspection::introspection_cancel,
             commands::introspection::introspection_default_root_dir,
             commands::introspection::introspection_migrate_root,
