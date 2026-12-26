@@ -10,7 +10,10 @@ import { OracleRoutineWriteError } from "@/lib/table/oracleRoutineWrite";
 
 interface ObjectSourceTabSaveContext {
   connection?: ConnectionConfig;
-  queryStore: Pick<ReturnType<typeof useQueryStore>, "tabs" | "getObjectSourceIdentitySnapshot" | "markTabClean" | "runOracleTriggerSourceAction" | "setObjectSource" | "setObjectSourceSaveStage" | "setObjectSourceCompileErrors">;
+  queryStore: Pick<
+    ReturnType<typeof useQueryStore>,
+    "tabs" | "getObjectSourceIdentitySnapshot" | "markTabClean" | "runOracleTriggerSourceAction" | "setObjectSource" | "setObjectSourceSaveStage" | "setObjectSourceCompileErrors" | "checkObjectSourceDriftForSave" | "refreshObjectSourceBaselineAfterSave"
+  >;
   t: (key: string, values?: Record<string, unknown>) => string;
   toast: (message: string, duration?: number) => void;
   /** Quote character reported by the connected server, for types whose quote is not fixed by the
@@ -38,6 +41,7 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
   const { connectionId, database, sql } = tab;
   const schema = source.schema || tab.schema || database;
   const targetIsCurrent = () => queryStore.tabs.includes(tab) && tab.objectSource === source && tab.connectionId === connectionId && tab.database === database && (source.schema || tab.schema || database) === schema;
+  if (await queryStore.checkObjectSourceDriftForSave(tab.id)) return false;
   let save: Awaited<ReturnType<typeof prepareObjectSourceSave>> | undefined;
 
   try {
@@ -54,12 +58,19 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
         tabId: tab.id,
         isCurrent: () => queryStore.tabs.includes(tab) && tab.objectSource === source && tab.connectionId === connectionId && tab.database === database && (source.schema || tab.schema || database) === owner && tab.sql === sql,
       });
-      if (result.complete) toast(t("objects.sourceSaved"), 2000);
+      if (result.complete) {
+        toast(t("objects.sourceSaved"), 2000);
+        await queryStore.refreshObjectSourceBaselineAfterSave(tab.id);
+      }
       return result.complete;
     }
     const identity = queryStore.getObjectSourceIdentitySnapshot(tab)!;
     assertSourceIdentity(identity);
-    if (source.objectType === "TRIGGER" && ["oracle", "oceanbase-oracle", "dameng"].includes(databaseType)) return await queryStore.runOracleTriggerSourceAction(tab.id);
+    if (source.objectType === "TRIGGER" && ["oracle", "oceanbase-oracle", "dameng"].includes(databaseType)) {
+      const saved = await queryStore.runOracleTriggerSourceAction(tab.id);
+      if (saved) await queryStore.refreshObjectSourceBaselineAfterSave(tab.id);
+      return saved;
+    }
     // Each of these is a backend round trip; together they can run for seconds, so the
     // tab advertises the current phase instead of leaving the editor looking idle.
     queryStore.setObjectSourceSaveStage(tab.id, "validating");
@@ -95,6 +106,7 @@ export async function saveObjectSourceTab(tab: QueryTab, { connection, queryStor
     if (!result || !targetIsCurrent()) return false;
     if (tab.sql === sql) queryStore.markTabClean(tab);
     if (draft) bindSavedDraft(queryStore, tab, source, draft.target, schema);
+    await queryStore.refreshObjectSourceBaselineAfterSave(tab.id);
     toast(objectSourceSaveSuccessMessage(t("objects.sourceSaved"), result.operation), result.operation?.readback?.compilerMessages.length ? 6000 : 2000);
     return true;
   } catch (error: unknown) {

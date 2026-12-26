@@ -3087,6 +3087,26 @@ export interface QueryTab {
     objectType: ObjectSourceKind;
     messages: { attribute: string; line: number; position: number; text: string }[];
   };
+  /** Raw database source loaded when the tab opened or last saved; drift checks compare against this. */
+  objectSourceBaseline?: {
+    source: string;
+    objectType: ObjectSourceKind;
+    signature?: string;
+  };
+  /** Latest detected database change for the source tab (banner state). */
+  objectSourceDrift?: {
+    state: "changed" | "deleted";
+    latestSource?: string;
+    latestObjectType?: ObjectSourceKind;
+    checkedAt: number;
+  };
+  /** Set when Save was blocked because the database object changed; drives the sync dialog. */
+  objectSourceSaveBlock?: {
+    latestSource?: string;
+    latestObjectType?: ObjectSourceKind;
+    deleted: boolean;
+    checkedAt: number;
+  };
   /**
    * 保存对象源码的进行态。保存要先校验、再提交 DDL、最后读回验证，每一步都是一次
    * 后端往返，合起来能到十几秒；在此期间编辑器原样可见，没有这个字段就完全没有反馈，

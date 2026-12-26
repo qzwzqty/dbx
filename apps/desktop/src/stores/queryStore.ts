@@ -166,7 +166,7 @@ import { snapshotPluginWorkbenchContext } from "@/lib/plugins/pluginData";
 import { usePluginBottomDock } from "@/lib/plugins/pluginBottomDock";
 import { anySurfaceReferencesPluginConnection, pluginWorkbenchTitlesForConnection } from "@/lib/plugins/pluginConnectionSurfaces";
 import { useConnectionStore } from "@/stores/connectionStore";
-import { useSettingsStore } from "@/stores/settingsStore";
+import { isDatagripCacheScheme, useSettingsStore } from "@/stores/settingsStore";
 import { useSavedSqlStore } from "@/stores/savedSqlStore";
 import { useExportTracker } from "@/composables/useExportTracker";
 import { getDefaultExportExecutionMode } from "@/lib/export/exportExecutionMode";
@@ -191,6 +191,8 @@ import { resolveSavedSqlExecutionTarget, savedSqlExecutionTargetFromFile, savedS
 import { safeLocalStorageGet, safeLocalStorageRemove } from "@/lib/backend/safeStorage";
 import { sqlTextFingerprint } from "@/lib/sql/sqlTextFingerprint";
 import { loadEditableObjectSourceForEditor, oracleTriggerErrorEditorOffset } from "@/lib/table/objectSourceLoad";
+import { objectSourceContentChanged } from "@/lib/table/objectSourceDrift";
+import { cacheOpenedObjectSource } from "@/lib/introspection/writeOnOpen";
 import { assertSourceIdentity, captureSourceIdentity, renewSourceIdentity, type SourceIdentitySnapshot } from "@/lib/table/objectSourceIdentity";
 import { buildEditableObjectSource, prepareRoutineSourceRun, supportsRoutineSourceReplaceOnRun } from "@/lib/table/objectSourceEditor";
 import { oracleTriggerReadOptions } from "@/lib/database/oracleTriggerIdentity";
@@ -3802,6 +3804,133 @@ export const useQueryStore = defineStore("query", () => {
     tab.objectSourceSave = { startedAt: tab.objectSourceSave?.startedAt ?? Date.now(), stage };
   }
 
+  function objectSourceDriftCheckEnabled(): boolean {
+    const desktopSettings = useSettingsStore().desktopSettings;
+    return isDatagripCacheScheme(desktopSettings) && desktopSettings.warn_outdated_ddl !== false;
+  }
+
+  function setObjectSourceBaseline(tab: QueryTab, source: string, objectType: ObjectSourceKind, signature?: string) {
+    tab.objectSourceBaseline = { source, objectType, ...(signature ? { signature } : {}) };
+    tab.objectSourceDrift = undefined;
+    tab.objectSourceSaveBlock = undefined;
+  }
+
+  function clearObjectSourceDrift(id: string) {
+    const tab = tabs.value.find((candidate) => candidate.id === id);
+    if (!tab) return;
+    tab.objectSourceDrift = undefined;
+    tab.objectSourceSaveBlock = undefined;
+  }
+
+  function dismissObjectSourceSaveBlock(id: string) {
+    const tab = tabs.value.find((candidate) => candidate.id === id);
+    if (tab) tab.objectSourceSaveBlock = undefined;
+  }
+
+  /**
+   * Fetches the live database source for a loaded source tab and compares it with
+   * the baseline captured when the tab opened or last saved. Returns false when the
+   * check is disabled or cannot be completed (availability wins over a false block);
+   * otherwise records drift state on the tab.
+   */
+  async function checkObjectSourceDrift(tab: QueryTab): Promise<"current" | "changed" | "deleted" | "unavailable"> {
+    const source = tab.objectSource;
+    const baseline = tab.objectSourceBaseline;
+    if (!source || source.draft || !baseline || !tab.connectionId || !objectSourceDriftCheckEnabled()) return "current";
+    const schema = source.schema || tab.schema || tab.database;
+    try {
+      const connectionStore = useConnectionStore();
+      await connectionStore.ensureConnected(tab.connectionId);
+      const fresh = await api.fetchFreshObjectSource({
+        connectionId: tab.connectionId,
+        database: tab.database,
+        schema,
+        name: source.name,
+        objectType: source.objectType,
+        signature: source.signature ?? null,
+        catalog: tab.catalog ?? null,
+      });
+      if (!tabs.value.includes(tab) || tab.objectSource !== source || (source.schema || tab.schema || tab.database) !== schema) return "current";
+      if (!fresh.found) {
+        tab.objectSourceDrift = { state: "deleted", checkedAt: Date.now() };
+        return "deleted";
+      }
+      if (!objectSourceContentChanged(baseline.source, fresh.source)) {
+        tab.objectSourceDrift = undefined;
+        return "current";
+      }
+      tab.objectSourceDrift = {
+        state: "changed",
+        latestSource: fresh.source,
+        latestObjectType: fresh.objectType,
+        checkedAt: Date.now(),
+      };
+      return "changed";
+    } catch {
+      return "unavailable";
+    }
+  }
+
+  async function checkObjectSourceDriftForSave(id: string): Promise<boolean> {
+    const tab = tabs.value.find((candidate) => candidate.id === id);
+    if (!tab || !objectSourceDriftCheckEnabled()) return false;
+    const state = await checkObjectSourceDrift(tab);
+    if (state !== "changed" && state !== "deleted") return false;
+    const drift = tab.objectSourceDrift;
+    tab.objectSourceSaveBlock = {
+      ...(drift?.latestSource !== undefined ? { latestSource: drift.latestSource } : {}),
+      ...(drift?.latestObjectType !== undefined ? { latestObjectType: drift.latestObjectType } : {}),
+      deleted: state === "deleted",
+      checkedAt: Date.now(),
+    };
+    return true;
+  }
+
+  async function syncObjectSourceFromDrift(id: string): Promise<void> {
+    const tab = tabs.value.find((candidate) => candidate.id === id);
+    if (!tab) return;
+    tab.objectSourceSaveBlock = undefined;
+    refreshObjectSourceTab(id);
+  }
+
+  /** Re-reads the saved object so the next drift check compares against the saved version. */
+  async function refreshObjectSourceBaselineAfterSave(id: string): Promise<void> {
+    const tab = tabs.value.find((candidate) => candidate.id === id);
+    const source = tab?.objectSource;
+    if (!tab || !source || !tab.connectionId || !isDatagripCacheScheme(useSettingsStore().desktopSettings)) return;
+    const schema = source.schema || tab.schema || tab.database;
+    try {
+      const fresh = await api.fetchFreshObjectSource({
+        connectionId: tab.connectionId,
+        database: tab.database,
+        schema,
+        name: source.name,
+        objectType: source.objectType,
+        signature: source.signature ?? null,
+        catalog: tab.catalog ?? null,
+      });
+      const current = tabs.value.find((candidate) => candidate.id === id);
+      if (!current || current.objectSource !== source) return;
+      if (!fresh.found) {
+        current.objectSourceBaseline = undefined;
+        return;
+      }
+      setObjectSourceBaseline(current, fresh.source, fresh.objectType, source.signature);
+      cacheOpenedObjectSource({
+        connectionId: tab.connectionId,
+        database: tab.database,
+        schema,
+        name: source.name,
+        objectType: fresh.objectType,
+        signature: source.signature ?? null,
+        source: fresh.source,
+      });
+    } catch {
+      const current = tabs.value.find((candidate) => candidate.id === id);
+      if (current?.objectSource === source) current.objectSourceBaseline = undefined;
+    }
+  }
+
   /**
    * 把光标放到源码里那个包成员的子程序头上（树上选中包成员时才有定位意图）。
    * 走编辑器既有的 reveal 通道，和全局搜索跳转同一条路。
@@ -3866,11 +3995,27 @@ export const useQueryStore = defineStore("query", () => {
       if (current.connectionId !== connectionId || current.database !== database || (current.objectSource.schema || current.schema || current.database) !== schema) return;
       if (raw.editable === false || (OBJECT_SOURCE_READ_ONLY_TYPES.includes(resolvedType) && !(databaseType === "oceanbase-oracle" && resolvedType === "SEQUENCE") && !isOracleFamilyTypeSource(databaseType, resolvedType) && !(resolvedType === "TRIGGER" && isTriggerSourceSaveSupported(databaseType))))
         return;
-      if (isTabDirty(current)) return;
+      const changed = current.objectSourceBaseline ? objectSourceContentChanged(current.objectSourceBaseline.source, raw.source) : false;
+      if (isTabDirty(current)) {
+        if (changed) {
+          current.objectSourceDrift = {
+            state: "changed",
+            latestSource: raw.source,
+            latestObjectType: resolvedType,
+            checkedAt: Date.now(),
+          };
+        } else if (current.objectSourceDrift?.state === "changed") {
+          current.objectSourceDrift = undefined;
+        }
+        return;
+      }
+      if (changed) useToast().toast(i18n.global.t("objects.sourceDriftAutoReloaded"), 3000);
       updateSql(id, editableSource);
       markTabClean(current);
+      setObjectSourceBaseline(current, raw.source, resolvedType, objectSource.signature);
     } catch {
-      // 已有的源码依然可用，静默保留
+      const current = tabs.value.find((candidate) => candidate.id === id);
+      if (current?.objectSource && current.objectSourceBaseline) void checkObjectSourceDrift(current);
     } finally {
       sourceRevalidateInFlight.delete(id);
     }
@@ -4074,6 +4219,7 @@ export const useQueryStore = defineStore("query", () => {
         if (!isTabDirty(existing)) {
           updateSql(existing.id, loaded.editableSource);
           markTabClean(existing);
+          setObjectSourceBaseline(existing, loaded.raw.source, loaded.resolvedType, loaded.request.signature);
         }
         revealPendingPackageMember(existing.id);
         return;
@@ -4090,7 +4236,10 @@ export const useQueryStore = defineStore("query", () => {
       // Rebase authority, not the user's unfinished correction. Explicit refresh
       // after unknown/permission repair must not turn into a destructive reload.
       updateSql(id, keptTriggerDraft);
-    } else markTabClean(tab);
+    } else {
+      markTabClean(tab);
+      if (sourceIsEditable) setObjectSourceBaseline(tab, loaded.raw.source, loaded.resolvedType, loaded.request.signature);
+    }
     clearObjectSourceLoad(tab);
     revealPendingPackageMember(id);
   }
@@ -12974,6 +13123,12 @@ export const useQueryStore = defineStore("query", () => {
     revealPendingPackageMember,
     setObjectSourceSaveStage,
     setObjectSourceCompileErrors,
+    checkObjectSourceDrift,
+    checkObjectSourceDriftForSave,
+    syncObjectSourceFromDrift,
+    dismissObjectSourceSaveBlock,
+    clearObjectSourceDrift,
+    refreshObjectSourceBaselineAfterSave,
     revealEditorPosition,
     retryObjectSourceTab,
     refreshObjectSourceTab,

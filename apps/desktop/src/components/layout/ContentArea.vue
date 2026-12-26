@@ -1476,6 +1476,18 @@ const objectSourceCompileErrors = computed(() => {
   if (!reported || !source || reported.name !== source.name || reported.objectType !== source.objectType) return null;
   return reported;
 });
+const objectSourceDrift = computed(() => {
+  const tab = props.activeTab;
+  if (!tab.objectSource || tab.objectSource.draft || tab.ddlViewer) return null;
+  return tab.objectSourceDrift ?? null;
+});
+const showObjectSourceDriftDiff = ref(false);
+watch(
+  () => props.activeTab.id,
+  () => {
+    showObjectSourceDriftDiff.value = false;
+  },
+);
 function revealCompileError(position: { line: number; column: number }) {
   queryStore.revealEditorPosition(props.activeTab.id, position);
 }
@@ -2617,6 +2629,21 @@ defineExpose({
                 <Loader2 class="size-3.5 shrink-0 animate-spin text-muted-foreground" />
                 <span class="min-w-0 flex-1 truncate font-medium">{{ objectSourceSaveLabel }}</span>
                 <span class="shrink-0 tabular-nums text-muted-foreground">{{ objectSourceSaveElapsedSeconds }}</span>
+              </div>
+              <div v-if="objectSourceDrift" class="flex shrink-0 items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300" data-object-source-drift>
+                <CircleAlert class="size-3.5 shrink-0" />
+                <span class="min-w-0 flex-1 break-words">
+                  {{ objectSourceDrift.state === "deleted" ? t("objects.sourceDriftDeleted") : queryStore.isTabDirty(activeTab) ? t("objects.sourceDriftChanged") : t("objects.sourceDriftChangedClean") }}
+                </span>
+                <Button v-if="objectSourceDrift.state === 'changed'" size="sm" variant="outline" class="h-7 px-2 text-xs" @click="queryStore.syncObjectSourceFromDrift(activeTab.id)">
+                  {{ t("objects.sourceDriftSync") }}
+                </Button>
+                <Button v-if="objectSourceDrift.state === 'changed'" size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="showObjectSourceDriftDiff = true">
+                  {{ t("objects.sourceDriftViewDiff") }}
+                </Button>
+                <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="queryStore.clearObjectSourceDrift(activeTab.id)">
+                  {{ t("objects.sourceDriftKeep") }}
+                </Button>
               </div>
               <QueryLoadingState v-if="activeTab.sourceLoad && !activeTab.sourceLoad.error && !retainTriggerSourceEditor" class="relative z-0 flex-1" :elapsed-seconds="sourceLoadElapsedSeconds" />
               <div v-else-if="activeTab.sourceLoad?.error && !retainTriggerSourceEditor" class="relative z-0 flex flex-1 min-h-0 flex-col items-center justify-center gap-3 px-6 text-sm" data-object-source-load-error>
@@ -4469,6 +4496,49 @@ defineExpose({
       <DamengRoleAdmin :key="activeTab.id" :connection="activeConnection" />
     </template>
 
+    <Dialog :open="!!activeTab.objectSourceSaveBlock" @update:open="(open: boolean) => !open && queryStore.dismissObjectSourceSaveBlock(activeTab.id)">
+      <DialogContent class="sm:max-w-[480px]" @interact-outside.prevent>
+        <DialogHeader>
+          <DialogTitle>{{ t("objects.sourceSaveBlockedTitle") }}</DialogTitle>
+        </DialogHeader>
+        <p class="text-sm text-muted-foreground">
+          {{ activeTab.objectSourceSaveBlock?.deleted ? t("objects.sourceSaveBlockedDeleted") : t("objects.sourceSaveBlockedMessage") }}
+        </p>
+        <DialogFooter class="gap-2">
+          <Button variant="outline" size="sm" @click="queryStore.dismissObjectSourceSaveBlock(activeTab.id)">{{ t("common.cancel") }}</Button>
+          <Button v-if="!activeTab.objectSourceSaveBlock?.deleted" size="sm" @click="queryStore.syncObjectSourceFromDrift(activeTab.id)">{{ t("objects.sourceSaveBlockedSync") }}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    <Dialog :open="showObjectSourceDriftDiff" @update:open="showObjectSourceDriftDiff = $event">
+      <DialogContent class="sm:max-w-[920px]">
+        <DialogHeader>
+          <DialogTitle>{{ t("objects.sourceDriftDiffTitle") }}</DialogTitle>
+        </DialogHeader>
+        <div class="grid min-h-0 grid-cols-2 gap-3 py-2 text-xs">
+          <div class="flex min-w-0 flex-col gap-1">
+            <div class="font-medium">{{ t("objects.sourceDriftDiffLocal") }}</div>
+            <pre class="max-h-[55vh] overflow-auto rounded border bg-muted/30 p-2 font-mono whitespace-pre">{{ activeTab.sql }}</pre>
+          </div>
+          <div class="flex min-w-0 flex-col gap-1">
+            <div class="font-medium">{{ t("objects.sourceDriftDiffDatabase") }}</div>
+            <pre class="max-h-[55vh] overflow-auto rounded border bg-muted/30 p-2 font-mono whitespace-pre">{{ activeTab.objectSourceDrift?.latestSource ?? activeTab.objectSourceSaveBlock?.latestSource ?? "" }}</pre>
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" size="sm" @click="showObjectSourceDriftDiff = false">{{ t("common.close") }}</Button>
+          <Button
+            v-if="objectSourceDrift?.state === 'changed'"
+            size="sm"
+            @click="
+              showObjectSourceDriftDiff = false;
+              queryStore.syncObjectSourceFromDrift(activeTab.id);
+            "
+            >{{ t("objects.sourceDriftSync") }}</Button
+          >
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
     <DataGridSqlPreviewDialog v-if="tableSqlPreview" :preview="tableSqlPreview.preview" :can-open-query="!!tableSqlPreview.connectionId" @close="tableSqlPreview = null" @open-query="openTableSqlInNewQuery" />
     <Dialog v-model:open="resultRunRenameOpen">
       <DialogContent class="sm:max-w-[400px]">
