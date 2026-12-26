@@ -469,6 +469,22 @@ export interface IntrospectionRootMigrationResult {
   to: string;
 }
 
+export interface OpenIntrospectionObjectRequest {
+  connectionId: string;
+  database: string;
+  schema: string;
+  name: string;
+  objectType: string;
+  signature?: string | null;
+  source: string;
+}
+
+export interface OpenIntrospectionObjectResult {
+  written: boolean;
+  skipped: boolean;
+  path: string | null;
+}
+
 export interface McpGlobalPolicy {
   readOnly: boolean;
   allowDangerousSql: boolean;
@@ -1090,6 +1106,10 @@ export async function startIntrospection(connectionId: string, database: string 
 
 export async function cancelIntrospection(taskId: string): Promise<boolean> {
   return invoke("introspection_cancel", { taskId });
+}
+
+export async function writeOpenIntrospectionObject(request: OpenIntrospectionObjectRequest): Promise<OpenIntrospectionObjectResult> {
+  return invoke("introspection_write_open_object", { request });
 }
 
 export async function migrateIntrospectionRoot(newRoot: string): Promise<IntrospectionRootMigrationResult> {

@@ -449,6 +449,7 @@ export const saveConnectionIntrospectionSettings = forward("saveConnectionIntros
 export const introspectionDefaultRootDir = forward("introspectionDefaultRootDir");
 export const startIntrospection = forward("startIntrospection");
 export const cancelIntrospection = forward("cancelIntrospection");
+export const writeOpenIntrospectionObject = forward("writeOpenIntrospectionObject");
 export const migrateIntrospectionRoot = forward("migrateIntrospectionRoot");
 export const loadMcpGlobalPolicy = forward("loadMcpGlobalPolicy");
 export const saveMcpGlobalPolicy = forward("saveMcpGlobalPolicy");

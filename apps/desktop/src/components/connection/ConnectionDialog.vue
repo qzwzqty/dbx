@@ -453,6 +453,9 @@ const testResultCopied = ref(false);
 const connectionErrorCopied = ref(false);
 const editingId = ref<string | null>(null);
 const introspectionLevel = ref<"1" | "2" | "3">("1");
+const introspectionWriteOnOpen = ref(true);
+const introspectionGitEnabled = ref(false);
+const introspectionGitAutoCommit = ref(false);
 const pluginFormValues = ref<Record<string, PluginFormFieldValue>>({});
 const pluginLoadError = ref("");
 const runningPluginActionId = ref<string | null>(null);
@@ -3364,14 +3367,21 @@ function connectionUpdateExternalConfigPreserved(config: Pick<ConnectionConfig, 
   return patchedPort === undefined || patchedPort === config.port;
 }
 
+function applyIntrospectionSettingsForForm(settings: { introspectionLevel: number; writeOnOpen: boolean; gitEnabled: boolean; gitAutoCommit: boolean }) {
+  introspectionLevel.value = (settings.introspectionLevel === 2 || settings.introspectionLevel === 3 ? String(settings.introspectionLevel) : "1") as "1" | "2" | "3";
+  introspectionWriteOnOpen.value = settings.writeOnOpen !== false;
+  introspectionGitEnabled.value = settings.gitEnabled === true;
+  introspectionGitAutoCommit.value = settings.gitAutoCommit === true;
+}
+
 async function loadIntrospectionLevelForConnection(connectionId: string) {
   try {
     const settings = await api.loadConnectionIntrospectionSettings(connectionId);
-    if (editingId.value === connectionId) {
-      introspectionLevel.value = (settings.introspectionLevel === 2 || settings.introspectionLevel === 3 ? String(settings.introspectionLevel) : "1") as "1" | "2" | "3";
-    }
+    if (editingId.value === connectionId) applyIntrospectionSettingsForForm(settings);
   } catch {
-    if (editingId.value === connectionId) introspectionLevel.value = "1";
+    if (editingId.value === connectionId) {
+      applyIntrospectionSettingsForForm({ introspectionLevel: 1, writeOnOpen: true, gitEnabled: false, gitAutoCommit: false });
+    }
   }
 }
 
@@ -3386,6 +3396,9 @@ async function saveIntrospectionLevelForConnection(connectionId: string) {
   await api.saveConnectionIntrospectionSettings(connectionId, {
     ...current,
     introspectionLevel: (level === 2 || level === 3 ? level : 1) as 1 | 2 | 3,
+    writeOnOpen: introspectionWriteOnOpen.value,
+    gitEnabled: introspectionGitEnabled.value,
+    gitAutoCommit: introspectionGitEnabled.value && introspectionGitAutoCommit.value,
   });
 }
 
@@ -3598,7 +3611,7 @@ watch(
       appliedConnectionUpdate = null;
       clearSavedDatabaseInfo();
       editingId.value = null;
-      introspectionLevel.value = "1";
+      applyIntrospectionSettingsForForm({ introspectionLevel: 1, writeOnOpen: true, gitEnabled: false, gitAutoCommit: false });
       selectedConnectionGroupId.value = initialConnectionGroupId();
       form.value = defaultForm();
       redisKeyTemplatesText.value = "";
@@ -11218,6 +11231,27 @@ function openExternalUrl(url: string) {
                       </SelectContent>
                     </Select>
                     <p class="text-xs leading-5 text-muted-foreground">{{ t("connection.introspectionLevelHint") }}</p>
+                  </div>
+                </div>
+                <div class="grid grid-cols-4 items-center gap-4">
+                  <Label for="connection-introspection-write-on-open" :class="connectionLabelSmallClass">{{ t("connection.introspectionWriteOnOpen") }}</Label>
+                  <div class="col-span-3 flex items-center gap-3">
+                    <Switch id="connection-introspection-write-on-open" v-model="introspectionWriteOnOpen" />
+                    <span class="text-xs leading-5 text-muted-foreground">{{ t("connection.introspectionWriteOnOpenHint") }}</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-4 items-center gap-4">
+                  <Label for="connection-introspection-git-enabled" :class="connectionLabelSmallClass">{{ t("connection.introspectionGitEnabled") }}</Label>
+                  <div class="col-span-3 flex items-center gap-3">
+                    <Switch id="connection-introspection-git-enabled" v-model="introspectionGitEnabled" />
+                    <span class="text-xs leading-5 text-muted-foreground">{{ t("connection.introspectionGitEnabledHint") }}</span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-4 items-center gap-4">
+                  <Label for="connection-introspection-git-auto-commit" :class="connectionLabelSmallClass">{{ t("connection.introspectionGitAutoCommit") }}</Label>
+                  <div class="col-span-3 flex items-center gap-3">
+                    <Switch id="connection-introspection-git-auto-commit" v-model="introspectionGitAutoCommit" :disabled="!introspectionGitEnabled" />
+                    <span class="text-xs leading-5 text-muted-foreground">{{ t("connection.introspectionGitAutoCommitHint") }}</span>
                   </div>
                 </div>
                 <div v-if="isDesktop && editingId" class="grid grid-cols-4 items-center gap-4">

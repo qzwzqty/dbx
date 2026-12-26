@@ -182,6 +182,8 @@ import type {
   IntrospectionProgress,
   IntrospectionRunResult,
   IntrospectionRootMigrationResult,
+  OpenIntrospectionObjectRequest,
+  OpenIntrospectionObjectResult,
   McpGlobalPolicy,
   SavedSqlSyncRequest,
   DriverInstallProgress,
@@ -2769,6 +2771,10 @@ export async function startIntrospection(_connectionId: string, _database: strin
 
 export async function cancelIntrospection(_taskId: string): Promise<boolean> {
   return false;
+}
+
+export async function writeOpenIntrospectionObject(_request: OpenIntrospectionObjectRequest): Promise<OpenIntrospectionObjectResult> {
+  return { written: false, skipped: true, path: null };
 }
 
 export async function migrateIntrospectionRoot(_newRoot: string): Promise<IntrospectionRootMigrationResult> {
