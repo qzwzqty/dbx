@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -69,6 +69,56 @@ fn cancel_all_pending_git_commits() {
             handle.abort();
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectWriteOrigin {
+    Introspection,
+    Open,
+}
+
+#[derive(Clone, Copy)]
+struct ObjectWriteStamp {
+    observed_at_ms: i64,
+    origin: ObjectWriteOrigin,
+}
+
+static OBJECT_WRITE_STAMPS: OnceLock<Mutex<HashMap<String, ObjectWriteStamp>>> = OnceLock::new();
+
+fn object_write_stamps() -> &'static Mutex<HashMap<String, ObjectWriteStamp>> {
+    OBJECT_WRITE_STAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn write_stamp_key(connection_id: &str, object_key: &str) -> String {
+    format!("{connection_id}\u{1f}{object_key}")
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as i64).unwrap_or(0)
+}
+
+/// Rejects a source fetched earlier than the copy already written for the same
+/// object. On equal observation times an open write wins over introspection
+/// (the user is looking at it); introspection never overwrites an open write
+/// at the same millisecond.
+fn accept_object_write(connection_id: &str, object_key: &str, observed_at_ms: i64, origin: ObjectWriteOrigin) -> bool {
+    let key = write_stamp_key(connection_id, object_key);
+    let stamps = object_write_stamps().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match stamps.get(&key) {
+        None => true,
+        Some(existing) if observed_at_ms <= 0 => existing.observed_at_ms <= 0,
+        Some(existing) if observed_at_ms > existing.observed_at_ms => true,
+        Some(existing) if observed_at_ms < existing.observed_at_ms => false,
+        Some(existing) => origin == ObjectWriteOrigin::Open && existing.origin != ObjectWriteOrigin::Open,
+    }
+}
+
+fn record_object_write(connection_id: &str, object_key: &str, observed_at_ms: i64, origin: ObjectWriteOrigin) {
+    let key = write_stamp_key(connection_id, object_key);
+    object_write_stamps()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, ObjectWriteStamp { observed_at_ms, origin });
 }
 
 /// Coalesces write-on-open cache updates into one git commit per connection.
@@ -147,6 +197,16 @@ pub fn cancel_introspection_task(task_id: &str) -> bool {
     }
 }
 
+/// Requests cancellation of every running introspection before a global write
+/// operation (such as moving the cache root) drains the coordinator lock.
+pub fn cancel_all_introspection_tasks() {
+    let flags: Vec<Arc<AtomicBool>> =
+        cancel_registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).values().cloned().collect();
+    for flag in flags {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
 pub fn unregister_introspection_task(task_id: &str) {
     cancel_registry().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(task_id);
 }
@@ -206,6 +266,10 @@ pub struct OpenObjectWriteRequest {
     #[serde(default)]
     pub signature: Option<String>,
     pub source: String,
+    /// When the caller's source snapshot was observed (epoch ms). Used to stop a
+    /// slower write from replacing a newer copy already written for the object.
+    #[serde(default)]
+    pub observed_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -711,6 +775,14 @@ pub async fn run_introspection(
     progress: &(dyn Fn(IntrospectionProgress) + Send + Sync),
     cancel: Arc<AtomicBool>,
 ) -> Result<IntrospectionRunResult, String> {
+    // Take the connection and coordinator read guards before reading settings
+    // or choosing the root directory, so a root migration that completes while
+    // this request is queued always redirects the write to the new root.
+    let connection_guard = connection_lock(connection_id).lock_owned().await;
+    let _connection_guard = connection_guard;
+    let _global_guard = coordinator().read().await;
+    cancel_pending_git_commit(connection_id);
+
     let config = {
         let configs = state.configs.read().await;
         configs.get(connection_id).cloned().ok_or_else(|| format!("Connection not found: {connection_id}"))?
@@ -719,11 +791,6 @@ pub async fn run_introspection(
     let level = connection_settings.introspection_level.clamp(1, 3);
     let desktop_settings = state.storage.load_desktop_settings().await?;
     let root = resolve_introspection_root(desktop_settings.introspection_root_dir.as_deref(), state.storage.data_dir());
-
-    let connection_guard = connection_lock(connection_id).lock_owned().await;
-    let _connection_guard = connection_guard;
-    let _global_guard = coordinator().read().await;
-    cancel_pending_git_commit(connection_id);
 
     let connection_dir = resolve_connection_dir(&root, &config);
     fs::create_dir_all(&connection_dir)
@@ -874,6 +941,8 @@ pub async fn run_introspection(
             continue;
         }
 
+        let mut accepted_observed_at: Option<i64> = None;
+        let mut stale_skipped = false;
         if let (Some(relative), Some(fetch)) = (relative_path.clone(), fetch_plan) {
             emit_progress!(
                 "fetching",
@@ -896,48 +965,64 @@ pub async fn run_introspection(
             .await
             {
                 Ok(source) => {
-                    let content = normalize_content(&source);
-                    let hash = sha256_hex(&content);
-                    next_entry.path = Some(relative.clone());
-                    next_entry.hash = Some(hash.clone());
-                    let target = safe_join(&connection_dir, &relative)
-                        .ok_or_else(|| format!("Unsafe introspection path: {relative}"))?;
-                    let existing = manifest.objects.get(&planned_object.key);
-                    let same_path = existing.and_then(|entry| entry.path.as_deref()) == Some(relative.as_str());
-                    let existing_file_matches =
-                        same_path && disk_content_hash(&target).as_deref() == Some(hash.as_str());
-                    if existing.and_then(|entry| entry.hash.as_deref()) == Some(hash.as_str()) && existing_file_matches
-                    {
+                    let observed_at_ms = now_epoch_ms();
+                    if !accept_object_write(
+                        &config.id,
+                        &planned_object.key,
+                        observed_at_ms,
+                        ObjectWriteOrigin::Introspection,
+                    ) {
                         skipped += 1;
+                        stale_skipped = true;
+                        if let Some(previous) = previous_entry.clone() {
+                            manifest.objects.insert(planned_object.key.clone(), previous);
+                        }
                     } else {
-                        if let Err(error) = atomic_write(&target, content.as_bytes()) {
-                            failed += 1;
-                            push_warning(&mut warnings, format!("{current_object}: {error}"));
-                            if let Some(previous) = previous_entry {
-                                manifest.objects.insert(planned_object.key.clone(), previous);
-                            } else {
-                                manifest.objects.insert(planned_object.key.clone(), next_entry);
+                        let content = normalize_content(&source);
+                        let hash = sha256_hex(&content);
+                        next_entry.path = Some(relative.clone());
+                        next_entry.hash = Some(hash.clone());
+                        let target = safe_join(&connection_dir, &relative)
+                            .ok_or_else(|| format!("Unsafe introspection path: {relative}"))?;
+                        let existing = manifest.objects.get(&planned_object.key);
+                        let same_path = existing.and_then(|entry| entry.path.as_deref()) == Some(relative.as_str());
+                        let existing_file_matches =
+                            same_path && disk_content_hash(&target).as_deref() == Some(hash.as_str());
+                        if existing.and_then(|entry| entry.hash.as_deref()) == Some(hash.as_str())
+                            && existing_file_matches
+                        {
+                            skipped += 1;
+                        } else {
+                            if let Err(error) = atomic_write(&target, content.as_bytes()) {
+                                failed += 1;
+                                push_warning(&mut warnings, format!("{current_object}: {error}"));
+                                if let Some(previous) = previous_entry {
+                                    manifest.objects.insert(planned_object.key.clone(), previous);
+                                } else {
+                                    manifest.objects.insert(planned_object.key.clone(), next_entry);
+                                }
+                                completed += 1;
+                                emit_progress!(
+                                    "fetching",
+                                    Some(planned_object.database.clone()),
+                                    Some(planned_object.schema.clone()),
+                                    completed,
+                                    total,
+                                    Some(current_object),
+                                    false,
+                                );
+                                continue;
                             }
-                            completed += 1;
-                            emit_progress!(
-                                "fetching",
-                                Some(planned_object.database.clone()),
-                                Some(planned_object.schema.clone()),
-                                completed,
-                                total,
-                                Some(current_object),
-                                false,
-                            );
-                            continue;
-                        }
-                        if let Some(previous) = previous_entry.as_ref() {
-                            if previous.path.as_deref() != Some(relative.as_str())
-                                && remove_managed_file(&connection_dir, previous)
-                            {
-                                removed += 1;
+                            if let Some(previous) = previous_entry.as_ref() {
+                                if previous.path.as_deref() != Some(relative.as_str())
+                                    && remove_managed_file(&connection_dir, previous)
+                                {
+                                    removed += 1;
+                                }
                             }
+                            written += 1;
                         }
-                        written += 1;
+                        accepted_observed_at = Some(observed_at_ms);
                     }
                 }
                 Err(error) => {
@@ -972,9 +1057,14 @@ pub async fn run_introspection(
         } else {
             next_timestamps.remove(&planned_object.key);
         }
-        manifest.objects.insert(planned_object.key.clone(), next_entry);
-        if let Err(error) = write_manifest(&connection_dir, &manifest) {
-            push_warning(&mut warnings, format!("manifest write failed: {error}"));
+        if !stale_skipped {
+            manifest.objects.insert(planned_object.key.clone(), next_entry);
+            if let Some(observed_at_ms) = accepted_observed_at {
+                record_object_write(&config.id, &planned_object.key, observed_at_ms, ObjectWriteOrigin::Introspection);
+            }
+            if let Err(error) = write_manifest(&connection_dir, &manifest) {
+                push_warning(&mut warnings, format!("manifest write failed: {error}"));
+            }
         }
         completed += 1;
         emit_progress!(
@@ -1047,6 +1137,12 @@ pub async fn write_open_object(
     state: &AppState,
     request: OpenObjectWriteRequest,
 ) -> Result<OpenObjectWriteResult, String> {
+    // Take the connection and coordinator read guards before reading settings,
+    // root or creating directories: a queued open during a root migration must
+    // resolve the new root and wait until the migration has finished.
+    let _connection_guard = connection_lock(&request.connection_id).lock_owned().await;
+    let _global_guard = coordinator().read().await;
+
     let desktop_settings = state.storage.load_desktop_settings().await?;
     if desktop_settings.metadata_cache_scheme != METADATA_CACHE_SCHEME_DATAGRIP {
         return Ok(OpenObjectWriteResult { written: false, skipped: true, path: None });
@@ -1067,9 +1163,6 @@ pub async fn write_open_object(
     let connection_dir = resolve_connection_dir(&root, &config);
     fs::create_dir_all(&connection_dir)
         .map_err(|error| format!("Failed to create introspection directory {}: {error}", connection_dir.display()))?;
-
-    let _connection_guard = connection_lock(&request.connection_id).lock_owned().await;
-    let _global_guard = coordinator().read().await;
     let _ = introspection_git::ensure_git_attributes(&connection_dir);
 
     let object_type = normalized_object_type(&request.object_type);
@@ -1094,6 +1187,14 @@ pub async fn write_open_object(
     manifest.connection_name = config.name.clone();
     manifest.level = level;
     let previous_entry = manifest.objects.get(&key).cloned();
+    let observed_at_ms = request.observed_at_ms.unwrap_or_else(now_epoch_ms);
+    if !accept_object_write(&config.id, &key, observed_at_ms, ObjectWriteOrigin::Open) {
+        return Ok(OpenObjectWriteResult {
+            written: false,
+            skipped: true,
+            path: previous_entry.and_then(|entry| entry.path),
+        });
+    }
     let mut next_entry = ManifestObject {
         object_type: object_type.clone(),
         database: request.database.clone(),
@@ -1140,6 +1241,7 @@ pub async fn write_open_object(
     }
     manifest.objects.insert(key.clone(), next_entry);
     write_manifest(&connection_dir, &manifest)?;
+    record_object_write(&config.id, &key, observed_at_ms, ObjectWriteOrigin::Open);
     if changed && connection_settings.git_enabled && connection_settings.git_auto_commit {
         schedule_git_auto_commit(&config.id, &connection_dir, &config.name);
     }
@@ -1210,6 +1312,8 @@ pub async fn migrate_introspection_root(
     if new_root_text.is_empty() {
         return Err("Introspection root directory must not be empty".to_string());
     }
+    cancel_all_introspection_tasks();
+    cancel_all_pending_git_commits();
     let _write_guard = coordinator().write().await;
     cancel_all_pending_git_commits();
     let mut desktop_settings = state.storage.load_desktop_settings().await?;
@@ -1366,5 +1470,31 @@ mod tests {
         assert!(!text.contains("timestamp"));
         let decoded: IntrospectionManifest = serde_json::from_str(&text).unwrap();
         assert_eq!(decoded.objects["k"].path.as_deref(), Some("DB/HR/tables/EMP.sql"));
+    }
+
+    #[test]
+    fn object_write_stamps_reject_older_fetches_and_prefer_open_on_tie() {
+        let connection_id = format!("conn-{}", uuid::Uuid::new_v4());
+        let key = "DB\u{1f}HR\u{1f}PROCEDURE\u{1f}P\u{1f}";
+        assert!(accept_object_write(&connection_id, key, 200, ObjectWriteOrigin::Introspection));
+        record_object_write(&connection_id, key, 200, ObjectWriteOrigin::Introspection);
+
+        assert!(!accept_object_write(&connection_id, key, 199, ObjectWriteOrigin::Open));
+        assert!(!accept_object_write(&connection_id, key, 100, ObjectWriteOrigin::Open));
+        assert!(accept_object_write(&connection_id, key, 201, ObjectWriteOrigin::Introspection));
+
+        record_object_write(&connection_id, key, 300, ObjectWriteOrigin::Introspection);
+        assert!(accept_object_write(&connection_id, key, 300, ObjectWriteOrigin::Open));
+        assert!(!accept_object_write(&connection_id, key, 300, ObjectWriteOrigin::Introspection));
+        record_object_write(&connection_id, key, 300, ObjectWriteOrigin::Open);
+        assert!(!accept_object_write(&connection_id, key, 300, ObjectWriteOrigin::Introspection));
+        assert!(!accept_object_write(&connection_id, key, 300, ObjectWriteOrigin::Open));
+
+        assert!(accept_object_write(&connection_id, "another-object", 100, ObjectWriteOrigin::Introspection));
+        assert!(accept_object_write(&connection_id, "cached-object", 0, ObjectWriteOrigin::Open));
+        record_object_write(&connection_id, "cached-object", 0, ObjectWriteOrigin::Open);
+        assert!(accept_object_write(&connection_id, "cached-object", 0, ObjectWriteOrigin::Open));
+        record_object_write(&connection_id, "cached-object", 500, ObjectWriteOrigin::Introspection);
+        assert!(!accept_object_write(&connection_id, "cached-object", 0, ObjectWriteOrigin::Open));
     }
 }

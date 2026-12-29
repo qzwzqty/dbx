@@ -6412,13 +6412,18 @@ impl Storage {
         self.save_app_state_value(CONNECTION_INTROSPECTION_SETTINGS_KEY, &serde_json::Value::Object(all)).await
     }
 
+    fn introspection_object_timestamps_key(connection_id: &str) -> String {
+        format!("{INTROSPECTION_OBJECT_TIMESTAMPS_KEY}:{connection_id}")
+    }
+
     pub async fn load_introspection_object_timestamps(
         &self,
         connection_id: &str,
     ) -> Result<HashMap<String, String>, String> {
-        let all = self.load_app_state_value(INTROSPECTION_OBJECT_TIMESTAMPS_KEY).await?;
-        Ok(all
-            .and_then(|value| value.get(connection_id).cloned())
+        let key = Self::introspection_object_timestamps_key(connection_id);
+        Ok(self
+            .load_app_state_value(&key)
+            .await?
             .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value).ok())
             .unwrap_or_default())
     }
@@ -6428,17 +6433,12 @@ impl Storage {
         connection_id: &str,
         timestamps: &HashMap<String, String>,
     ) -> Result<(), String> {
-        let mut all = self
-            .load_app_state_value(INTROSPECTION_OBJECT_TIMESTAMPS_KEY)
-            .await?
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
+        let key = Self::introspection_object_timestamps_key(connection_id);
         if timestamps.is_empty() {
-            all.remove(connection_id);
-        } else {
-            all.insert(connection_id.to_string(), serde_json::to_value(timestamps).map_err(|e| e.to_string())?);
+            return self.delete_app_state_value(&key).await;
         }
-        self.save_app_state_value(INTROSPECTION_OBJECT_TIMESTAMPS_KEY, &serde_json::Value::Object(all)).await
+        let value = serde_json::to_value(timestamps).map_err(|e| e.to_string())?;
+        self.save_app_state_value(&key, &value).await
     }
 
     pub async fn save_pinned_tree_node_ids(&self, ids: &[String]) -> Result<(), String> {
@@ -6494,6 +6494,14 @@ impl Storage {
             })
             .await?;
         json.map(|value| serde_json::from_str(&value).map_err(|e| e.to_string())).transpose()
+    }
+
+    async fn delete_app_state_value(&self, key: &str) -> Result<(), String> {
+        let key = key.to_string();
+        self.with_conn(move |conn| {
+            conn.execute("DELETE FROM app_state WHERE key = ?1", [key]).map(|_| ()).map_err(|e| e.to_string())
+        })
+        .await
     }
 
     pub async fn save_editor_settings(&self, settings: &serde_json::Value) -> Result<(), String> {
@@ -16318,12 +16326,20 @@ mod tests {
 
         let mut timestamps = std::collections::HashMap::new();
         timestamps.insert("key-1".to_string(), "2026-12-26 10:00:00".to_string());
-        storage.save_introspection_object_timestamps("conn-1", &timestamps).await.unwrap();
+        let mut timestamps_2 = std::collections::HashMap::new();
+        timestamps_2.insert("key-2".to_string(), "2026-12-26 10:00:01".to_string());
+        let (saved_1, saved_2) = tokio::join!(
+            storage.save_introspection_object_timestamps("conn-1", &timestamps),
+            storage.save_introspection_object_timestamps("conn-2", &timestamps_2),
+        );
+        saved_1.unwrap();
+        saved_2.unwrap();
         assert_eq!(storage.load_introspection_object_timestamps("conn-1").await.unwrap(), timestamps);
-        assert!(storage.load_introspection_object_timestamps("conn-2").await.unwrap().is_empty());
+        assert_eq!(storage.load_introspection_object_timestamps("conn-2").await.unwrap(), timestamps_2);
 
         storage.save_introspection_object_timestamps("conn-1", &std::collections::HashMap::new()).await.unwrap();
         assert!(storage.load_introspection_object_timestamps("conn-1").await.unwrap().is_empty());
+        assert_eq!(storage.load_introspection_object_timestamps("conn-2").await.unwrap(), timestamps_2);
     }
 
     #[tokio::test]
