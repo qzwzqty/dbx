@@ -69,6 +69,7 @@ function rememberOpenedSource(connectionId: string, database: string, schema: st
     objectType: resolvedType,
     signature: signature ?? null,
     source: raw.source,
+    observedAtMs: Date.now(),
   });
 }
 

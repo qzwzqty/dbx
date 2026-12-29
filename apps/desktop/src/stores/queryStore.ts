@@ -3924,6 +3924,7 @@ export const useQueryStore = defineStore("query", () => {
         objectType: fresh.objectType,
         signature: source.signature ?? null,
         source: fresh.source,
+        observedAtMs: Date.now(),
       });
     } catch {
       const current = tabs.value.find((candidate) => candidate.id === id);

@@ -199,6 +199,7 @@ export async function loadObjectDdl(request: ObjectDdlRequest, options?: { force
       name: request.tableName,
       objectType: request.objectType ?? "TABLE",
       source: result.ddl,
+      observedAtMs: result.cacheStatus === "remote" ? Date.now() : 0,
     });
     return result;
   } catch (error) {

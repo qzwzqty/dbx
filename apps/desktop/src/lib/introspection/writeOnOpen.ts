@@ -9,6 +9,8 @@ export interface OpenedObjectSourceInput {
   objectType: string;
   signature?: string | null;
   source: string;
+  /** Epoch ms when the source was observed; 0 marks a source served from a stale cache. */
+  observedAtMs?: number;
 }
 
 /**
@@ -29,6 +31,7 @@ export function cacheOpenedObjectSource(input: OpenedObjectSourceInput): void {
         objectType: input.objectType,
         signature: input.signature ?? null,
         source: input.source,
+        observedAtMs: input.observedAtMs ?? Date.now(),
       })
       .catch(() => undefined);
   } catch {

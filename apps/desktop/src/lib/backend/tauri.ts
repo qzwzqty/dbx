@@ -478,6 +478,8 @@ export interface OpenIntrospectionObjectRequest {
   objectType: string;
   signature?: string | null;
   source: string;
+  /** Epoch ms when this source snapshot was observed; older snapshots never replace newer ones. */
+  observedAtMs?: number | null;
 }
 
 export interface OpenIntrospectionObjectResult {
