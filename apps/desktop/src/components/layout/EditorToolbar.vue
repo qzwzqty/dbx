@@ -10,6 +10,8 @@ import {
   Square,
   Check,
   Table2,
+  Database,
+  ChevronRight,
   AlignLeft,
   GitBranch,
   Save,
@@ -62,6 +64,7 @@ import { resolveNextEditorToolbarTier, type EditorToolbarTier } from "@/lib/tabs
 import { canSaveSqlTab } from "@/lib/tabs/sqlTabSaveTarget";
 import { canSaveRoutineToDatabase } from "@/lib/table/routineDefinitionSave";
 import { resolveObjectSourceTabTarget } from "@/lib/table/objectSourceExport";
+import { databaseDisplayNameForTab } from "@/lib/tabs/tabPresentation";
 import { connectionIsEffectivelyReadOnly } from "@/lib/database/readOnlyWriteAccess";
 import { canFormatSqlForDatabaseType } from "@/lib/sql/sqlFormatter";
 import { copyToClipboard } from "@/lib/common/clipboard";
@@ -369,6 +372,9 @@ const isObjectSourceTab = computed(() => !!objectSourceTarget.value);
 const canRefreshObjectSource = computed(() => (!!props.activeTab.objectSource && !props.activeTab.objectSource.draft) || !!props.activeTab.sourceLoad);
 const objectSourceRefreshing = computed(() => !!props.activeTab.sourceLoad && !props.activeTab.sourceLoad.error);
 const isEditableObjectSourceTab = computed(() => !!props.activeTab.objectSource);
+const objectSourceSchema = computed(() => props.activeTab.objectSource?.schema || objectSourceTarget.value?.schema || props.activeTab.schema || "");
+const objectSourceName = computed(() => props.activeTab.objectSource?.name || objectSourceTarget.value?.name || props.activeTab.title);
+const objectSourceDatabaseLabel = computed(() => databaseDisplayNameForTab(props.activeTab.connectionId || "", props.activeTab.database || "", t));
 const isReadOnlyObjectSourceDbSave = computed(() => isEditableObjectSourceTab.value && connectionIsEffectivelyReadOnly(props.activeConnection));
 const saveTooltip = computed(() => {
   if (isReadOnlyObjectSourceDbSave.value) return `${t("objects.writeToDatabase")} (${t("connection.readOnlyBadge")})`;
@@ -568,7 +574,7 @@ const showOverflowMenu = computed(() => toolbarTier.value >= 1);
 const hasSqlText = computed(() => /\S/.test(props.activeTab.sql));
 const canFormatSql = computed(() => canFormatSqlForDatabaseType(props.activeConnection?.db_type));
 const showFormatButton = computed(() => canFormatSql.value && toolbarTier.value < 2);
-const showExplainAnalyzeToggle = computed(() => toolbarTier.value < 3);
+const showExplainAnalyzeToggle = computed(() => toolbarTier.value < 3 && !isObjectSourceTab.value);
 const showCompressButton = computed(() => toolbarTier.value < 1);
 const showFoldButtons = computed(() => toolbarTier.value < 1);
 const foldAllTooltip = computed(() => {
@@ -581,13 +587,13 @@ const unfoldAllTooltip = computed(() => {
 });
 const showKeywordCaseButton = computed(() => toolbarTier.value < 1);
 const showWordWrapButton = computed(() => toolbarTier.value < 1);
-const showSemanticDiagnosticsButton = computed(() => supportsSqlSemanticDiagnosticsToggle.value && toolbarTier.value < 1);
-const showPreviewButton = computed(() => previewButtonVisible.value && toolbarTier.value < 1);
-const showInsertValueHintsButton = computed(() => supportsInsertValueHintsToggle.value && toolbarTier.value < 1);
-const showOpenSqlButton = computed(() => toolbarTier.value < 1);
-const showImportArchiveButton = computed(() => toolbarTier.value < 1);
-const showPasteSqlButton = computed(() => toolbarTier.value < 1);
-const showMultiExecuteButton = computed(() => toolbarTier.value < 1);
+const showSemanticDiagnosticsButton = computed(() => supportsSqlSemanticDiagnosticsToggle.value && toolbarTier.value < 1 && !isObjectSourceTab.value);
+const showPreviewButton = computed(() => previewButtonVisible.value && toolbarTier.value < 1 && !isObjectSourceTab.value);
+const showInsertValueHintsButton = computed(() => supportsInsertValueHintsToggle.value && toolbarTier.value < 1 && !isObjectSourceTab.value);
+const showOpenSqlButton = computed(() => toolbarTier.value < 1 && !isObjectSourceTab.value);
+const showImportArchiveButton = computed(() => toolbarTier.value < 1 && !isObjectSourceTab.value);
+const showPasteSqlButton = computed(() => toolbarTier.value < 1 && !isObjectSourceTab.value);
+const showMultiExecuteButton = computed(() => toolbarTier.value < 1 && !isObjectSourceTab.value);
 const showDatabaseHelperButtons = computed(() => toolbarTier.value < 2);
 const toolbarStyle = computed(() => {
   const color = props.activeConnection?.color;
@@ -668,7 +674,7 @@ defineExpose({
 <template>
   <div v-show="!isObjectDependencySection(activeTab)" ref="toolbarRootRef" class="app-editor-toolbar h-9 min-w-0 shrink-0 border-b bg-background/80 px-3 flex items-center gap-1 text-xs text-muted-foreground relative z-10 overflow-hidden" :style="toolbarStyle">
     <div ref="toolbarActionsRef" class="min-w-0 flex flex-1 items-center gap-0.5 overflow-hidden">
-      <Tooltip>
+      <Tooltip v-if="!isObjectSourceTab">
         <TooltipTrigger as-child>
           <Button
             :variant="activeTab.isExecuting ? 'destructive' : 'ghost'"
@@ -702,7 +708,7 @@ defineExpose({
         </TooltipTrigger>
         <TooltipContent>{{ t("toolbar.copyMongoShell") }}</TooltipContent>
       </Tooltip>
-      <Tooltip>
+      <Tooltip v-if="!isObjectSourceTab">
         <TooltipTrigger as-child>
           <Button variant="ghost" size="icon" class="h-6 w-6" :class="executeAllButtonClass" :disabled="activeTab.isExecuting || activeTab.isCancelling || activeTab.isExplaining || !hasSqlText" :aria-label="t('toolbar.executeAllSql')" @click="onExecuteAllClick">
             <FastForward class="h-3.5 w-3.5" />
@@ -710,7 +716,7 @@ defineExpose({
         </TooltipTrigger>
         <TooltipContent>{{ executeAllShortcutTooltip }}</TooltipContent>
       </Tooltip>
-      <Tooltip>
+      <Tooltip v-if="!isObjectSourceTab">
         <TooltipTrigger as-child>
           <Button
             variant="ghost"
@@ -734,7 +740,7 @@ defineExpose({
         </TooltipTrigger>
         <TooltipContent>{{ t("editor.previewChanges") }}</TooltipContent>
       </Tooltip>
-      <Tooltip v-if="supportsExplain">
+      <Tooltip v-if="supportsExplain && !isObjectSourceTab">
         <TooltipTrigger as-child>
           <Button
             :variant="activeTab.isExplaining ? 'destructive' : 'ghost'"
@@ -919,15 +925,14 @@ defineExpose({
         <TooltipTrigger as-child>
           <Button
             variant="ghost"
-            size="sm"
-            class="h-6 shrink-0 gap-1 px-2 text-xs text-blue-600 hover:bg-blue-500/10 hover:text-blue-700 dark:text-blue-300 dark:hover:text-blue-200"
+            size="icon"
+            class="h-6 w-6 text-blue-600 hover:bg-blue-500/10 hover:text-blue-700 dark:text-blue-300 dark:hover:text-blue-200"
             data-test="object-source-save-db"
             :aria-label="t('objects.writeToDatabase')"
             :disabled="!canSavePrimary"
             @click="emit('saveSql', props.activeTab.id)"
           >
             <Save class="h-3.5 w-3.5" />
-            {{ t("objects.writeToDatabase") }}
           </Button>
         </TooltipTrigger>
         <TooltipContent>{{ saveTooltip }}</TooltipContent>
@@ -1016,31 +1021,31 @@ defineExpose({
             <WrapText class="h-3.5 w-3.5" />
             {{ t("settings.wordWrap") }}
           </DropdownMenuCheckboxItem>
-          <DropdownMenuCheckboxItem v-if="supportsSqlSemanticDiagnosticsToggle" :model-value="sqlSemanticDiagnosticsEnabled" @select.prevent="toggleSqlSemanticDiagnostics">
+          <DropdownMenuCheckboxItem v-if="supportsSqlSemanticDiagnosticsToggle && !isObjectSourceTab" :model-value="sqlSemanticDiagnosticsEnabled" @select.prevent="toggleSqlSemanticDiagnostics">
             <SpellCheck2 class="h-3.5 w-3.5" />
             {{ t("settings.sqlSemanticDiagnosticsEnabled") }}
           </DropdownMenuCheckboxItem>
-          <DropdownMenuItem @select="emit('openSql')">
+          <DropdownMenuItem v-if="!isObjectSourceTab" @select="emit('openSql')">
             <FolderOpen class="h-3.5 w-3.5" />
             {{ t("toolbar.openSql") }}
           </DropdownMenuItem>
-          <DropdownMenuItem @select="emit('importResultArchive')">
+          <DropdownMenuItem v-if="!isObjectSourceTab" @select="emit('importResultArchive')">
             <Download class="h-3.5 w-3.5" />
             {{ t("tabs.importResultArchive") }}
           </DropdownMenuItem>
-          <DropdownMenuItem v-if="supportsExPaste" @select="emit('pasteSqlInCondition')">
+          <DropdownMenuItem v-if="supportsExPaste && !isObjectSourceTab" @select="emit('pasteSqlInCondition')">
             <ClipboardPaste class="h-3.5 w-3.5" />
             {{ t("toolbar.exPasteSqlInCondition") }}
           </DropdownMenuItem>
-          <DropdownMenuItem :disabled="!canMultiExecute" @select="emit('multiExecute')">
+          <DropdownMenuItem v-if="!isObjectSourceTab" :disabled="!canMultiExecute" @select="emit('multiExecute')">
             <CirclePlay class="h-3.5 w-3.5" />
             {{ t("toolbar.multiDbExecute") }}
           </DropdownMenuItem>
-          <DropdownMenuItem v-if="previewButtonVisible" :disabled="activeTab.isExecuting || activeTab.isCancelling" @select="emit('previewChanges')">
+          <DropdownMenuItem v-if="previewButtonVisible && !isObjectSourceTab" :disabled="activeTab.isExecuting || activeTab.isCancelling" @select="emit('previewChanges')">
             <Eye class="h-3.5 w-3.5" />
             {{ t("editor.previewChanges") }}
           </DropdownMenuItem>
-          <DropdownMenuCheckboxItem v-if="supportsInsertValueHintsToggle" :model-value="insertValueHintsEnabled" @select.prevent="toggleInsertValueHints">
+          <DropdownMenuCheckboxItem v-if="supportsInsertValueHintsToggle && !isObjectSourceTab" :model-value="insertValueHintsEnabled" @select.prevent="toggleInsertValueHints">
             <BetweenVerticalStart class="h-3.5 w-3.5" />
             {{ t("settings.showInsertValueHints") }}
           </DropdownMenuCheckboxItem>
@@ -1049,22 +1054,22 @@ defineExpose({
               <AlignLeft class="h-3.5 w-3.5" />
               {{ t("toolbar.formatSql") }}
             </DropdownMenuItem>
-            <DropdownMenuItem v-if="activeDatabaseValue" :disabled="!activeConnection" @select="emit('changeDatabase', '')">
+            <DropdownMenuItem v-if="activeDatabaseValue && !isObjectSourceTab" :disabled="!activeConnection" @select="emit('changeDatabase', '')">
               <X class="h-3.5 w-3.5" />
               {{ t("editor.clearDatabase") }}
             </DropdownMenuItem>
-            <DropdownMenuItem v-if="activeDatabaseValue && !activeTab.catalog" :disabled="isDefaultDatabaseReadOnly" @select="isActiveDatabaseDefault ? emit('clearDefaultDatabase') : emit('setDefaultDatabase')">
+            <DropdownMenuItem v-if="activeDatabaseValue && !activeTab.catalog && !isObjectSourceTab" :disabled="isDefaultDatabaseReadOnly" @select="isActiveDatabaseDefault ? emit('clearDefaultDatabase') : emit('setDefaultDatabase')">
               <Check v-if="isActiveDatabaseDefault" class="h-3 w-3" />
               {{ isActiveDatabaseDefault ? t("editor.defaultDatabase") : t("editor.setDefaultDatabase") }}
             </DropdownMenuItem>
           </template>
-          <DropdownMenuCheckboxItem v-if="toolbarTier >= 3 && supportsExplainAnalyze" :model-value="props.explainMode === 'autotrace'" @select.prevent="emit('update:explainMode', props.explainMode === 'autotrace' ? 'explain' : 'autotrace')">
+          <DropdownMenuCheckboxItem v-if="toolbarTier >= 3 && supportsExplainAnalyze && !isObjectSourceTab" :model-value="props.explainMode === 'autotrace'" @select.prevent="emit('update:explainMode', props.explainMode === 'autotrace' ? 'explain' : 'autotrace')">
             <span class="font-bold" style="font-size: 9px">A</span>
             {{ explainAnalyzeTooltip }}
           </DropdownMenuCheckboxItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      <div v-if="supportsTransaction" class="ml-1 flex items-center gap-0.5 border-l border-border/60 pl-1" role="group" :aria-label="transactionTooltip">
+      <div v-if="supportsTransaction && !isObjectSourceTab" class="ml-1 flex items-center gap-0.5 border-l border-border/60 pl-1" role="group" :aria-label="transactionTooltip">
         <!-- Transaction toggle -->
         <Tooltip>
           <TooltipTrigger as-child>
@@ -1115,7 +1120,39 @@ defineExpose({
         </Tooltip>
       </div>
     </div>
-    <div class="flex shrink-0 items-center gap-2">
+    <div v-if="isObjectSourceTab" data-object-source-context class="flex min-w-0 max-w-[min(34rem,55vw)] shrink items-center gap-1 overflow-hidden text-xs text-muted-foreground">
+      <button
+        v-if="activeConnection?.name?.trim()"
+        type="button"
+        data-object-source-header-connection
+        class="inline-flex max-w-[13rem] min-w-0 shrink items-center gap-1 rounded px-1 py-0.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+        :title="activeConnection.name"
+        :aria-label="activeConnection.name"
+        :disabled="!activeTab.connectionId"
+        @click="activeTab.connectionId && queryStore.openDatabaseBrowser(activeTab.connectionId)"
+      >
+        <Database class="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+        <span class="truncate">{{ activeConnection.name }}</span>
+      </button>
+      <span v-if="activeConnection?.name?.trim()" class="shrink-0 text-muted-foreground/40" aria-hidden="true">/</span>
+      <button
+        type="button"
+        data-object-source-header-database
+        class="inline-flex min-w-[2.5rem] max-w-[12rem] shrink items-center rounded px-1 py-0.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+        :title="[objectSourceSchema, objectSourceDatabaseLabel].filter(Boolean).join('@')"
+        :disabled="!activeTab.connectionId || !activeTab.database"
+        @click="activeTab.connectionId && activeTab.database && queryStore.openObjectBrowser(activeTab.connectionId, activeTab.database, objectSourceSchema || undefined, activeTab.catalog)"
+      >
+        <span class="truncate"
+          ><template v-if="objectSourceSchema">{{ objectSourceSchema }}@</template>{{ objectSourceDatabaseLabel }}</span
+        >
+      </button>
+      <ChevronRight class="h-3 w-3 shrink-0 text-muted-foreground/40" aria-hidden="true" />
+      <span class="inline-flex min-w-[6rem] items-center rounded-md bg-muted/60 px-2 py-0.5 font-medium text-foreground" :title="objectSourceName">
+        <span class="truncate">{{ objectSourceName }}</span>
+      </span>
+    </div>
+    <div v-else class="flex shrink-0 items-center gap-2">
       <div class="flex shrink-0 items-center gap-1" :class="{ 'connection-required-prompt': connectionRequiredVisible }">
         <LightTooltip text="" :disabled="connectionPickerOpen || !activeConnectionDetailRows.length" side="bottom" :side-offset="6" :delay="250" :close-delay="80" surface="popover">
           <ConnectionTreeSelect
