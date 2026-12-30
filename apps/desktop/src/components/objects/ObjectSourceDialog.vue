@@ -21,6 +21,7 @@ import { connectionIsEffectivelyReadOnly } from "@/lib/database/readOnlyWriteAcc
 import { isOracleFamilyTypeSource } from "@/lib/database/databaseObjectCapabilities";
 import { requestOracleTypeManagement } from "@/lib/table/oracleTypeManagementRequest";
 import { buildReplayableObjectSourceSql, objectSourceExportFileName, saveObjectSourceToLocalFile, type ObjectSourceSavePayload } from "@/lib/table/objectSourceExport";
+import { checkDirectSourceSaveDrift } from "@/lib/table/objectSourceSaveGuard";
 import { EDITOR_TOOLBAR_ACTIONS } from "@/components/layout/editorToolbarActions";
 import * as api from "@/lib/backend/api";
 import QueryEditor from "@/components/editor/QueryEditor.vue";
@@ -101,6 +102,7 @@ function openDependencyObject(context: ObjectDependencyTarget, target: SqlObject
 
 const content = ref("");
 const editableText = ref("");
+const rawSourceBaseline = ref("");
 const draft = ref("");
 const loading = ref(false);
 const saving = ref(false);
@@ -240,6 +242,7 @@ async function loadSource(nextEditing = props.initialEditing && canEdit.value, r
     content.value = "";
     editableText.value = "";
     draft.value = "";
+    rawSourceBaseline.value = "";
   }
   error.value = "";
   saveError.value = "";
@@ -276,6 +279,7 @@ async function loadSource(nextEditing = props.initialEditing && canEdit.value, r
       if (loaded.snapshot) createProfile.value = loaded.snapshot.metadata;
       content.value = loaded.raw.source;
       editableText.value = inspected.editableSource;
+      rawSourceBaseline.value = loaded.raw.source;
       if (!keepDraft) draft.value = nextEditing && canEdit.value ? inspected.editableSource : "";
       editing.value = keepDraft || (nextEditing && canEdit.value);
       loadedSourceKey = sourceKey;
@@ -305,6 +309,7 @@ async function loadSource(nextEditing = props.initialEditing && canEdit.value, r
     assertSourceIdentity(sourceIdentity);
     editableText.value = editable;
     content.value = formatted;
+    rawSourceBaseline.value = result.source;
     draft.value = nextEditing && canEdit.value ? resolveObjectSourceEditDraft(props.databaseType, resolvedType, formatted, editable) : "";
     editing.value = nextEditing && canEdit.value;
     revealFocusMember(editing.value ? draft.value : formatted);
@@ -409,6 +414,28 @@ async function saveSource() {
     return;
   }
   if (!draft.value.trim() || !props.databaseType) return;
+  const creatingNewTrigger = props.createTrigger && !triggerSnapshot.value?.exists;
+  if (rawSourceBaseline.value && !creatingNewTrigger) {
+    const drift = await checkDirectSourceSaveDrift({
+      connectionId: props.connectionId,
+      database: props.database,
+      catalog: props.catalog,
+      schema: triggerOwner.value || props.schema || props.database,
+      name: triggerName.value,
+      objectType: resolvedObjectType.value,
+      signature: props.signature,
+      baselineSource: rawSourceBaseline.value,
+    });
+    if (drift.state === "deleted") {
+      saveError.value = t("objects.sourceSaveBlockedDeleted");
+      return;
+    }
+    if (drift.state === "changed") {
+      if (window.confirm(t("objects.sourceSaveBlockedSyncPrompt"))) await loadSource(false);
+      else saveError.value = t("objects.sourceSaveBlockedMessage");
+      return;
+    }
+  }
   if (isOracleTrigger.value) {
     await runTriggerAction(props.createTrigger && !triggerSnapshot.value?.exists ? "create" : "replace");
     return;

@@ -209,6 +209,7 @@ import {
 import { buildSingleDdlExportFileContent } from "@/lib/export/ddlExport";
 import { exportOracleObjectDdl, supportsOracleObjectExport } from "@/lib/export/oracleObjectExport";
 import { buildReplayableObjectSourceSql, objectSourceExportFileName, saveObjectSourceToLocalFile, type ObjectSourceSavePayload } from "@/lib/table/objectSourceExport";
+import { checkDirectSourceSaveDrift } from "@/lib/table/objectSourceSaveGuard";
 import { EDITOR_TOOLBAR_ACTIONS } from "@/components/layout/editorToolbarActions";
 import ObjectSourceSaveMenu from "@/components/objects/ObjectSourceSaveMenu.vue";
 import { fetchTableDataForExport } from "@/lib/table/tableDataExport";
@@ -455,6 +456,7 @@ const objectDetailsError = ref("");
 let retryObjectDetails: (() => void) | undefined;
 const sourceLoading = ref(false);
 const sourceContent = ref("");
+const sourceRawBaseline = ref("");
 const sourceError = ref("");
 const sourceRow = ref<ObjectBrowserRow | null>(null);
 const sourceEditing = ref(false);
@@ -2807,6 +2809,7 @@ async function loadSourcePanel(row: ObjectBrowserRow, options?: { preserveEditin
   sidePanelMode.value = "source";
   sourceRow.value = row;
   sourceContent.value = "";
+  sourceRawBaseline.value = "";
   sourceError.value = "";
   if (keptDraft === undefined) sourceEditing.value = false;
   sourceCanEdit.value = true;
@@ -2843,6 +2846,7 @@ async function loadSourcePanel(row: ObjectBrowserRow, options?: { preserveEditin
       sourceCanEdit.value = loaded.snapshot?.exists === true;
       if (keptDraft === undefined || loaded.snapshot) sourceEditableText.value = inspected.editableSource;
       sourceContent.value = loaded.raw.source;
+      sourceRawBaseline.value = loaded.raw.source;
       if (keptDraft === undefined) sourceDraft.value = inspected.editableSource;
       sourceEditing.value = keptDraft !== undefined || (sourceCanEdit.value && (options?.preserveEditing ? preserveEditing : true));
       return;
@@ -2873,6 +2877,7 @@ async function loadSourcePanel(row: ObjectBrowserRow, options?: { preserveEditin
     sourceIdentity = renewSourceIdentity(identity);
     sourceEditableText.value = editable;
     sourceContent.value = row.type === "SEQUENCE" ? result.source : editable;
+    sourceRawBaseline.value = result.source;
     sourceDraft.value = editable;
     // Fresh open always enters edit when allowed; refresh preserves prior edit mode.
     const enterEditing = sourceCanEdit.value && row.type !== "SEQUENCE" && (options?.preserveEditing ? preserveEditing : !isOracleFamilyTypeSource(effectiveDatabaseType.value, row.type));
@@ -5897,6 +5902,28 @@ async function saveSource() {
     return;
   }
   if (!sourceRow.value || !sourceDraft.value.trim()) return;
+  const driftRow = sourceRow.value;
+  if (sourceRawBaseline.value) {
+    const drift = await checkDirectSourceSaveDrift({
+      connectionId: props.connection.id,
+      database: props.database,
+      catalog: props.catalog,
+      schema: driftRow.schema || selectedSchema.value || props.database,
+      name: driftRow.name,
+      objectType: driftRow.type as ObjectSourceKind,
+      signature: driftRow.signature ?? undefined,
+      baselineSource: sourceRawBaseline.value,
+    });
+    if (drift.state === "deleted") {
+      sourceSaveError.value = t("objects.sourceSaveBlockedDeleted");
+      return;
+    }
+    if (drift.state === "changed") {
+      if (window.confirm(t("objects.sourceSaveBlockedSyncPrompt"))) await loadSourcePanel(driftRow, { preserveEditing: false });
+      else sourceSaveError.value = t("objects.sourceSaveBlockedMessage");
+      return;
+    }
+  }
   if (sourceTriggerRequested.value) {
     if (!sourceTriggerSnapshot.value) {
       sourceSaveError.value = t("oracleTrigger.reloadBaseline");

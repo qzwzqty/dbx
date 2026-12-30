@@ -188,6 +188,20 @@ async function loadRemoteDdl(request: ObjectDdlRequest, cacheKey: string, force:
   return entry.promise;
 }
 
+/** Fresh DDL for drift checks: bypasses memory/persisted DDL caches. */
+export async function fetchFreshObjectDdl(request: ObjectDdlRequest): Promise<string> {
+  const remote = request.exactIdentity
+    ? request.separateIndexes
+      ? api.getTableDdl(request.connectionId, request.database, request.schema, request.tableName, request.objectType, request.catalog, false, true, true, request.explicitOwner)
+      : api.getTableDdl(request.connectionId, request.database, request.schema, request.tableName, request.objectType, request.catalog, false, true)
+    : request.separateIndexes
+      ? api.getTableDisplayDdl(request.connectionId, request.database, request.schema, request.tableName, request.objectType, request.catalog, true, request.explicitOwner)
+      : api.getTableDisplayDdl(request.connectionId, request.database, request.schema, request.tableName, request.objectType, request.catalog);
+  const controller = new AbortController();
+  const raw = await waitForMetadata(remote, metadataLoadBudgetMs(request.queryTimeoutSecs), controller.signal);
+  return sanitizeDdl(raw);
+}
+
 export async function loadObjectDdl(request: ObjectDdlRequest, options?: { force?: boolean }): Promise<ObjectDdlLoadResult> {
   const token = activeLoads.begin(objectDdlCacheKey(request));
   try {

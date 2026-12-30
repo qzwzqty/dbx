@@ -96,6 +96,7 @@ export interface SavedOpenTab {
   databaseSearchState?: QueryTab["databaseSearchState"];
   objectBrowser?: QueryTab["objectBrowser"];
   objectSource?: QueryTab["objectSource"];
+  objectSourceBaseline?: QueryTab["objectSourceBaseline"];
   typeManagementDraft?: QueryTab["typeManagementDraft"];
   objectDetails?: QueryTab["objectDetails"];
   sourceView?: boolean;
@@ -219,6 +220,18 @@ function restoreDdlViewer(viewer: QueryTab["ddlViewer"]): QueryTab["ddlViewer"] 
   };
 }
 
+function restoreObjectSourceBaseline(value: unknown): QueryTab["objectSourceBaseline"] {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.fingerprint !== "string" || !record.fingerprint) return undefined;
+  type Baseline = NonNullable<QueryTab["objectSourceBaseline"]>;
+  return {
+    fingerprint: record.fingerprint,
+    ...(typeof record.objectType === "string" ? { objectType: record.objectType as Baseline["objectType"] } : {}),
+    ...(typeof record.signature === "string" ? { signature: record.signature } : {}),
+  };
+}
+
 function truncateForPersistence(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   return value.length > MAX_PERSISTED_TAB_SQL_CHARS ? value.slice(0, MAX_PERSISTED_TAB_SQL_CHARS) : value;
@@ -299,6 +312,7 @@ export function serializeOpenTabs(tabs: QueryTab[]): SavedOpenTab[] {
       ...(tab.databaseSearchState ? { databaseSearchState: tab.databaseSearchState } : {}),
       objectBrowser: tab.objectBrowser,
       objectSource: tab.objectSource,
+      ...(tab.objectSourceBaseline ? { objectSourceBaseline: { ...tab.objectSourceBaseline } } : {}),
       ...(tab.typeManagementDraft ? { typeManagementDraft: JSON.parse(JSON.stringify(tab.typeManagementDraft)) } : {}),
       ...(tab.objectDetails ? { objectDetails: { ...tab.objectDetails } } : {}),
       ...(tab.sourceView ? { sourceView: true } : {}),
@@ -398,6 +412,7 @@ function restoreOpenTabsArray(parsed: unknown, rawActiveTabId: string | null, op
         // 让「恢复后的 tab 不会停在加载中」成为不变量，而不是依赖白名单的副作用。
         sourceLoad: undefined,
         ddlViewer: restoreDdlViewer(tab.ddlViewer),
+        objectSourceBaseline: restoreObjectSourceBaseline(tab.objectSourceBaseline),
         typeManagementDraft: mode === "query" ? restoreOracleTypeManagementDraft(tab.typeManagementDraft) : undefined,
         typeSourceEditing: false,
         executingResultRunId: undefined,

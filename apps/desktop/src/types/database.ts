@@ -3087,10 +3087,10 @@ export interface QueryTab {
     objectType: ObjectSourceKind;
     messages: { attribute: string; line: number; position: number; text: string }[];
   };
-  /** Raw database source loaded when the tab opened or last saved; drift checks compare against this. */
+  /** Fingerprint of the raw database source loaded when the tab opened or last saved; drift checks compare against this. */
   objectSourceBaseline?: {
-    source: string;
-    objectType: ObjectSourceKind;
+    fingerprint: string;
+    objectType?: ObjectSourceKind;
     signature?: string;
   };
   /** Latest detected database change for the source tab (banner state). */

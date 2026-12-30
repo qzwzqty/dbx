@@ -1,9 +1,9 @@
 import type { ObjectSourceKind } from "@/types/database";
 
 export interface ObjectSourceBaseline {
-  /** Raw object source as read from the database. */
-  source: string;
-  objectType: ObjectSourceKind;
+  /** Stable fingerprint of the normalized raw source read from the database. */
+  fingerprint: string;
+  objectType?: ObjectSourceKind;
   signature?: string;
 }
 
@@ -37,4 +37,19 @@ export function normalizeObjectSourceForComparison(source: string): string {
 
 export function objectSourceContentChanged(baseline: string, current: string): boolean {
   return normalizeObjectSourceForComparison(baseline) !== normalizeObjectSourceForComparison(current);
+}
+
+/** Stable, compact fingerprint of normalized source; persists in open-tab state. */
+export function objectSourceFingerprint(source: string): string {
+  const normalized = normalizeObjectSourceForComparison(source);
+  let hash = 0xcbf29ce484222325n;
+  for (let index = 0; index < normalized.length; index += 1) {
+    hash ^= BigInt(normalized.charCodeAt(index));
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+  }
+  return `${normalized.length}:${hash.toString(16).padStart(16, "0")}`;
+}
+
+export function objectSourceMatchesBaseline(baseline: Pick<ObjectSourceBaseline, "fingerprint">, current: string): boolean {
+  return baseline.fingerprint === objectSourceFingerprint(current);
 }

@@ -185,7 +185,7 @@ import { useQueryStore } from "@/stores/queryStore";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useProductionSafetyStore } from "@/stores/productionSafetyStore";
 import type { ContentAreaSurfaceEmits, ContentAreaSurfaceProps } from "@/components/layout/querySurfaces";
-import { TABLE_FONT_SIZE_MAX, TABLE_FONT_SIZE_MIN, useSettingsStore, type DataGridRowNumberMode, type DataGridSearchMode, type ResultRunDisplayMode } from "@/stores/settingsStore";
+import { isDatagripCacheScheme, TABLE_FONT_SIZE_MAX, TABLE_FONT_SIZE_MIN, useSettingsStore, type DataGridRowNumberMode, type DataGridSearchMode, type ResultRunDisplayMode } from "@/stores/settingsStore";
 import { applySqlKeywordCase, loadSqlKeywordSpans } from "@/lib/sql/sqlKeywordCase";
 import { useToast } from "@/composables/useToast";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
@@ -1478,7 +1478,7 @@ const objectSourceCompileErrors = computed(() => {
 });
 const objectSourceDrift = computed(() => {
   const tab = props.activeTab;
-  if (!tab.objectSource || tab.objectSource.draft || tab.ddlViewer) return null;
+  if (((!tab.objectSource || tab.objectSource.draft) && !tab.ddlViewer) || !tab.objectSourceBaseline) return null;
   return tab.objectSourceDrift ?? null;
 });
 const showObjectSourceDriftDiff = ref(false);
@@ -1486,8 +1486,66 @@ watch(
   () => props.activeTab.id,
   () => {
     showObjectSourceDriftDiff.value = false;
+    queryStore.revalidateTabDriftOnFocus(props.activeTab.id);
   },
 );
+function handleWindowFocusForDrift() {
+  queryStore.revalidateTabDriftOnFocus(props.activeTab.id);
+}
+onMounted(() => window.addEventListener("focus", handleWindowFocusForDrift));
+onUnmounted(() => window.removeEventListener("focus", handleWindowFocusForDrift));
+const activeConnectionIntrospectionLevel = ref<number | null>(null);
+let introspectionLevelLoadSerial = 0;
+const requiredSourceCacheLevel = computed(() => {
+  const tab = props.activeTab;
+  if (tab.ddlViewer) return 2;
+  const source = tab.objectSource;
+  if (!source || source.draft) return null;
+  return source.objectType === "VIEW" || source.objectType === "MATERIALIZED_VIEW" ? 2 : 3;
+});
+const sourceCacheLevelHint = computed(() => {
+  if (!isDatagripCacheScheme(settingsStore.desktopSettings)) return null;
+  const level = activeConnectionIntrospectionLevel.value;
+  const required = requiredSourceCacheLevel.value;
+  if (level === null || !required || level >= required || !props.activeTab.connectionId) return null;
+  return { level, required };
+});
+async function loadActiveIntrospectionLevel() {
+  const tab = props.activeTab;
+  const connectionId = tab.connectionId;
+  const needsLevel = isDatagripCacheScheme(settingsStore.desktopSettings) && !!connectionId && (!!tab.ddlViewer || (!!tab.objectSource && !tab.objectSource.draft));
+  const serial = ++introspectionLevelLoadSerial;
+  if (!needsLevel) {
+    activeConnectionIntrospectionLevel.value = null;
+    return;
+  }
+  try {
+    const settings = await api.loadConnectionIntrospectionSettings(connectionId);
+    if (serial === introspectionLevelLoadSerial) activeConnectionIntrospectionLevel.value = settings.introspectionLevel;
+  } catch {
+    if (serial === introspectionLevelLoadSerial) activeConnectionIntrospectionLevel.value = null;
+  }
+}
+watch(
+  [() => props.activeTab.id, () => props.activeTab.connectionId, () => settingsStore.desktopSettings.metadata_cache_scheme, () => props.activeTab.objectSource?.objectType, () => props.activeTab.objectSource?.draft, () => props.activeTab.ddlViewer?.tableName],
+  () => {
+    void loadActiveIntrospectionLevel();
+  },
+  { immediate: true },
+);
+async function raiseSourceCacheLevel() {
+  const hint = sourceCacheLevelHint.value;
+  const connectionId = props.activeTab.connectionId;
+  if (!hint || !connectionId) return;
+  try {
+    const current = await api.loadConnectionIntrospectionSettings(connectionId);
+    await api.saveConnectionIntrospectionSettings(connectionId, { ...current, introspectionLevel: hint.required as 1 | 2 | 3 });
+    activeConnectionIntrospectionLevel.value = hint.required;
+    toast(t("objects.sourceCacheLevelRaised", { level: hint.required }), 3000);
+  } catch (error) {
+    toast(t("objects.sourceCacheLevelRaiseFailed", { message: error instanceof Error ? error.message : String(error) }), 5000);
+  }
+}
 function revealCompileError(position: { line: number; column: number }) {
   queryStore.revealEditorPosition(props.activeTab.id, position);
 }
@@ -2630,6 +2688,13 @@ defineExpose({
                 <span class="min-w-0 flex-1 truncate font-medium">{{ objectSourceSaveLabel }}</span>
                 <span class="shrink-0 tabular-nums text-muted-foreground">{{ objectSourceSaveElapsedSeconds }}</span>
               </div>
+              <div v-if="sourceCacheLevelHint" class="flex shrink-0 items-center gap-2 border-b border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-800 dark:text-sky-300" data-source-cache-level-hint>
+                <CircleAlert class="size-3.5 shrink-0" />
+                <span class="min-w-0 flex-1 break-words">{{ t("objects.sourceCacheLevelHint", { level: sourceCacheLevelHint.level, required: sourceCacheLevelHint.required }) }}</span>
+                <Button size="sm" variant="outline" class="h-7 px-2 text-xs" @click="raiseSourceCacheLevel">
+                  {{ t("objects.sourceCacheLevelRaise", { level: sourceCacheLevelHint.required }) }}
+                </Button>
+              </div>
               <div v-if="objectSourceDrift" class="flex shrink-0 items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300" data-object-source-drift>
                 <CircleAlert class="size-3.5 shrink-0" />
                 <span class="min-w-0 flex-1 break-words">
@@ -2643,6 +2708,9 @@ defineExpose({
                 </Button>
                 <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="queryStore.clearObjectSourceDrift(activeTab.id)">
                   {{ t("objects.sourceDriftKeep") }}
+                </Button>
+                <Button v-if="objectSourceDrift.state === 'deleted'" size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="queryStore.closeTab(activeTab.id)">
+                  {{ t("common.close") }}
                 </Button>
               </div>
               <QueryLoadingState v-if="activeTab.sourceLoad && !activeTab.sourceLoad.error && !retainTriggerSourceEditor" class="relative z-0 flex-1" :elapsed-seconds="sourceLoadElapsedSeconds" />
@@ -4518,7 +4586,7 @@ defineExpose({
         <div class="grid min-h-0 grid-cols-2 gap-3 py-2 text-xs">
           <div class="flex min-w-0 flex-col gap-1">
             <div class="font-medium">{{ t("objects.sourceDriftDiffLocal") }}</div>
-            <pre class="max-h-[55vh] overflow-auto rounded border bg-muted/30 p-2 font-mono whitespace-pre">{{ activeTab.sql }}</pre>
+            <pre class="max-h-[55vh] overflow-auto rounded border bg-muted/30 p-2 font-mono whitespace-pre">{{ activeTab.ddlViewer?.originalSource ?? activeTab.sql }}</pre>
           </div>
           <div class="flex min-w-0 flex-col gap-1">
             <div class="font-medium">{{ t("objects.sourceDriftDiffDatabase") }}</div>

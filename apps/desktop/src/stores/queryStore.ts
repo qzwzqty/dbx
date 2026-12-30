@@ -111,7 +111,7 @@ import { formatMetadataColumnTypeLabel } from "@/lib/dataGrid/dataGridColumnType
 import { getCachedTableMetadata, loadTableColumns, loadTableIndexes, loadTableMetadata, loadTableMetadataForExport, tableMetadataToDataTabMeta, updateCachedTableMetadataType, type TableMetadataRequest } from "@/lib/metadata/tableMetadataCache";
 import { resolveCapturedLegacyLargeValueCells, type CapturedLegacyLargeValueExport } from "@/lib/dataGrid/legacyLargeValueExport";
 import { loadVirtualRowIdentifier } from "@/lib/table/virtualRowIdentifier";
-import { loadObjectDdl } from "@/lib/metadata/objectDdlCache";
+import { fetchFreshObjectDdl, loadObjectDdl } from "@/lib/metadata/objectDdlCache";
 import { MetadataTaskLimiter } from "@/lib/metadata/metadataTaskLimiter";
 import { formatDdlForDisplay } from "@/lib/sql/ddlDisplay";
 import { findOraclePackageMember } from "@/lib/sql/oraclePackageMembers";
@@ -191,7 +191,7 @@ import { resolveSavedSqlExecutionTarget, savedSqlExecutionTargetFromFile, savedS
 import { safeLocalStorageGet, safeLocalStorageRemove } from "@/lib/backend/safeStorage";
 import { sqlTextFingerprint } from "@/lib/sql/sqlTextFingerprint";
 import { loadEditableObjectSourceForEditor, oracleTriggerErrorEditorOffset } from "@/lib/table/objectSourceLoad";
-import { objectSourceContentChanged } from "@/lib/table/objectSourceDrift";
+import { objectSourceFingerprint, objectSourceMatchesBaseline } from "@/lib/table/objectSourceDrift";
 import { cacheOpenedObjectSource } from "@/lib/introspection/writeOnOpen";
 import { assertSourceIdentity, captureSourceIdentity, renewSourceIdentity, type SourceIdentitySnapshot } from "@/lib/table/objectSourceIdentity";
 import { buildEditableObjectSource, prepareRoutineSourceRun, supportsRoutineSourceReplaceOnRun } from "@/lib/table/objectSourceEditor";
@@ -3661,6 +3661,7 @@ export const useQueryStore = defineStore("query", () => {
    * 取源请求（Oracle 的 GET_DDL 正是慢的那一步）。
    */
   const sourceRevalidateInFlight = new Set<string>();
+  const lastFocusDriftCheckAt = new Map<string, number>();
 
   function sourceDetails(context: Pick<QueryTab, "connectionId" | "database" | "schema" | "catalog">, source: ObjectSourceRequestIdentity, section: NonNullable<QueryTab["objectDetails"]>["section"] = "source"): NonNullable<QueryTab["objectDetails"]> {
     return { connectionId: context.connectionId, database: context.database, schema: context.schema || context.database, catalog: context.catalog, name: source.name, objectType: source.objectType, section };
@@ -3809,8 +3810,8 @@ export const useQueryStore = defineStore("query", () => {
     return isDatagripCacheScheme(desktopSettings) && desktopSettings.warn_outdated_ddl !== false;
   }
 
-  function setObjectSourceBaseline(tab: QueryTab, source: string, objectType: ObjectSourceKind, signature?: string) {
-    tab.objectSourceBaseline = { source, objectType, ...(signature ? { signature } : {}) };
+  function setObjectSourceBaseline(tab: QueryTab, source: string, objectType?: ObjectSourceKind, signature?: string) {
+    tab.objectSourceBaseline = { fingerprint: objectSourceFingerprint(source), ...(objectType ? { objectType } : {}), ...(signature ? { signature } : {}) };
     tab.objectSourceDrift = undefined;
     tab.objectSourceSaveBlock = undefined;
   }
@@ -3835,12 +3836,54 @@ export const useQueryStore = defineStore("query", () => {
    */
   async function checkObjectSourceDrift(tab: QueryTab): Promise<"current" | "changed" | "deleted" | "unavailable"> {
     const source = tab.objectSource;
+    const ddlViewer = tab.ddlViewer;
     const baseline = tab.objectSourceBaseline;
-    if (!source || source.draft || !baseline || !tab.connectionId || !objectSourceDriftCheckEnabled()) return "current";
-    const schema = source.schema || tab.schema || tab.database;
+    if (((!source || source.draft) && !ddlViewer) || !baseline || !tab.connectionId || !objectSourceDriftCheckEnabled()) return "current";
     try {
       const connectionStore = useConnectionStore();
       await connectionStore.ensureConnected(tab.connectionId);
+      if (ddlViewer) {
+        const schema = ddlViewer.schema || tab.database;
+        const databaseType = effectiveDatabaseTypeForConnection(connectionStore.getConfig(tab.connectionId));
+        const separateIndexes = (databaseType === "oracle" || databaseType === "oceanbase-oracle") && (ddlViewer.preferences?.separateDdlIndexes ?? settingsStore.editorSettings.separateDdlIndexes);
+        let freshDdl: string;
+        try {
+          freshDdl = await fetchFreshObjectDdl({
+            connectionId: tab.connectionId,
+            queryTimeoutSecs: connectionStore.getConfig(tab.connectionId)?.query_timeout_secs,
+            database: tab.database,
+            schema,
+            explicitOwner: ddlViewer.explicitOwner,
+            tableName: ddlViewer.tableName,
+            objectType: ddlViewer.objectType,
+            catalog: tab.catalog,
+            separateIndexes,
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (/not found|does not exist|doesn't exist|no such|ora-04043|ora-00942|unknown object|不存在|未找到/i.test(message)) {
+            if (tabs.value.includes(tab) && tab.ddlViewer === ddlViewer) {
+              tab.objectSourceDrift = { state: "deleted", checkedAt: Date.now() };
+              return "deleted";
+            }
+          }
+          return "unavailable";
+        }
+        if (!tabs.value.includes(tab) || tab.ddlViewer !== ddlViewer) return "current";
+        if (objectSourceMatchesBaseline(baseline, freshDdl)) {
+          tab.objectSourceDrift = undefined;
+          return "current";
+        }
+        tab.objectSourceDrift = {
+          state: "changed",
+          latestSource: freshDdl,
+          ...(ddlViewer.objectType ? { latestObjectType: ddlViewer.objectType } : {}),
+          checkedAt: Date.now(),
+        };
+        return "changed";
+      }
+      if (!source || source.draft) return "current";
+      const schema = source.schema || tab.schema || tab.database;
       const fresh = await api.fetchFreshObjectSource({
         connectionId: tab.connectionId,
         database: tab.database,
@@ -3855,7 +3898,7 @@ export const useQueryStore = defineStore("query", () => {
         tab.objectSourceDrift = { state: "deleted", checkedAt: Date.now() };
         return "deleted";
       }
-      if (!objectSourceContentChanged(baseline.source, fresh.source)) {
+      if (objectSourceMatchesBaseline(baseline, fresh.source)) {
         tab.objectSourceDrift = undefined;
         return "current";
       }
@@ -3890,6 +3933,11 @@ export const useQueryStore = defineStore("query", () => {
     const tab = tabs.value.find((candidate) => candidate.id === id);
     if (!tab) return;
     tab.objectSourceSaveBlock = undefined;
+    if (tab.ddlViewer) {
+      tab.ddlLoad = { startedAt: Date.now() };
+      void loadDdlViewerTab(id, true);
+      return;
+    }
     refreshObjectSourceTab(id);
   }
 
@@ -3996,7 +4044,7 @@ export const useQueryStore = defineStore("query", () => {
       if (current.connectionId !== connectionId || current.database !== database || (current.objectSource.schema || current.schema || current.database) !== schema) return;
       if (raw.editable === false || (OBJECT_SOURCE_READ_ONLY_TYPES.includes(resolvedType) && !(databaseType === "oceanbase-oracle" && resolvedType === "SEQUENCE") && !isOracleFamilyTypeSource(databaseType, resolvedType) && !(resolvedType === "TRIGGER" && isTriggerSourceSaveSupported(databaseType))))
         return;
-      const changed = current.objectSourceBaseline ? objectSourceContentChanged(current.objectSourceBaseline.source, raw.source) : false;
+      const changed = current.objectSourceBaseline ? !objectSourceMatchesBaseline(current.objectSourceBaseline, raw.source) : false;
       if (isTabDirty(current)) {
         if (changed) {
           current.objectSourceDrift = {
@@ -4020,6 +4068,22 @@ export const useQueryStore = defineStore("query", () => {
     } finally {
       sourceRevalidateInFlight.delete(id);
     }
+  }
+
+  /** Throttled drift revalidation for a tab becoming active or the window regaining focus. */
+  function revalidateTabDriftOnFocus(id: string, minIntervalMs = 30_000): void {
+    const tab = tabs.value.find((candidate) => candidate.id === id);
+    if (!tab || !tab.connectionId || !tab.objectSourceBaseline || !objectSourceDriftCheckEnabled()) return;
+    if ((!tab.objectSource || tab.objectSource.draft) && !tab.ddlViewer) return;
+    const now = Date.now();
+    const last = lastFocusDriftCheckAt.get(id) ?? 0;
+    if (now - last < minIntervalMs) return;
+    lastFocusDriftCheckAt.set(id, now);
+    if (tab.ddlViewer) {
+      void checkObjectSourceDrift(tab);
+      return;
+    }
+    if (!tab.sourceLoad) void revalidateObjectSourceTab(id);
   }
 
   function retryObjectSourceTab(id: string) {
@@ -4363,6 +4427,7 @@ export const useQueryStore = defineStore("query", () => {
         ddlViewer.separateIndexes = separateIndexes;
         updateSql(id, displayed);
         markTabClean(current);
+        setObjectSourceBaseline(current, ddl, ddlViewer.objectType);
         current.ddlLoad = undefined;
         return;
       } catch (e: any) {
@@ -13130,6 +13195,7 @@ export const useQueryStore = defineStore("query", () => {
     dismissObjectSourceSaveBlock,
     clearObjectSourceDrift,
     refreshObjectSourceBaselineAfterSave,
+    revalidateTabDriftOnFocus,
     revealEditorPosition,
     retryObjectSourceTab,
     refreshObjectSourceTab,
