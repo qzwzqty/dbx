@@ -8738,6 +8738,158 @@ pub async fn list_objects_core_with_options(
     result
 }
 
+pub(crate) struct IntrospectionObjectListing {
+    pub objects: Vec<db::ObjectInfo>,
+    pub checkpoint: Option<String>,
+}
+
+/// Fast, introspection-only object listing. Oracle and SQL Server can filter
+/// changed objects in the database with the schema's last successful
+/// introspection timestamp instead of returning every object on each run; the
+/// regular browser listing (with comments, parent links and UI ordering) stays
+/// untouched. Other dialects return `None` and keep using `list_objects_core`.
+pub(crate) async fn list_introspection_objects(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: &str,
+    since: Option<&str>,
+) -> Result<Option<IntrospectionObjectListing>, String> {
+    let config = connection_config(state, connection_id).await;
+    match config.as_ref().map(|config| config.db_type) {
+        Some(DatabaseType::Oracle) => {
+            list_oracle_introspection_objects(state, connection_id, database, schema, since).await
+        }
+        Some(DatabaseType::SqlServer) => {
+            list_sqlserver_introspection_objects(state, connection_id, database, schema, since).await
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn list_oracle_introspection_objects(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: &str,
+    since: Option<&str>,
+) -> Result<Option<IntrospectionObjectListing>, String> {
+    let config = connection_config(state, connection_id).await;
+    let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
+    let pool_handle = state.pool_handle(&pool_key).await;
+    let Some(agent_client) = extract_pool!(pool_handle.as_ref(), Agent) else {
+        return Ok(None);
+    };
+    let timeout_duration = agent_metadata_timeout(config.as_ref()).map(|timeout| timeout.max(Duration::from_secs(180)));
+    let mut client = agent_client.lock().await;
+    let database_arg = (!database.trim().is_empty()).then_some(database);
+    let schema_arg = (!schema.trim().is_empty()).then_some(schema);
+    let now_result = client
+        .execute_query_with_timeout::<db::QueryResult>(
+            agent_execute_query_params(
+                "SELECT TO_CHAR(SYSDATE, 'YYYY-MM-DD HH24:MI:SS') FROM DUAL",
+                database_arg,
+                schema_arg,
+                QueryExecutionOptions { skip_server_output: true, max_rows: Some(1), ..Default::default() },
+            ),
+            timeout_duration,
+        )
+        .await
+        .ok();
+    let checkpoint = now_result
+        .and_then(|result| {
+            result.rows.first().and_then(|row| row.first().and_then(|value| value.as_str()).map(str::to_string))
+        })
+        .filter(|value| !value.trim().is_empty());
+    let since_clause = since
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!(" AND o.last_ddl_time >= TO_DATE({}, 'YYYY-MM-DD HH24:MI:SS')", sql_string(value)))
+        .unwrap_or_default();
+    let sql = format!(
+        "SELECT o.object_name, o.object_type, o.status, \
+         TO_CHAR(o.created, 'YYYY-MM-DD HH24:MI:SS') AS created_at, \
+         TO_CHAR(o.last_ddl_time, 'YYYY-MM-DD HH24:MI:SS') AS updated_at \
+         FROM all_objects o \
+         WHERE o.owner = {} \
+           AND o.subobject_name IS NULL \
+           AND o.object_type IN ('TABLE','VIEW','MATERIALIZED VIEW','PROCEDURE','FUNCTION','TRIGGER','SEQUENCE','PACKAGE','PACKAGE BODY','INDEX','TYPE','TYPE BODY','SYNONYM'){}",
+        oracle_owner_filter(schema),
+        since_clause
+    );
+    let result = client
+        .execute_query_with_timeout::<db::QueryResult>(
+            agent_execute_query_params(
+                &sql,
+                database_arg,
+                schema_arg,
+                QueryExecutionOptions { skip_server_output: true, max_rows: Some(2_000_000), ..Default::default() },
+            ),
+            timeout_duration,
+        )
+        .await?;
+    let mut objects: Vec<db::ObjectInfo> = result
+        .rows
+        .into_iter()
+        .filter_map(|row| {
+            let name = row.first()?.as_str()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let raw_type = row.get(1).and_then(|value| value.as_str()).unwrap_or("").trim();
+            let object_type = match raw_type.to_ascii_uppercase().as_str() {
+                "PACKAGE BODY" => "PACKAGE_BODY",
+                "TYPE BODY" => "TYPE_BODY",
+                "MATERIALIZED VIEW" => "MATERIALIZED_VIEW",
+                other => other,
+            }
+            .to_string();
+            let status = row.get(2).and_then(|value| value.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+            let valid = match status.as_str() {
+                "VALID" => Some(true),
+                "INVALID" => Some(false),
+                _ => None,
+            };
+            Some(db::ObjectInfo {
+                name,
+                object_type,
+                schema: Some(schema.to_string()),
+                valid,
+                signature: None,
+                custom_type_kind: None,
+                has_members: None,
+                comment: None,
+                created_at: row.get(3).and_then(|value| value.as_str()).map(str::to_string),
+                updated_at: row.get(4).and_then(|value| value.as_str()).map(str::to_string),
+                parent_schema: None,
+                parent_name: None,
+                trigger: None,
+                xugu_type_members_expandable: None,
+            })
+        })
+        .collect();
+    objects.sort_by(|left, right| left.object_type.cmp(&right.object_type).then_with(|| left.name.cmp(&right.name)));
+    Ok(Some(IntrospectionObjectListing { objects, checkpoint }))
+}
+
+async fn list_sqlserver_introspection_objects(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: &str,
+    since: Option<&str>,
+) -> Result<Option<IntrospectionObjectListing>, String> {
+    let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
+    let pool_handle = state.pool_handle(&pool_key).await;
+    let Some(client) = extract_pool!(pool_handle.as_ref(), SqlServer) else {
+        return Ok(None);
+    };
+    let mut client = lock_sqlserver_metadata_client(&client).await?;
+    let checkpoint = db::sqlserver::server_time(&mut client).await.ok();
+    let objects = db::sqlserver::list_objects_since(&mut client, schema, since).await?;
+    Ok(Some(IntrospectionObjectListing { objects, checkpoint }))
+}
+
 pub async fn list_object_statistics_core(
     state: &AppState,
     connection_id: &str,

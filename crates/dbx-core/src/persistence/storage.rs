@@ -1242,6 +1242,7 @@ impl ConnectionIntrospectionSettings {
 
 const CONNECTION_INTROSPECTION_SETTINGS_KEY: &str = "connection_introspection_settings_v1";
 const INTROSPECTION_OBJECT_TIMESTAMPS_KEY: &str = "introspection_object_timestamps_v1";
+const INTROSPECTION_SCHEMA_CHECKPOINTS_KEY: &str = "introspection_schema_checkpoints_v1";
 
 pub const METADATA_CACHE_MEMORY_MIN_MB: usize = 16;
 pub const METADATA_CACHE_MEMORY_RECOMMENDED_MAX_MB: usize = 256;
@@ -6438,6 +6439,35 @@ impl Storage {
             return self.delete_app_state_value(&key).await;
         }
         let value = serde_json::to_value(timestamps).map_err(|e| e.to_string())?;
+        self.save_app_state_value(&key, &value).await
+    }
+
+    fn introspection_schema_checkpoints_key(connection_id: &str) -> String {
+        format!("{INTROSPECTION_SCHEMA_CHECKPOINTS_KEY}:{connection_id}")
+    }
+
+    pub async fn load_introspection_schema_checkpoints(
+        &self,
+        connection_id: &str,
+    ) -> Result<HashMap<String, String>, String> {
+        let key = Self::introspection_schema_checkpoints_key(connection_id);
+        Ok(self
+            .load_app_state_value(&key)
+            .await?
+            .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value).ok())
+            .unwrap_or_default())
+    }
+
+    pub async fn save_introspection_schema_checkpoints(
+        &self,
+        connection_id: &str,
+        checkpoints: &HashMap<String, String>,
+    ) -> Result<(), String> {
+        let key = Self::introspection_schema_checkpoints_key(connection_id);
+        if checkpoints.is_empty() {
+            return self.delete_app_state_value(&key).await;
+        }
+        let value = serde_json::to_value(checkpoints).map_err(|e| e.to_string())?;
         self.save_app_state_value(&key, &value).await
     }
 

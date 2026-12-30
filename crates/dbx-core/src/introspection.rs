@@ -1120,24 +1120,12 @@ async fn resolved_schemas(
     vec![String::new()]
 }
 
-async fn list_scope_objects(
-    state: &AppState,
-    config: &ConnectionConfig,
+fn planned_objects_from_infos(
     database: &str,
     schema_name: &str,
+    objects: Vec<ObjectInfo>,
     seen_keys: &mut HashSet<String>,
-    warnings: &mut Vec<String>,
 ) -> Vec<PlannedObject> {
-    let objects =
-        match schema::list_objects_core(state, &config.id, database, schema_name, None, None, None, None, None).await {
-            Ok(objects) => objects,
-            Err(error) => {
-                let scope =
-                    if schema_name.is_empty() { database.to_string() } else { format!("{database}.{schema_name}") };
-                push_warning(warnings, format!("object enumeration failed for {scope}: {error}"));
-                return Vec::new();
-            }
-        };
     let mut planned = Vec::new();
     for info in objects {
         let object_type = normalized_object_type(&info.object_type);
@@ -1159,6 +1147,22 @@ async fn list_scope_objects(
         });
     }
     planned
+}
+
+async fn list_scope_objects(
+    state: &AppState,
+    config: &ConnectionConfig,
+    database: &str,
+    schema_name: &str,
+    seen_keys: &mut HashSet<String>,
+) -> Result<Vec<PlannedObject>, String> {
+    let objects =
+        schema::list_objects_core(state, &config.id, database, schema_name, None, None, None, None, None).await?;
+    Ok(planned_objects_from_infos(database, schema_name, objects, seen_keys))
+}
+
+fn scope_checkpoint_key(database: &str, schema_name: &str, level: u8) -> String {
+    format!("{database}\u{1f}{schema_name}\u{1f}{level}")
 }
 
 pub async fn load_connection_introspection_settings(
@@ -1254,13 +1258,21 @@ pub async fn run_introspection(
         if let Err(error) = state.storage.save_introspection_object_timestamps(&config.id, &HashMap::new()).await {
             push_warning(&mut warnings, format!("timestamp state clear failed: {error}"));
         }
+        if let Err(error) = state.storage.save_introspection_schema_checkpoints(&config.id, &HashMap::new()).await {
+            push_warning(&mut warnings, format!("schema checkpoint clear failed: {error}"));
+        }
     }
     let previous_timestamps = if force_full {
         HashMap::new()
     } else {
         state.storage.load_introspection_object_timestamps(&config.id).await.unwrap_or_default()
     };
-    let incremental = !force_full && !previous_timestamps.is_empty();
+    let mut schema_checkpoints = if force_full {
+        HashMap::new()
+    } else {
+        state.storage.load_introspection_schema_checkpoints(&config.id).await.unwrap_or_default()
+    };
+    let incremental = !force_full && (!previous_timestamps.is_empty() || !schema_checkpoints.is_empty());
     let mode = if incremental { "incremental" } else { "full" };
     let mut next_timestamps = previous_timestamps.clone();
 
@@ -1312,6 +1324,7 @@ pub async fn run_introspection(
     let mut failed = 0usize;
     let mut removed = 0usize;
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut incremental_scopes: HashSet<(String, String)> = HashSet::new();
     let mut completed = 0usize;
     let mut total = 0usize;
 
@@ -1333,16 +1346,74 @@ pub async fn run_introspection(
             Some(schema_name.clone()),
             completed,
             0,
-            Some(scope_display),
+            Some(scope_display.clone()),
             cancelled,
         );
-        let planned = list_scope_objects(state, &config, &database, &schema_name, &mut seen_keys, &mut warnings).await;
+        let failed_before = failed;
+        let checkpoint_key = scope_checkpoint_key(&database, &schema_name, level);
+        let scope_since = if force_full { None } else { schema_checkpoints.get(&checkpoint_key).cloned() };
+        let mut scope_checkpoint: Option<String> = None;
+        let mut scope_incremental = false;
+        let planned = match schema::list_introspection_objects(
+            state,
+            &config.id,
+            &database,
+            &schema_name,
+            scope_since.as_deref(),
+        )
+        .await
+        {
+            Ok(Some(listing)) => {
+                scope_incremental = scope_since.is_some();
+                scope_checkpoint = listing.checkpoint;
+                planned_objects_from_infos(&database, &schema_name, listing.objects, &mut seen_keys)
+            }
+            Ok(None) => match list_scope_objects(state, &config, &database, &schema_name, &mut seen_keys).await {
+                Ok(planned) => planned,
+                Err(error) => {
+                    let scope =
+                        if schema_name.is_empty() { database.clone() } else { format!("{database}.{schema_name}") };
+                    push_warning(&mut warnings, format!("object enumeration failed for {scope}: {error}"));
+                    Vec::new()
+                }
+            },
+            Err(error) => {
+                push_warning(
+                    &mut warnings,
+                    format!(
+                        "fast object enumeration failed for {scope_display}: {error}; falling back to full listing"
+                    ),
+                );
+                match list_scope_objects(state, &config, &database, &schema_name, &mut seen_keys).await {
+                    Ok(planned) => planned,
+                    Err(fallback_error) => {
+                        let scope =
+                            if schema_name.is_empty() { database.clone() } else { format!("{database}.{schema_name}") };
+                        push_warning(&mut warnings, format!("object enumeration failed for {scope}: {fallback_error}"));
+                        Vec::new()
+                    }
+                }
+            }
+        };
         if cancel.load(Ordering::SeqCst) {
             cancelled = true;
             break;
         }
+        if scope_incremental {
+            incremental_scopes.insert((database.clone(), schema_name.clone()));
+        }
         total += planned.len();
         if planned.is_empty() {
+            if let Some(checkpoint) = scope_checkpoint.take() {
+                if failed == failed_before {
+                    schema_checkpoints.insert(checkpoint_key, checkpoint);
+                    if let Err(error) =
+                        state.storage.save_introspection_schema_checkpoints(&config.id, &schema_checkpoints).await
+                    {
+                        push_warning(&mut warnings, format!("schema checkpoint save failed: {error}"));
+                    }
+                }
+            }
             continue;
         }
 
@@ -1678,14 +1749,28 @@ pub async fn run_introspection(
         if cancelled {
             break;
         }
+        if let Some(checkpoint) = scope_checkpoint.take() {
+            if failed == failed_before {
+                schema_checkpoints.insert(checkpoint_key, checkpoint);
+                if let Err(error) =
+                    state.storage.save_introspection_schema_checkpoints(&config.id, &schema_checkpoints).await
+                {
+                    push_warning(&mut warnings, format!("schema checkpoint save failed: {error}"));
+                }
+            }
+        }
     }
 
     if !cancelled {
         let mut pruned = Vec::new();
         for (key, entry) in &previous_objects {
-            if !seen_keys.contains(key) {
-                pruned.push((key.clone(), entry.clone()));
+            if seen_keys.contains(key) {
+                continue;
             }
+            if incremental_scopes.contains(&(entry.database.clone(), entry.schema.clone())) {
+                continue;
+            }
+            pruned.push((key.clone(), entry.clone()));
         }
         for (key, entry) in pruned {
             if remove_managed_file(&connection_dir, &entry) {
@@ -1693,7 +1778,12 @@ pub async fn run_introspection(
             }
             manifest.objects.remove(&key);
         }
-        next_timestamps.retain(|key, _| seen_keys.contains(key));
+        next_timestamps.retain(|key, _| {
+            seen_keys.contains(key)
+                || previous_objects
+                    .get(key)
+                    .is_some_and(|entry| incremental_scopes.contains(&(entry.database.clone(), entry.schema.clone())))
+        });
     }
     if next_timestamps != previous_timestamps {
         if let Err(error) = state.storage.save_introspection_object_timestamps(&config.id, &next_timestamps).await {

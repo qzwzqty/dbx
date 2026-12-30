@@ -3472,7 +3472,18 @@ fn sqlserver_hidden_schema_names() -> &'static [&'static str] {
 }
 
 pub async fn list_objects(client: &mut SqlServerClient, schema: &str) -> Result<Vec<crate::types::ObjectInfo>, String> {
-    let sql = sqlserver_list_objects_sql(schema);
+    list_objects_since(client, schema, None).await
+}
+
+/// Introspection variant: when `since` is set, only objects whose `modify_date`
+/// is at or after the schema's last successful introspection checkpoint are
+/// returned. Callers must keep previously cached objects in that case.
+pub async fn list_objects_since(
+    client: &mut SqlServerClient,
+    schema: &str,
+    since: Option<&str>,
+) -> Result<Vec<crate::types::ObjectInfo>, String> {
+    let sql = sqlserver_list_objects_sql(schema, since);
     let stream = client.query(&*sql, &[]).await.map_err(|e| e.to_string())?;
     let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
     Ok(rows
@@ -3496,9 +3507,24 @@ pub async fn list_objects(client: &mut SqlServerClient, schema: &str) -> Result<
         .collect())
 }
 
-fn sqlserver_list_objects_sql(schema: &str) -> String {
+pub async fn server_time(client: &mut SqlServerClient) -> Result<String, String> {
+    let stream = client.query("SELECT CONVERT(varchar(19), GETDATE(), 120)", &[]).await.map_err(|e| e.to_string())?;
+    let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
+    rows.first()
+        .and_then(|row| row.get::<&str, _>(0))
+        .map(|value| value.to_string())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "SQL Server returned no server time".to_string())
+}
+
+fn sqlserver_list_objects_sql(schema: &str, since: Option<&str>) -> String {
     let s = schema.replace('\'', "''");
     let object_visibility = sqlserver_visible_object_predicate();
+    let since_clause = since
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!(" AND o.modify_date >= CAST('{}' AS datetime2)", value.replace('\'', "''")))
+        .unwrap_or_default();
     format!(
         "SELECT o.name, \
          CASE o.type \
@@ -3520,7 +3546,7 @@ fn sqlserver_list_objects_sql(schema: &str) -> String {
          OUTER APPLY (SELECT CAST(ep.value AS NVARCHAR(MAX)) AS value FROM sys.extended_properties ep WHERE ep.class = 1 AND ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = N'MS_Description') ep \
          WHERE s.name = '{s}' \
            AND o.type IN ('U','V','P','FN','IF','TF','FS','FT') \
-           AND {object_visibility} \
+           AND {object_visibility}{since_clause} \
          ORDER BY CASE o.type \
            WHEN 'U' THEN 0 \
            WHEN 'V' THEN 1 \
@@ -7227,10 +7253,13 @@ mod tests {
 
     #[test]
     fn sqlserver_list_objects_sql_includes_timestamps() {
-        let sql = sqlserver_list_objects_sql("dbo");
+        let sql = sqlserver_list_objects_sql("dbo", None);
 
         assert!(sql.contains("create_date"));
         assert!(sql.contains("modify_date"));
+        assert!(!sql.contains("modify_date >="));
+        assert!(sqlserver_list_objects_sql("dbo", Some("2026-12-30 10:00:00"))
+            .contains("modify_date >= CAST('2026-12-30 10:00:00' AS datetime2)"));
     }
 
     #[test]
@@ -7239,7 +7268,7 @@ mod tests {
 
         assert_eq!(predicate, "(o.is_ms_shipped = 0 OR s.name = 'cdc')");
         assert!(sqlserver_list_tables_sql("cdc", None, Some(200), None).contains(predicate));
-        assert!(sqlserver_list_objects_sql("cdc").contains(predicate));
+        assert!(sqlserver_list_objects_sql("cdc", None).contains(predicate));
     }
 
     #[test]
