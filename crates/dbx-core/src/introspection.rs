@@ -493,13 +493,37 @@ struct PlannedObject {
     fetch: Option<FetchKind>,
 }
 
-/// Resolves the configured introspection root, or the default `<data_dir>/introspection`.
-pub fn resolve_introspection_root(configured: Option<&str>, data_dir: &Path) -> PathBuf {
+/// Base directory for the default cache root: `<home>/.dbx` (the user-facing
+/// DBX data directory), falling back to the platform app data dir.
+pub fn default_introspection_base(data_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let path = PathBuf::from(profile);
+        if !path.as_os_str().is_empty() {
+            return path.join(".dbx");
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home);
+        if !path.as_os_str().is_empty() {
+            return path.join(".dbx");
+        }
+    }
+    data_dir.to_path_buf()
+}
+
+fn resolve_introspection_root_with_base(configured: Option<&str>, default_base: &Path) -> PathBuf {
     configured
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| data_dir.join(DEFAULT_ROOT_DIR_NAME))
+        .unwrap_or_else(|| default_base.join(DEFAULT_ROOT_DIR_NAME))
+}
+
+/// Resolves the configured introspection root, or `<home>/.dbx/introspection`.
+pub fn resolve_introspection_root(configured: Option<&str>, data_dir: &Path) -> PathBuf {
+    resolve_introspection_root_with_base(configured, &default_introspection_base(data_dir))
 }
 
 /// Default root shown in the settings page.
@@ -1795,10 +1819,14 @@ mod tests {
 
     #[test]
     fn resolve_root_uses_default_under_data_dir() {
-        let root = resolve_introspection_root(None, Path::new("/data/dbx"));
+        let root = resolve_introspection_root_with_base(None, Path::new("/data/dbx"));
         assert_eq!(root, Path::new("/data/dbx/introspection"));
-        let custom = resolve_introspection_root(Some("  /tmp/repos  "), Path::new("/data/dbx"));
+        let custom = resolve_introspection_root_with_base(Some("  /tmp/repos  "), Path::new("/data/dbx"));
         assert_eq!(custom, Path::new("/tmp/repos"));
+        let default_base = default_introspection_base(Path::new("/fallback"));
+        assert!(
+            default_base.file_name() == Some(std::ffi::OsStr::new(".dbx")) || default_base == Path::new("/fallback")
+        );
     }
 
     #[test]
