@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex as AsyncMutex, RwLock};
@@ -168,6 +169,26 @@ async fn wait_for_inflight_object(connection_id: &str, object_key: &str) {
     }
 }
 
+static GIT_AUTO_COMMIT_ERRORS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn git_auto_commit_errors() -> &'static Mutex<HashMap<String, String>> {
+    GIT_AUTO_COMMIT_ERRORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_git_auto_commit_error(connection_id: &str, error: String) {
+    log::warn!("[introspection] git auto-commit failed for {connection_id}: {error}");
+    git_auto_commit_errors()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(connection_id.to_string(), error);
+}
+
+/// Returns and clears the most recent debounced auto-commit failure for the
+/// connection so the UI can surface it once.
+pub fn take_git_auto_commit_error(connection_id: &str) -> Option<String> {
+    git_auto_commit_errors().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(connection_id)
+}
+
 /// Coalesces write-on-open cache updates into one git commit per connection.
 fn schedule_git_auto_commit(connection_id: &str, connection_dir: &Path, connection_name: &str) {
     if tokio::runtime::Handle::try_current().is_err() {
@@ -211,8 +232,8 @@ fn schedule_git_auto_commit(connection_id: &str, connection_dir: &Path, connecti
             format!("cache: update {} object{} for {}", count, if count == 1 { "" } else { "s" }, connection_name);
         match tokio::task::spawn_blocking(move || introspection_git::commit(&directory, &message)).await {
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => log::warn!("[introspection] git auto-commit failed for {connection_id}: {error}"),
-            Err(error) => log::warn!("[introspection] git auto-commit task failed for {connection_id}: {error}"),
+            Ok(Err(error)) => record_git_auto_commit_error(&connection_id, error),
+            Err(error) => record_git_auto_commit_error(&connection_id, format!("git auto-commit task failed: {error}")),
         }
     });
     let mut map = pending_git_commits().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -343,6 +364,17 @@ pub struct OpenObjectWriteResult {
     pub written: bool,
     pub skipped: bool,
     pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenObjectTouchRequest {
+    pub connection_id: String,
+    pub database: String,
+    #[serde(default)]
+    pub schema: String,
+    pub name: String,
+    pub object_type: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -830,12 +862,42 @@ pub async fn load_connection_introspection_settings(
     state.storage.load_connection_introspection_settings(connection_id).await
 }
 
+const MAX_INTROSPECTION_CONCURRENCY: usize = 4;
+const PROGRESS_THROTTLE_MS: u64 = 150;
+
+struct PreparedIntrospectionItem {
+    planned_object: PlannedObject,
+    current_object: String,
+    signature: Option<String>,
+    fetch_plan: Option<FetchKind>,
+    relative_path: Option<String>,
+    previous_entry: Option<ManifestObject>,
+    next_entry: ManifestObject,
+    timestamp: Option<String>,
+    skip_unchanged: bool,
+}
+
+enum IntrospectionFetchOutcome {
+    SkippedUnchanged,
+    NoFile,
+    Fetched { source: String, observed_at_ms: i64 },
+    Failed(String),
+    Cancelled,
+}
+
+struct IntrospectionItemOutcome {
+    item: PreparedIntrospectionItem,
+    outcome: IntrospectionFetchOutcome,
+    _inflight_guard: Option<InflightObjectGuard>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_introspection(
     state: &AppState,
     connection_id: &str,
     selected_database: Option<String>,
     selected_schemas: Option<Vec<String>>,
+    force_full: bool,
     task_id: &str,
     progress: &(dyn Fn(IntrospectionProgress) + Send + Sync),
     cancel: Arc<AtomicBool>,
@@ -872,33 +934,63 @@ pub async fn run_introspection(
     manifest.level = level;
     let previous_objects = manifest.objects.clone();
 
-    let previous_timestamps = state.storage.load_introspection_object_timestamps(&config.id).await.unwrap_or_default();
-    let incremental = !previous_timestamps.is_empty();
+    let mut warnings: Vec<String> = Vec::new();
+    if force_full {
+        let connection_segment = crate::query::object_cache::metadata_cache_segment(&config.id);
+        if let Err(error) = state.storage.delete_schema_cache_prefix(&format!("{connection_segment}:")).await {
+            push_warning(&mut warnings, format!("schema cache clear failed: {error}"));
+        }
+        crate::query::object_cache::invalidate_connection_object_cache(&state.storage, &config.id).await;
+        if let Err(error) = state.storage.save_introspection_object_timestamps(&config.id, &HashMap::new()).await {
+            push_warning(&mut warnings, format!("timestamp state clear failed: {error}"));
+        }
+    }
+    let previous_timestamps = if force_full {
+        HashMap::new()
+    } else {
+        state.storage.load_introspection_object_timestamps(&config.id).await.unwrap_or_default()
+    };
+    let incremental = !force_full && !previous_timestamps.is_empty();
     let mode = if incremental { "incremental" } else { "full" };
     let mut next_timestamps = previous_timestamps.clone();
 
-    let mut warnings: Vec<String> = Vec::new();
     if let Err(error) = introspection_git::ensure_git_attributes(&connection_dir) {
         push_warning(&mut warnings, format!("git: {error}"));
     }
+    let last_progress_ms = AtomicU64::new(0);
     macro_rules! emit_progress {
-        ($phase:expr, $database:expr, $schema_name:expr, $completed:expr, $total:expr, $current_object:expr, $cancelled:expr $(,)?) => {
-            progress(IntrospectionProgress {
-                task_id: task_id.to_string(),
-                connection_id: config.id.clone(),
-                connection_name: config.name.clone(),
-                phase: $phase.to_string(),
-                mode: mode.to_string(),
-                level,
-                database: $database,
-                schema: $schema_name,
-                completed: $completed,
-                total: $total,
-                current_object: $current_object,
-                warnings: warnings.clone(),
-                cancelled: $cancelled,
-            });
-        };
+        ($phase:expr, $database:expr, $schema_name:expr, $completed:expr, $total:expr, $current_object:expr, $cancelled:expr $(,)?) => {{
+            let progress_phase: &str = $phase;
+            let progress_total: usize = $total;
+            let progress_completed: usize = $completed;
+            let terminal = matches!(progress_phase, "git" | "done" | "cancelled") || $cancelled;
+            let always = progress_phase == "enumerating";
+            let now_ms = now_epoch_ms().max(0) as u64;
+            let throttled_out = !terminal
+                && !always
+                && !(progress_total > 0 && progress_completed >= progress_total)
+                && now_ms.saturating_sub(last_progress_ms.load(Ordering::Relaxed)) < PROGRESS_THROTTLE_MS;
+            if !throttled_out {
+                if !terminal && !always {
+                    last_progress_ms.store(now_ms, Ordering::Relaxed);
+                }
+                progress(IntrospectionProgress {
+                    task_id: task_id.to_string(),
+                    connection_id: config.id.clone(),
+                    connection_name: config.name.clone(),
+                    phase: progress_phase.to_string(),
+                    mode: mode.to_string(),
+                    level,
+                    database: $database,
+                    schema: $schema_name,
+                    completed: progress_completed,
+                    total: progress_total,
+                    current_object: $current_object,
+                    warnings: warnings.clone(),
+                    cancelled: $cancelled,
+                });
+            }
+        }};
     }
 
     emit_progress!("enumerating", None, None, 0, 0, None, false);
@@ -914,128 +1006,219 @@ pub async fn run_introspection(
     let mut completed = 0usize;
     let mut cancelled = false;
 
-    for planned_object in planned {
+    let prepared_items = {
+        let mut items = Vec::with_capacity(total);
+        for planned_object in planned {
+            seen_keys.insert(planned_object.key.clone());
+            let current_object = if planned_object.schema.is_empty() {
+                format!("{}.{}", planned_object.database, planned_object.info.name)
+            } else {
+                format!("{}.{}.{}", planned_object.database, planned_object.schema, planned_object.info.name)
+            };
+            let signature = planned_object
+                .info
+                .signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+
+            let wants_file = match planned_object.fetch.as_ref() {
+                Some(FetchKind::Table) => level >= 2,
+                Some(FetchKind::Source(_)) => {
+                    level >= 3 || (level >= 2 && is_structural_object(&planned_object.object_type))
+                }
+                None => false,
+            };
+            let fetch_plan = if wants_file { planned_object.fetch.clone() } else { None };
+            let relative_path = if wants_file {
+                relative_object_path(
+                    &planned_object.object_type,
+                    &planned_object.database,
+                    &planned_object.schema,
+                    &planned_object.info.name,
+                    signature.as_deref(),
+                )
+            } else {
+                None
+            };
+            let previous_entry = manifest.objects.get(&planned_object.key).cloned();
+            let next_entry = ManifestObject {
+                object_type: planned_object.object_type.clone(),
+                database: planned_object.database.clone(),
+                schema: planned_object.schema.clone(),
+                name: planned_object.info.name.clone(),
+                signature: signature.clone(),
+                path: None,
+                hash: None,
+                level,
+            };
+            let timestamp = planned_object
+                .info
+                .updated_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let timestamp_unchanged = incremental
+                && timestamp.as_deref().is_some_and(|value| {
+                    previous_timestamps.get(&planned_object.key).map(String::as_str) == Some(value)
+                });
+            let skip_entry_ok = match (relative_path.as_deref(), previous_entry.as_ref()) {
+                (Some(relative), Some(previous)) => {
+                    previous.level == level
+                        && previous.path.as_deref() == Some(relative)
+                        && previous.hash.as_deref().is_some_and(|hash| {
+                            safe_join(&connection_dir, relative).and_then(|path| disk_content_hash(&path)).as_deref()
+                                == Some(hash)
+                        })
+                }
+                (None, Some(previous)) => previous.level == level && previous.path.is_none(),
+                _ => false,
+            };
+            items.push(PreparedIntrospectionItem {
+                planned_object,
+                current_object,
+                signature,
+                fetch_plan,
+                relative_path,
+                previous_entry,
+                next_entry,
+                timestamp,
+                skip_unchanged: timestamp_unchanged && skip_entry_ok,
+            });
+        }
+        items
+    };
+
+    let cancel_for_stream = cancel.clone();
+    let stream = futures::stream::iter(prepared_items.into_iter().map(move |item| {
+        let cancel = cancel_for_stream.clone();
+        async move {
+            if item.skip_unchanged {
+                return IntrospectionItemOutcome {
+                    item,
+                    outcome: IntrospectionFetchOutcome::SkippedUnchanged,
+                    _inflight_guard: None,
+                };
+            }
+            let Some(fetch) = item.fetch_plan.clone() else {
+                return IntrospectionItemOutcome {
+                    item,
+                    outcome: IntrospectionFetchOutcome::NoFile,
+                    _inflight_guard: None,
+                };
+            };
+            if cancel.load(Ordering::SeqCst) {
+                return IntrospectionItemOutcome {
+                    item,
+                    outcome: IntrospectionFetchOutcome::Cancelled,
+                    _inflight_guard: None,
+                };
+            }
+            let inflight_guard = if item.relative_path.is_some() {
+                Some(begin_inflight_object(connection_id, &item.planned_object.key))
+            } else {
+                None
+            };
+            let fetch_result = fetch_source(
+                state,
+                connection_id,
+                &item.planned_object.database,
+                &item.planned_object.schema,
+                &item.planned_object.info.name,
+                item.signature.as_deref(),
+                fetch,
+            )
+            .await;
+            let outcome = match fetch_result {
+                Ok(source) => IntrospectionFetchOutcome::Fetched { source, observed_at_ms: now_epoch_ms() },
+                Err(error) => IntrospectionFetchOutcome::Failed(error),
+            };
+            IntrospectionItemOutcome { item, outcome, _inflight_guard: inflight_guard }
+        }
+    }))
+    .buffer_unordered(MAX_INTROSPECTION_CONCURRENCY);
+    futures::pin_mut!(stream);
+
+    while let Some(IntrospectionItemOutcome { item, outcome, _inflight_guard }) = stream.next().await {
         if cancel.load(Ordering::SeqCst) {
             cancelled = true;
             break;
         }
-        seen_keys.insert(planned_object.key.clone());
-        let current_object = if planned_object.schema.is_empty() {
-            format!("{}.{}", planned_object.database, planned_object.info.name)
-        } else {
-            format!("{}.{}.{}", planned_object.database, planned_object.schema, planned_object.info.name)
-        };
-        let signature = planned_object
-            .info
-            .signature
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-
-        let wants_file = match planned_object.fetch.as_ref() {
-            Some(FetchKind::Table) => level >= 2,
-            Some(FetchKind::Source(_)) => {
-                level >= 3 || (level >= 2 && is_structural_object(&planned_object.object_type))
+        let PreparedIntrospectionItem {
+            planned_object,
+            current_object,
+            signature: _,
+            fetch_plan: _,
+            relative_path,
+            previous_entry,
+            mut next_entry,
+            timestamp,
+            skip_unchanged: _,
+        } = item;
+        match outcome {
+            IntrospectionFetchOutcome::Cancelled => {
+                cancelled = true;
+                break;
             }
-            None => false,
-        };
-        let fetch_plan = if wants_file { planned_object.fetch.clone() } else { None };
-
-        let relative_path = if wants_file {
-            relative_object_path(
-                &planned_object.object_type,
-                &planned_object.database,
-                &planned_object.schema,
-                &planned_object.info.name,
-                signature.as_deref(),
-            )
-        } else {
-            None
-        };
-
-        let previous_entry = manifest.objects.get(&planned_object.key).cloned();
-        let mut next_entry = ManifestObject {
-            object_type: planned_object.object_type.clone(),
-            database: planned_object.database.clone(),
-            schema: planned_object.schema.clone(),
-            name: planned_object.info.name.clone(),
-            signature: signature.clone(),
-            path: None,
-            hash: None,
-            level,
-        };
-        let timestamp = planned_object
-            .info
-            .updated_at
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        let timestamp_unchanged = incremental
-            && timestamp
-                .as_deref()
-                .is_some_and(|value| previous_timestamps.get(&planned_object.key).map(String::as_str) == Some(value));
-        let skip_entry_ok = match (relative_path.as_deref(), previous_entry.as_ref()) {
-            (Some(relative), Some(previous)) => {
-                previous.level == level
-                    && previous.path.as_deref() == Some(relative)
-                    && previous.hash.as_deref().is_some_and(|hash| {
-                        safe_join(&connection_dir, relative).and_then(|path| disk_content_hash(&path)).as_deref()
-                            == Some(hash)
-                    })
+            IntrospectionFetchOutcome::SkippedUnchanged => {
+                skipped += 1;
+                completed += 1;
+                if let Some(value) = timestamp.as_ref() {
+                    next_timestamps.insert(planned_object.key.clone(), value.clone());
+                }
+                emit_progress!(
+                    "writing",
+                    Some(planned_object.database.clone()),
+                    Some(planned_object.schema.clone()),
+                    completed,
+                    total,
+                    Some(current_object.clone()),
+                    false,
+                );
+                continue;
             }
-            (None, Some(previous)) => previous.level == level && previous.path.is_none(),
-            _ => false,
-        };
-        if timestamp_unchanged && skip_entry_ok {
-            skipped += 1;
-            completed += 1;
-            if let Some(value) = timestamp.as_ref() {
-                next_timestamps.insert(planned_object.key.clone(), value.clone());
+            IntrospectionFetchOutcome::Failed(error) => {
+                failed += 1;
+                push_warning(&mut warnings, format!("{current_object}: {error}"));
+                if let Some(previous) = previous_entry {
+                    manifest.objects.insert(planned_object.key.clone(), previous);
+                } else {
+                    manifest.objects.insert(planned_object.key.clone(), next_entry);
+                }
+                completed += 1;
+                emit_progress!(
+                    "fetching",
+                    Some(planned_object.database.clone()),
+                    Some(planned_object.schema.clone()),
+                    completed,
+                    total,
+                    Some(current_object),
+                    false,
+                );
+                continue;
             }
-            emit_progress!(
-                "writing",
-                Some(planned_object.database.clone()),
-                Some(planned_object.schema.clone()),
-                completed,
-                total,
-                Some(current_object.clone()),
-                false,
-            );
-            continue;
-        }
-
-        let _inflight_guard = if relative_path.is_some() && fetch_plan.is_some() {
-            Some(begin_inflight_object(&config.id, &planned_object.key))
-        } else {
-            None
-        };
-        let mut accepted_observed_at: Option<i64> = None;
-        let mut stale_skipped = false;
-        if let (Some(relative), Some(fetch)) = (relative_path.clone(), fetch_plan) {
-            emit_progress!(
-                "fetching",
-                Some(planned_object.database.clone()),
-                Some(planned_object.schema.clone()),
-                completed,
-                total,
-                Some(current_object.clone()),
-                false,
-            );
-            match fetch_source(
-                state,
-                &config.id,
-                &planned_object.database,
-                &planned_object.schema,
-                &planned_object.info.name,
-                signature.as_deref(),
-                fetch,
-            )
-            .await
-            {
-                Ok(source) => {
-                    let observed_at_ms = now_epoch_ms();
+            IntrospectionFetchOutcome::NoFile => {
+                if let Some(previous) = previous_entry.as_ref() {
+                    if previous.path.is_some() && remove_managed_file(&connection_dir, previous) {
+                        removed += 1;
+                    }
+                }
+            }
+            IntrospectionFetchOutcome::Fetched { source, observed_at_ms } => {
+                emit_progress!(
+                    "fetching",
+                    Some(planned_object.database.clone()),
+                    Some(planned_object.schema.clone()),
+                    completed,
+                    total,
+                    Some(current_object.clone()),
+                    false,
+                );
+                let mut accepted_observed_at: Option<i64> = None;
+                let mut stale_skipped = false;
+                if let Some(relative) = relative_path.as_ref() {
                     if !accept_object_write(
                         &config.id,
                         &planned_object.key,
@@ -1052,7 +1235,7 @@ pub async fn run_introspection(
                         let hash = sha256_hex(&content);
                         next_entry.path = Some(relative.clone());
                         next_entry.hash = Some(hash.clone());
-                        let target = safe_join(&connection_dir, &relative)
+                        let target = safe_join(&connection_dir, relative)
                             .ok_or_else(|| format!("Unsafe introspection path: {relative}"))?;
                         let existing = manifest.objects.get(&planned_object.key);
                         let same_path = existing.and_then(|entry| entry.path.as_deref()) == Some(relative.as_str());
@@ -1094,47 +1277,51 @@ pub async fn run_introspection(
                         }
                         accepted_observed_at = Some(observed_at_ms);
                     }
-                }
-                Err(error) => {
-                    failed += 1;
-                    push_warning(&mut warnings, format!("{current_object}: {error}"));
-                    if let Some(previous) = previous_entry {
-                        manifest.objects.insert(planned_object.key.clone(), previous);
-                    } else {
-                        manifest.objects.insert(planned_object.key.clone(), next_entry);
+                } else if let Some(previous) = previous_entry.as_ref() {
+                    if previous.path.is_some() && remove_managed_file(&connection_dir, previous) {
+                        removed += 1;
                     }
-                    completed += 1;
-                    emit_progress!(
-                        "fetching",
-                        Some(planned_object.database.clone()),
-                        Some(planned_object.schema.clone()),
-                        completed,
-                        total,
-                        Some(current_object),
-                        false,
-                    );
-                    continue;
                 }
-            }
-        } else if let Some(previous) = previous_entry.as_ref() {
-            if previous.path.is_some() && remove_managed_file(&connection_dir, previous) {
-                removed += 1;
+                if let Some(value) = timestamp.as_ref() {
+                    next_timestamps.insert(planned_object.key.clone(), value.clone());
+                } else {
+                    next_timestamps.remove(&planned_object.key);
+                }
+                if !stale_skipped {
+                    manifest.objects.insert(planned_object.key.clone(), next_entry);
+                    if let Some(observed_at_ms) = accepted_observed_at {
+                        record_object_write(
+                            &config.id,
+                            &planned_object.key,
+                            observed_at_ms,
+                            ObjectWriteOrigin::Introspection,
+                        );
+                    }
+                    if let Err(error) = write_manifest(&connection_dir, &manifest) {
+                        push_warning(&mut warnings, format!("manifest write failed: {error}"));
+                    }
+                }
+                completed += 1;
+                emit_progress!(
+                    "writing",
+                    Some(planned_object.database.clone()),
+                    Some(planned_object.schema.clone()),
+                    completed,
+                    total,
+                    Some(current_object),
+                    false,
+                );
+                continue;
             }
         }
-
         if let Some(value) = timestamp.as_ref() {
             next_timestamps.insert(planned_object.key.clone(), value.clone());
         } else {
             next_timestamps.remove(&planned_object.key);
         }
-        if !stale_skipped {
-            manifest.objects.insert(planned_object.key.clone(), next_entry);
-            if let Some(observed_at_ms) = accepted_observed_at {
-                record_object_write(&config.id, &planned_object.key, observed_at_ms, ObjectWriteOrigin::Introspection);
-            }
-            if let Err(error) = write_manifest(&connection_dir, &manifest) {
-                push_warning(&mut warnings, format!("manifest write failed: {error}"));
-            }
+        manifest.objects.insert(planned_object.key.clone(), next_entry);
+        if let Err(error) = write_manifest(&connection_dir, &manifest) {
+            push_warning(&mut warnings, format!("manifest write failed: {error}"));
         }
         completed += 1;
         emit_progress!(
@@ -1326,6 +1513,75 @@ pub async fn write_open_object(
     }
     let path = manifest.objects.get(&key).and_then(|entry| entry.path.clone());
     Ok(OpenObjectWriteResult { written, skipped, path })
+}
+
+/// Records an object opened through metadata facets in the manifest without
+/// touching its cached SQL file; the facet payload itself is already persisted
+/// in the object-meta SQLite cache by the frontend loader.
+pub async fn touch_open_object(state: &AppState, request: OpenObjectTouchRequest) -> Result<(), String> {
+    let object_type = normalized_object_type(&request.object_type);
+    if object_type.is_empty() {
+        return Ok(());
+    }
+    let _connection_guard = connection_lock(&request.connection_id).lock_owned().await;
+    let _global_guard = coordinator().read().await;
+    let desktop_settings = state.storage.load_desktop_settings().await?;
+    if desktop_settings.metadata_cache_scheme != METADATA_CACHE_SCHEME_DATAGRIP {
+        return Ok(());
+    }
+    let connection_settings = state.storage.load_connection_introspection_settings(&request.connection_id).await?;
+    if !connection_settings.write_on_open {
+        return Ok(());
+    }
+    let config = {
+        let configs = state.configs.read().await;
+        configs
+            .get(&request.connection_id)
+            .cloned()
+            .ok_or_else(|| format!("Connection not found: {}", request.connection_id))?
+    };
+    let level = connection_settings.introspection_level.clamp(1, 3);
+    let root = resolve_introspection_root(desktop_settings.introspection_root_dir.as_deref(), state.storage.data_dir());
+    let connection_dir = resolve_connection_dir(&root, &config);
+    fs::create_dir_all(&connection_dir)
+        .map_err(|error| format!("Failed to create introspection directory {}: {error}", connection_dir.display()))?;
+    let mut manifest = read_manifest(&connection_dir);
+    let metadata_changed = manifest.connection_id != config.id
+        || manifest.connection_name != config.name
+        || manifest.level != level
+        || manifest.version != MANIFEST_VERSION;
+    if manifest.connection_id != config.id {
+        manifest = IntrospectionManifest::default();
+    }
+    manifest.version = MANIFEST_VERSION;
+    manifest.connection_id = config.id.clone();
+    manifest.connection_name = config.name.clone();
+    manifest.level = level;
+    let key = object_key(&request.database, &request.schema, &object_type, &request.name, None);
+    let entry_changed = !manifest.objects.contains_key(&key);
+    if entry_changed {
+        manifest.objects.insert(
+            key,
+            ManifestObject {
+                object_type,
+                database: request.database.clone(),
+                schema: request.schema.clone(),
+                name: request.name.clone(),
+                signature: None,
+                path: None,
+                hash: None,
+                level,
+            },
+        );
+    }
+    if !metadata_changed && !entry_changed {
+        return Ok(());
+    }
+    write_manifest(&connection_dir, &manifest)?;
+    if connection_settings.git_enabled && connection_settings.git_auto_commit {
+        schedule_git_auto_commit(&config.id, &connection_dir, &config.name);
+    }
+    Ok(())
 }
 
 fn absolute_normalized(path: &Path) -> PathBuf {

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use crate::introspection::atomic_write;
 
@@ -89,9 +90,12 @@ pub fn ensure_repository(connection_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Commits every pending change in the connection repository. Returns whether a
-/// new commit was created; an unchanged working tree is not an error.
-pub fn commit(connection_dir: &Path, message: &str) -> Result<bool, String> {
+fn is_index_lock_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("index.lock") || lower.contains("unable to create") && lower.contains("lock")
+}
+
+fn commit_once(connection_dir: &Path, message: &str) -> Result<bool, String> {
     ensure_repository(connection_dir)?;
     ensure_identity(connection_dir)?;
     run_git(connection_dir, &["add", "-A"])?;
@@ -110,6 +114,26 @@ pub fn commit(connection_dir: &Path, message: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Commits every pending change in the connection repository. Returns whether a
+/// new commit was created; an unchanged working tree is not an error. A
+/// concurrent external git process holding `index.lock` is retried with a short
+/// backoff inside the same serialized writer.
+pub fn commit(connection_dir: &Path, message: &str) -> Result<bool, String> {
+    const MAX_ATTEMPTS: usize = 4;
+    let mut last_error = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        match commit_once(connection_dir, message) {
+            Ok(committed) => return Ok(committed),
+            Err(error) if is_index_lock_error(&error) && attempt + 1 < MAX_ATTEMPTS => {
+                last_error = error;
+                std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +147,12 @@ mod tests {
         // Repeating is idempotent.
         ensure_git_attributes(&dir).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_git_index_lock_errors() {
+        assert!(is_index_lock_error("git add failed: fatal: Unable to create '.git/index.lock': File exists."));
+        assert!(is_index_lock_error("fatal: index.lock exists"));
+        assert!(!is_index_lock_error("Git user.name is not configured"));
     }
 }

@@ -3,11 +3,13 @@ use std::sync::Arc;
 use dbx_core::connection::AppState;
 use dbx_core::introspection::{
     cancel_introspection_task, default_introspection_root, fetch_fresh_object_source, migrate_introspection_root,
-    preview_introspection_root_migration, register_introspection_task, run_introspection,
-    unregister_introspection_task, write_open_object, FreshObjectSourceRequest, FreshObjectSourceResult,
-    IntrospectionProgress, IntrospectionRootMigrationPreview, IntrospectionRootMigrationProgress,
-    IntrospectionRootMigrationResult, IntrospectionRunResult, OpenObjectWriteRequest, OpenObjectWriteResult,
+    preview_introspection_root_migration, register_introspection_task, run_introspection, take_git_auto_commit_error,
+    touch_open_object, unregister_introspection_task, write_open_object, FreshObjectSourceRequest,
+    FreshObjectSourceResult, IntrospectionProgress, IntrospectionRootMigrationPreview,
+    IntrospectionRootMigrationProgress, IntrospectionRootMigrationResult, IntrospectionRunResult,
+    OpenObjectTouchRequest, OpenObjectWriteRequest, OpenObjectWriteResult,
 };
+use dbx_core::introspection_git::ensure_git_available;
 use dbx_core::storage::ConnectionIntrospectionSettings;
 use tauri::ipc::Channel;
 use tauri::State;
@@ -18,6 +20,7 @@ pub async fn introspection_start(
     connection_id: String,
     database: Option<String>,
     schemas: Option<Vec<String>>,
+    force_full: Option<bool>,
     task_id: String,
     on_progress: Channel<IntrospectionProgress>,
 ) -> Result<IntrospectionRunResult, String> {
@@ -27,6 +30,7 @@ pub async fn introspection_start(
         &connection_id,
         database,
         schemas,
+        force_full.unwrap_or(false),
         &task_id,
         &|event| {
             let _ = on_progress.send(event);
@@ -47,11 +51,29 @@ pub async fn introspection_write_open_object(
 }
 
 #[tauri::command]
+pub async fn introspection_touch_open_object(
+    state: State<'_, Arc<AppState>>,
+    request: OpenObjectTouchRequest,
+) -> Result<(), String> {
+    touch_open_object(&state, request).await
+}
+
+#[tauri::command]
 pub async fn introspection_fetch_fresh_source(
     state: State<'_, Arc<AppState>>,
     request: FreshObjectSourceRequest,
 ) -> Result<FreshObjectSourceResult, String> {
     fetch_fresh_object_source(&state, request).await
+}
+
+#[tauri::command]
+pub async fn introspection_git_available() -> Result<(), String> {
+    ensure_git_available()
+}
+
+#[tauri::command]
+pub async fn introspection_take_git_error(connection_id: String) -> Result<Option<String>, String> {
+    Ok(take_git_auto_commit_error(&connection_id))
 }
 
 #[tauri::command]
