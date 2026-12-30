@@ -556,30 +556,48 @@ fn sanitize_segment(value: &str, fallback: &str) -> String {
     result
 }
 
-fn connection_dir_name(config: &ConnectionConfig) -> String {
-    let short_id: String = config.id.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(8).collect();
-    let short_id = if short_id.is_empty() { "conn".to_string() } else { short_id.to_ascii_lowercase() };
-    format!("{}-{}", sanitize_segment(&config.name, "connection"), short_id)
+fn connection_dir_name(connection_id: &str) -> String {
+    sanitize_segment(connection_id, "connection")
 }
 
-/// Finds the existing directory for a connection (so a renamed connection keeps
-/// its repository instead of creating a second one), or computes the default name.
-fn resolve_connection_dir(root: &Path, config: &ConnectionConfig) -> PathBuf {
-    let short_id: String = config.id.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(8).collect();
-    let suffix = format!("-{}", if short_id.is_empty() { "conn".to_string() } else { short_id.to_ascii_lowercase() });
+fn legacy_connection_dir_suffix(connection_id: &str) -> String {
+    let short_id: String = connection_id.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(8).collect();
+    format!("-{}", if short_id.is_empty() { "conn".to_string() } else { short_id.to_ascii_lowercase() })
+}
+
+/// Resolves a connection directory by its stable connection id. Older caches
+/// were named `<connection name>-<id prefix>`; they are renamed in place on
+/// first access so a connection rename never changes the directory path.
+fn resolve_connection_dir_for_id(root: &Path, connection_id: &str) -> PathBuf {
+    let preferred = root.join(connection_dir_name(connection_id));
+    if preferred.is_dir() {
+        return preferred;
+    }
+    let suffix = legacy_connection_dir_suffix(connection_id);
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             if !entry.path().is_dir() {
                 continue;
             }
             if let Some(name) = entry.file_name().to_str() {
-                if name.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+                if !name.to_ascii_lowercase().ends_with(&suffix) {
+                    continue;
+                }
+                if fs::rename(entry.path(), &preferred).is_err() {
+                    if preferred.is_dir() {
+                        return preferred;
+                    }
                     return entry.path();
                 }
+                return preferred;
             }
         }
     }
-    root.join(connection_dir_name(config))
+    preferred
+}
+
+fn resolve_connection_dir(root: &Path, config: &ConnectionConfig) -> PathBuf {
+    resolve_connection_dir_for_id(root, &config.id)
 }
 
 fn normalize_content(source: &str) -> String {
@@ -2216,6 +2234,14 @@ mod tests {
         assert!(overload_a.starts_with("DB1/HR/routines/P__"));
         assert_eq!(relative_object_path("TABLE", "DB1", "HR", "EMP", None).as_deref(), Some("DB1/HR/tables/EMP.sql"));
         assert_eq!(relative_object_path("INDEX", "DB1", "HR", "IDX", None), None);
+    }
+
+    #[test]
+    fn connection_directory_uses_full_connection_id() {
+        let connection_id = "62dc3b3d-61d8-4194-a84f-bc23f0d3a863";
+        assert_eq!(connection_dir_name(connection_id), connection_id);
+        assert_eq!(legacy_connection_dir_suffix(connection_id), "-62dc3b3d");
+        assert_eq!(connection_dir_name("bad/id"), "bad_id");
     }
 
     #[test]

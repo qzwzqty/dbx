@@ -159,7 +159,7 @@
 
 每个连接目录：
 
-- 由全局根目录派生：`<introspection_root_dir>/<连接名清洗>-<connectionId 前 8 位>/`（连接重命名时目录不自动改名，避免无谓迁移；路径映射保存在配置 / manifest 中）。
+- 由全局根目录派生：`<introspection_root_dir>/<connectionId>/`（使用稳定连接 ID 命名，连接重命名不会改变目录路径或使缓存失效；连接名记录在 manifest / git 提交信息中。旧 `<连接名清洗>-<connectionId 前 8 位>` 目录在首次访问时自动迁移重命名为连接 ID 目录）。
 - 连接级配置字段：
   - `introspectionLevel`：1 / 2 / 3，默认 1（级别 1 时目录只维护 manifest 名称列表）。
   - `gitEnabled` / `gitAutoCommit`：是否为该连接目录启用 git、是否自动提交。
