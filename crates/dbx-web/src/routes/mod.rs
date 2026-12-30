@@ -14,6 +14,7 @@ pub mod events;
 pub(crate) mod export_download;
 pub mod hbase;
 pub mod history;
+pub mod introspection;
 pub mod jdbc;
 pub mod layout;
 pub mod mcp_policy;

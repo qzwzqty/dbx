@@ -31,6 +31,7 @@ pub async fn introspection_start(
         database,
         schemas,
         force_full.unwrap_or(false),
+        None,
         &task_id,
         &|event| {
             let _ = on_progress.send(event);

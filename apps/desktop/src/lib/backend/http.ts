@@ -2771,12 +2771,53 @@ export async function introspectionDefaultRootDir(): Promise<string> {
   return "";
 }
 
-export async function startIntrospection(_connectionId: string, _database: string | null, _schemas: string[] | null, _taskId: string, _onProgress: (progress: IntrospectionProgress) => void, _forceFull?: boolean): Promise<IntrospectionRunResult> {
-  throw new Error("introspectionDesktopOnly");
+export async function startIntrospection(connectionId: string, database: string | null, schemas: string[] | null, taskId: string, onProgress: (progress: IntrospectionProgress) => void, forceFull = false): Promise<IntrospectionRunResult> {
+  const settings = await loadConnectionIntrospectionSettings(connectionId).catch(() => ({
+    introspectionLevel: 1 as const,
+    writeOnOpen: true,
+    gitEnabled: false,
+    gitAutoCommit: false,
+  }));
+  const es = new EventSource(apiUrl(`/api/introspection/progress/${encodeURIComponent(taskId)}`));
+  es.onmessage = (event) => {
+    try {
+      onProgress(JSON.parse(event.data) as IntrospectionProgress);
+    } catch {
+      // Ignore malformed progress frames.
+    }
+  };
+  // Wait until the SSE subscription is established so the start request reuses
+  // the same progress channel instead of racing it.
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    es.onopen = finish;
+    es.onerror = finish;
+    setTimeout(finish, 500);
+  });
+  try {
+    return await post<IntrospectionRunResult>("/api/introspection/start", {
+      connectionId,
+      database,
+      schemas,
+      taskId,
+      forceFull,
+      level: settings.introspectionLevel,
+      gitEnabled: settings.gitEnabled,
+      gitAutoCommit: settings.gitAutoCommit,
+    });
+  } finally {
+    es.close();
+  }
 }
 
-export async function cancelIntrospection(_taskId: string): Promise<boolean> {
-  return false;
+export async function cancelIntrospection(taskId: string): Promise<boolean> {
+  const result = await post<{ cancelled: boolean }>("/api/introspection/cancel", { taskId });
+  return result.cancelled === true;
 }
 
 export async function writeOpenIntrospectionObject(_request: OpenIntrospectionObjectRequest): Promise<OpenIntrospectionObjectResult> {

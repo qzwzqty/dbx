@@ -898,6 +898,7 @@ pub async fn run_introspection(
     selected_database: Option<String>,
     selected_schemas: Option<Vec<String>>,
     force_full: bool,
+    connection_settings_override: Option<ConnectionIntrospectionSettings>,
     task_id: &str,
     progress: &(dyn Fn(IntrospectionProgress) + Send + Sync),
     cancel: Arc<AtomicBool>,
@@ -914,7 +915,10 @@ pub async fn run_introspection(
         let configs = state.configs.read().await;
         configs.get(connection_id).cloned().ok_or_else(|| format!("Connection not found: {connection_id}"))?
     };
-    let connection_settings = state.storage.load_connection_introspection_settings(connection_id).await?;
+    let connection_settings = match connection_settings_override {
+        Some(settings) => settings.normalized(),
+        None => state.storage.load_connection_introspection_settings(connection_id).await?,
+    };
     let level = connection_settings.introspection_level.clamp(1, 3);
     let desktop_settings = state.storage.load_desktop_settings().await?;
     let root = resolve_introspection_root(desktop_settings.introspection_root_dir.as_deref(), state.storage.data_dir());

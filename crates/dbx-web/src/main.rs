@@ -915,6 +915,9 @@ async fn serve() -> Result<(), String> {
             post(routes::schema_cache::save_schema_cache).get(routes::schema_cache::load_schema_cache),
         )
         .route("/schema/cache-prefix", delete(routes::schema_cache::delete_schema_cache_prefix))
+        .route("/introspection/start", post(routes::introspection::start_introspection))
+        .route("/introspection/cancel", post(routes::introspection::cancel_introspection))
+        .route("/introspection/progress/{taskId}", get(routes::introspection::introspection_progress))
         .route(
             "/tab-runtime-cache",
             post(routes::tab_runtime_cache::save_tab_runtime_cache)
