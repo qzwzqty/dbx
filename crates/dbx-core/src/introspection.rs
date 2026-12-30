@@ -12,7 +12,7 @@ use tokio::sync::{watch, Mutex as AsyncMutex, RwLock};
 
 use crate::connection::AppState;
 use crate::introspection_git;
-use crate::models::connection::ConnectionConfig;
+use crate::models::connection::{ConnectionConfig, DatabaseType, JdbcDialectHint};
 use crate::schema;
 use crate::storage::{ConnectionIntrospectionSettings, METADATA_CACHE_SCHEME_DATAGRIP};
 use crate::types::{ObjectInfo, ObjectSourceKind};
@@ -800,6 +800,15 @@ async fn resolved_databases(
     databases
 }
 
+fn uses_connection_root_schema_type(db_type: DatabaseType, jdbc_hint: Option<JdbcDialectHint>) -> bool {
+    matches!(db_type, DatabaseType::Oracle | DatabaseType::OceanbaseOracle | DatabaseType::Dameng)
+        || matches!(jdbc_hint, Some(JdbcDialectHint::Oracle | JdbcDialectHint::OceanbaseOracle))
+}
+
+fn uses_connection_root_schema(config: &ConnectionConfig) -> bool {
+    uses_connection_root_schema_type(config.db_type, crate::models::connection::jdbc_dialect_hint(config))
+}
+
 async fn resolved_schemas(
     state: &AppState,
     config: &ConnectionConfig,
@@ -810,13 +819,21 @@ async fn resolved_schemas(
     if let Some(schemas) = selected_schemas.filter(|items| !items.is_empty()) {
         return schemas;
     }
-    let schemas: Vec<String> = match schema::list_schemas_core(state, &config.id, database).await {
-        Ok(items) => items.into_iter().filter(|schema| !schema.trim().is_empty()).collect(),
-        Err(error) => {
-            push_warning(warnings, format!("schema enumeration failed for {database}: {error}"));
-            Vec::new()
-        }
-    };
+    // Oracle/Dameng/OceanBase Oracle expose schemas directly below the
+    // connection: the database list already is the filtered schema list. Asking
+    // list_schemas here would return every ALL_USERS row (SYS, SYSTEM, XDB, ...)
+    // for each database and make introspection crawl through system schemas.
+    if uses_connection_root_schema(config) {
+        return vec![database.to_string()];
+    }
+    let schemas: Vec<String> =
+        match schema::list_schemas_core_with_visible_filter(state, &config.id, database, true).await {
+            Ok(items) => items.into_iter().filter(|schema| !schema.trim().is_empty()).collect(),
+            Err(error) => {
+                push_warning(warnings, format!("schema enumeration failed for {database}: {error}"));
+                Vec::new()
+            }
+        };
     if !schemas.is_empty() {
         return schemas;
     }
@@ -831,48 +848,70 @@ async fn plan_objects(
     config: &ConnectionConfig,
     selected_database: Option<String>,
     selected_schemas: Option<Vec<String>>,
+    cancel: &AtomicBool,
     warnings: &mut Vec<String>,
 ) -> Vec<PlannedObject> {
     let databases = resolved_databases(state, config, selected_database, warnings).await;
-    let mut planned: Vec<PlannedObject> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut scopes: Vec<(String, String)> = Vec::new();
     for database in databases {
+        if cancel.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         let schemas = resolved_schemas(state, config, &database, selected_schemas.clone(), warnings).await;
         for schema_name in schemas {
-            match schema::list_objects_core(state, &config.id, &database, &schema_name, None, None, None, None, None)
-                .await
-            {
-                Ok(objects) => {
-                    for info in objects {
-                        let object_type = normalized_object_type(&info.object_type);
-                        if object_type.is_empty() {
-                            continue;
-                        }
-                        let signature = info
-                            .signature
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .map(str::to_string);
-                        let key = object_key(&database, &schema_name, &object_type, &info.name, signature.as_deref());
-                        if !seen.insert(key.clone()) {
-                            continue;
-                        }
-                        planned.push(PlannedObject {
-                            fetch: fetch_kind_for(&object_type),
-                            info,
-                            database: database.clone(),
-                            schema: schema_name.clone(),
-                            object_type,
-                            key,
-                        });
+            scopes.push((database.clone(), schema_name));
+        }
+    }
+    let scope_count = scopes.len();
+    let mut results: Vec<Option<(String, String, Result<Vec<ObjectInfo>, String>)>> =
+        (0..scope_count).map(|_| None).collect();
+    let stream =
+        futures::stream::iter(scopes.into_iter().enumerate().map(|(index, (database, schema_name))| async move {
+            if cancel.load(Ordering::SeqCst) {
+                return (index, database, schema_name, Err("cancelled".to_string()));
+            }
+            let result =
+                schema::list_objects_core(state, &config.id, &database, &schema_name, None, None, None, None, None)
+                    .await;
+            (index, database, schema_name, result)
+        }))
+        .buffer_unordered(MAX_INTROSPECTION_CONCURRENCY);
+    futures::pin_mut!(stream);
+    while let Some((index, database, schema_name, result)) = stream.next().await {
+        if cancel.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        results[index] = Some((database, schema_name, result));
+    }
+    let mut planned: Vec<PlannedObject> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (database, schema_name, result) in results.into_iter().flatten() {
+        match result {
+            Ok(objects) => {
+                for info in objects {
+                    let object_type = normalized_object_type(&info.object_type);
+                    if object_type.is_empty() {
+                        continue;
                     }
+                    let signature =
+                        info.signature.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+                    let key = object_key(&database, &schema_name, &object_type, &info.name, signature.as_deref());
+                    if !seen.insert(key.clone()) {
+                        continue;
+                    }
+                    planned.push(PlannedObject {
+                        fetch: fetch_kind_for(&object_type),
+                        info,
+                        database: database.clone(),
+                        schema: schema_name.clone(),
+                        object_type,
+                        key,
+                    });
                 }
-                Err(error) => {
-                    let scope =
-                        if schema_name.is_empty() { database.clone() } else { format!("{database}.{schema_name}") };
-                    push_warning(warnings, format!("object enumeration failed for {scope}: {error}"));
-                }
+            }
+            Err(error) => {
+                let scope = if schema_name.is_empty() { database.clone() } else { format!("{database}.{schema_name}") };
+                push_warning(warnings, format!("object enumeration failed for {scope}: {error}"));
             }
         }
     }
@@ -1022,9 +1061,10 @@ pub async fn run_introspection(
     }
 
     emit_progress!("enumerating", None, None, 0, 0, None, false);
-    let planned = plan_objects(state, &config, selected_database, selected_schemas, &mut warnings).await;
+    let planned = plan_objects(state, &config, selected_database, selected_schemas, &cancel, &mut warnings).await;
     let total = planned.len();
-    emit_progress!("enumerating", None, None, 0, total, None, false);
+    let mut cancelled = cancel.load(Ordering::SeqCst);
+    emit_progress!("enumerating", None, None, 0, total, None, cancelled);
 
     let mut written = 0usize;
     let mut skipped = 0usize;
@@ -1032,7 +1072,6 @@ pub async fn run_introspection(
     let mut removed = 0usize;
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut completed = 0usize;
-    let mut cancelled = false;
 
     let prepared_items = {
         let mut items = Vec::with_capacity(total);
@@ -1816,6 +1855,16 @@ pub async fn migrate_introspection_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_root_schema_engines_skip_schema_enumeration() {
+        assert!(uses_connection_root_schema_type(DatabaseType::Oracle, None));
+        assert!(uses_connection_root_schema_type(DatabaseType::OceanbaseOracle, None));
+        assert!(uses_connection_root_schema_type(DatabaseType::Dameng, None));
+        assert!(uses_connection_root_schema_type(DatabaseType::Jdbc, Some(JdbcDialectHint::Oracle)));
+        assert!(!uses_connection_root_schema_type(DatabaseType::Postgres, None));
+        assert!(!uses_connection_root_schema_type(DatabaseType::Jdbc, None));
+    }
 
     #[test]
     fn resolve_root_uses_default_under_data_dir() {
