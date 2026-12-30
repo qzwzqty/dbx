@@ -2,7 +2,8 @@
 import ToolbarSettingsList from "@/components/editor/ToolbarSettingsList.vue";
 import { TOOLBAR_SETTINGS_GROUPS, toolbarGroupOrder, replaceToolbarItemOrder, mergeToolbarItemOrder, type ToolbarSettingsGroup, type ToolbarItemKey, type ToolbarMenuItemKey } from "@/lib/settings/toolbarCustomization";
 import { SIDEBAR_HOVER_DELAY_MIN, SIDEBAR_HOVER_DELAY_MAX, normalizeSidebarHoverDelay } from "@/lib/sidebar/sidebarHoverSettings";
-import { cleanupMcpHistoryRetention, introspectionDefaultRootDir, loadMcpHistoryRetentionLimit, migrateIntrospectionRoot, saveMcpHistoryRetentionLimit } from "@/lib/backend/api";
+import { cleanupMcpHistoryRetention, introspectionDefaultRootDir, introspectionMigrationPreview, loadMcpHistoryRetentionLimit, migrateIntrospectionRoot, saveMcpHistoryRetentionLimit } from "@/lib/backend/api";
+import { formatBytes } from "@/lib/database/serverMetrics";
 import { cancelActiveIntrospectionTasks, startIntrospectionForAllConnections } from "@/lib/introspection/introspectionRunner";
 import { HISTORY_RETENTION_LIMITS, useHistoryRetentionSetting } from "@/composables/useHistoryRetentionSetting";
 import { appUpdateCheckError, deriveAppUpdateStatus } from "@/composables/useAppUpdater";
@@ -265,7 +266,7 @@ import {
   type WebDavConfig,
   type S3Config,
 } from "@/lib/backend/api";
-import type { DesktopSettings } from "@/lib/backend/tauri";
+import type { DesktopSettings, IntrospectionRootMigrationPreview, IntrospectionRootMigrationProgress } from "@/lib/backend/tauri";
 import {
   MAX_SNIPPET_AUTO_UPLOAD_INTERVAL_MINUTES,
   normalizedSnippetAutoUploadInterval,
@@ -963,6 +964,8 @@ const editOutdatedDdlWarning = ref(settingsStore.desktopSettings.warn_outdated_d
 const defaultIntrospectionRootDir = ref("");
 const cacheSchemeConfirmOpen = ref(false);
 const rootMigrationConfirmOpen = ref(false);
+const rootMigrationPreview = ref<IntrospectionRootMigrationPreview | null>(null);
+const rootMigrationProgress = ref<IntrospectionRootMigrationProgress | null>(null);
 const introspectionRootMigrating = ref(false);
 const debugLogCopied = ref(false);
 const debugLogDownloaded = ref(false);
@@ -3151,6 +3154,30 @@ const cacheSchemeSwitchMessage = computed(() => (editMetadataCacheScheme.value =
 
 const rootMigrationFrom = computed(() => settingsStore.desktopSettings.introspection_root_dir?.trim() || defaultIntrospectionRootDir.value || t("settings.introspectionRootDirDefault"));
 const rootMigrationTo = computed(() => editIntrospectionRootDir.value.trim() || defaultIntrospectionRootDir.value || t("settings.introspectionRootDirDefault"));
+const rootMigrationMessage = computed(() => {
+  const preview = rootMigrationPreview.value;
+  if (preview) {
+    return t("settings.introspectionRootDirMigrateMessageStats", {
+      from: rootMigrationFrom.value,
+      to: rootMigrationTo.value,
+      count: preview.connectionCount,
+      size: formatBytes(preview.totalBytes),
+    });
+  }
+  return t("settings.introspectionRootDirMigrateMessage", { from: rootMigrationFrom.value, to: rootMigrationTo.value });
+});
+const rootMigrationProgressText = computed(() => {
+  const progress = rootMigrationProgress.value;
+  if (!progress || progress.phase === "preparing") return t("settings.introspectionRootDirMigratePreparing");
+  if (progress.phase === "moving" && progress.total > 0) {
+    return t("settings.introspectionRootDirMigrateProgress", {
+      current: progress.current ?? "",
+      completed: Math.min(progress.total, progress.completed + 1),
+      total: progress.total,
+    });
+  }
+  return t("settings.introspectionRootDirMigrateInProgress");
+});
 
 async function persistSettings(): Promise<boolean> {
   if (hasApplyBlocker.value) return false;
@@ -3161,22 +3188,33 @@ async function persistSettings(): Promise<boolean> {
     const confirmed = await waitForCacheSchemeConfirm();
     if (!confirmed) return false;
   }
+  let migrationTargetRoot = "";
   if (rootChanged) {
+    migrationTargetRoot = editIntrospectionRootDir.value.trim();
+    if (!migrationTargetRoot) {
+      migrationTargetRoot = defaultIntrospectionRootDir.value || (await introspectionDefaultRootDir());
+    }
+    rootMigrationPreview.value = null;
+    try {
+      rootMigrationPreview.value = await introspectionMigrationPreview(migrationTargetRoot);
+    } catch {
+      rootMigrationPreview.value = null;
+    }
     const confirmed = await waitForRootMigrationConfirm();
     if (!confirmed) return false;
   }
   if (rootChanged) {
     cancelActiveIntrospectionTasks();
+    rootMigrationProgress.value = null;
     introspectionRootMigrating.value = true;
     try {
-      let targetRoot = editIntrospectionRootDir.value.trim();
-      if (!targetRoot) {
-        targetRoot = defaultIntrospectionRootDir.value || (await introspectionDefaultRootDir());
-      }
-      const result = await migrateIntrospectionRoot(targetRoot);
+      const result = await migrateIntrospectionRoot(migrationTargetRoot, (progress) => {
+        rootMigrationProgress.value = progress;
+      });
       toast(t("settings.introspectionRootDirMigrateSuccess", { count: result.moved }));
     } finally {
       introspectionRootMigrating.value = false;
+      rootMigrationProgress.value = null;
     }
   }
   await persistSettingsNow();
@@ -15675,7 +15713,7 @@ LIMIT 100;</pre>
         <DialogHeader>
           <DialogTitle>{{ t("settings.introspectionRootDirMigrateTitle") }}</DialogTitle>
         </DialogHeader>
-        <p class="text-sm text-muted-foreground">{{ t("settings.introspectionRootDirMigrateMessage", { from: rootMigrationFrom, to: rootMigrationTo }) }}</p>
+        <p class="text-sm text-muted-foreground">{{ rootMigrationMessage }}</p>
         <DialogFooter class="gap-2">
           <Button variant="outline" size="sm" @click="resolveRootMigrationConfirm(false)">{{ t("common.cancel") }}</Button>
           <Button size="sm" @click="resolveRootMigrationConfirm(true)">{{ t("settings.introspectionRootDirMigrateConfirm") }}</Button>
@@ -15686,7 +15724,7 @@ LIMIT 100;</pre>
     <div v-if="introspectionRootMigrating" class="fixed inset-0 z-[200] flex items-center justify-center bg-background/80 backdrop-blur-sm" role="alert" aria-live="assertive">
       <div class="flex items-center gap-2 rounded-md border bg-background px-4 py-3 text-sm shadow-lg">
         <Loader2 class="h-4 w-4 animate-spin" />
-        <span>{{ t("settings.introspectionRootDirMigrateInProgress") }}</span>
+        <span>{{ rootMigrationProgressText }}</span>
       </div>
     </div>
 
