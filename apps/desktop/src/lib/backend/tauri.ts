@@ -496,6 +496,14 @@ export interface OpenIntrospectionObjectRequest {
   observedAtMs?: number | null;
 }
 
+export interface OpenIntrospectionTouchRequest {
+  connectionId: string;
+  database: string;
+  schema: string;
+  name: string;
+  objectType: string;
+}
+
 export interface OpenIntrospectionObjectResult {
   written: boolean;
   skipped: boolean;
@@ -1131,10 +1139,23 @@ export async function introspectionDefaultRootDir(): Promise<string> {
   return invoke("introspection_default_root_dir");
 }
 
-export async function startIntrospection(connectionId: string, database: string | null, schemas: string[] | null, taskId: string, onProgress: (progress: IntrospectionProgress) => void): Promise<IntrospectionRunResult> {
+export async function startIntrospection(connectionId: string, database: string | null, schemas: string[] | null, taskId: string, onProgress: (progress: IntrospectionProgress) => void, forceFull = false): Promise<IntrospectionRunResult> {
   const channel = new Channel<IntrospectionProgress>();
   channel.onmessage = onProgress;
-  return invoke("introspection_start", { connectionId, database, schemas, taskId, onProgress: channel });
+  return invoke("introspection_start", { connectionId, database, schemas, taskId, onProgress: channel, forceFull });
+}
+
+export async function introspectionGitAvailable(): Promise<{ available: boolean; error?: string }> {
+  try {
+    await invoke("introspection_git_available");
+    return { available: true };
+  } catch (error) {
+    return { available: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export async function takeIntrospectionGitError(connectionId: string): Promise<string | null> {
+  return invoke("introspection_take_git_error", { connectionId });
 }
 
 export async function cancelIntrospection(taskId: string): Promise<boolean> {
@@ -1143,6 +1164,10 @@ export async function cancelIntrospection(taskId: string): Promise<boolean> {
 
 export async function writeOpenIntrospectionObject(request: OpenIntrospectionObjectRequest): Promise<OpenIntrospectionObjectResult> {
   return invoke("introspection_write_open_object", { request });
+}
+
+export async function touchOpenIntrospectionObject(request: OpenIntrospectionTouchRequest): Promise<void> {
+  return invoke("introspection_touch_open_object", { request });
 }
 
 export async function fetchFreshObjectSource(request: FreshObjectSourceRequest): Promise<FreshObjectSourceResult> {

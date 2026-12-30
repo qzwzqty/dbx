@@ -5,6 +5,7 @@ import type { MetadataCacheInvalidation } from "./metadataResultCache";
 import type { ObjectDdlRequest } from "./objectDdlCache";
 import { toObjectCacheInvalidationError, type ObjectCacheInvalidationOptions } from "./objectCacheInvalidationError";
 import { getMetadataRuntimeCache, invalidateMetadataRuntimeCachePrefix, recordMetadataCacheL2Hit, recordMetadataCacheRemoteMiss, setMetadataRuntimeCache } from "./metadataRuntimeCache";
+import { touchOpenedObjectMetadata } from "@/lib/introspection/writeOnOpen";
 
 const OBJECT_METADATA_CACHE_PREFIX = "object-meta:v1";
 const MAX_PERSISTED_METADATA_CHARS = 5 * 1024 * 1024;
@@ -128,7 +129,17 @@ function invalidatePersistedPrefix(prefix: string): Promise<void> {
 export async function loadObjectMetadataFacet<T>(request: ObjectMetadataRequest, facet: ObjectMetadataFacet, loader: () => Promise<T>, options?: { force?: boolean }): Promise<{ value: T; cacheStatus: "memory" | "disk" | "remote" }> {
   const token = activeLoads.begin(facetKey(request, facet));
   try {
-    return await waitForMetadata(loadObjectMetadataFacetInternal(request, facet, loader, token.controller.signal, options), metadataLoadBudgetMs(request.queryTimeoutSecs), token.controller.signal);
+    const result = await waitForMetadata(loadObjectMetadataFacetInternal(request, facet, loader, token.controller.signal, options), metadataLoadBudgetMs(request.queryTimeoutSecs), token.controller.signal);
+    if (result.cacheStatus === "remote") {
+      touchOpenedObjectMetadata({
+        connectionId: request.connectionId,
+        database: request.database,
+        schema: request.schema,
+        name: request.tableName,
+        objectType: request.objectType ?? "TABLE",
+      });
+    }
+    return result;
   } catch (error) {
     token.controller.abort(error);
     throw error;

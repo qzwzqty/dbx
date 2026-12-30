@@ -186,6 +186,7 @@ import type {
   IntrospectionRootMigrationResult,
   OpenIntrospectionObjectRequest,
   OpenIntrospectionObjectResult,
+  OpenIntrospectionTouchRequest,
   FreshObjectSourceRequest,
   FreshObjectSourceResult,
   McpGlobalPolicy,
@@ -2770,7 +2771,7 @@ export async function introspectionDefaultRootDir(): Promise<string> {
   return "";
 }
 
-export async function startIntrospection(_connectionId: string, _database: string | null, _schemas: string[] | null, _taskId: string, _onProgress: (progress: IntrospectionProgress) => void): Promise<IntrospectionRunResult> {
+export async function startIntrospection(_connectionId: string, _database: string | null, _schemas: string[] | null, _taskId: string, _onProgress: (progress: IntrospectionProgress) => void, _forceFull?: boolean): Promise<IntrospectionRunResult> {
   throw new Error("introspectionDesktopOnly");
 }
 
@@ -2782,8 +2783,18 @@ export async function writeOpenIntrospectionObject(_request: OpenIntrospectionOb
   return { written: false, skipped: true, path: null };
 }
 
+export async function touchOpenIntrospectionObject(_request: OpenIntrospectionTouchRequest): Promise<void> {}
+
 export async function fetchFreshObjectSource(_request: FreshObjectSourceRequest): Promise<FreshObjectSourceResult> {
   throw new Error("introspectionDesktopOnly");
+}
+
+export async function introspectionGitAvailable(): Promise<{ available: boolean; error?: string }> {
+  return { available: false, error: "introspectionDesktopOnly" };
+}
+
+export async function takeIntrospectionGitError(_connectionId: string): Promise<string | null> {
+  return null;
 }
 
 export async function introspectionMigrationPreview(_newRoot: string): Promise<IntrospectionRootMigrationPreview> {

@@ -12,12 +12,14 @@ export interface IntrospectionTarget {
   database?: string | null;
   schemas?: string[] | null;
   nodeId?: string;
+  forceFull?: boolean;
 }
 
 export function startIntrospectionTask(target: IntrospectionTarget): string {
   const tracker = useExportTracker();
   const store = useConnectionStore();
   const taskId = uuid();
+  const forceFull = target.forceFull === true;
   tracker.addIntrospectionTask(taskId, target.connectionName);
   tracker.registerTaskCancelHandler(taskId, () => {
     const task = tracker.tasks.value.find((item) => item.exportId === taskId);
@@ -26,11 +28,19 @@ export function startIntrospectionTask(target: IntrospectionTarget): string {
   });
   store.setTreeNodeIntrospectionLoading(target.nodeId, true);
   void api
-    .startIntrospection(target.connectionId, target.database ?? null, target.schemas ?? null, taskId, (progress) => {
-      tracker.updateIntrospectionTask(taskId, progress);
-    })
+    .startIntrospection(
+      target.connectionId,
+      target.database ?? null,
+      target.schemas ?? null,
+      taskId,
+      (progress) => {
+        tracker.updateIntrospectionTask(taskId, progress);
+      },
+      forceFull,
+    )
     .then((result) => {
       tracker.finishIntrospectionTask(taskId, result);
+      if (forceFull && !result.cancelled) void store.refreshAllTree().catch(() => undefined);
     })
     .catch((error) => {
       tracker.failIntrospectionTask(taskId, error);
@@ -46,13 +56,14 @@ export function introspectionEnabled(): boolean {
   return isDatagripCacheScheme(useSettingsStore().desktopSettings);
 }
 
-export function startIntrospectionForNode(node: TreeNode): string | null {
+export function startIntrospectionForNode(node: TreeNode, options?: { forceFull?: boolean }): string | null {
   if (!introspectionEnabled() || !node.connectionId) return null;
   const store = useConnectionStore();
   const config = store.getConfig(node.connectionId);
   const connectionName = config?.name || node.label;
+  const forceFull = options?.forceFull === true;
   if (node.type === "connection") {
-    return startIntrospectionTask({ connectionId: node.connectionId, connectionName, nodeId: node.id });
+    return startIntrospectionTask({ connectionId: node.connectionId, connectionName, nodeId: node.id, forceFull });
   }
   if (node.type === "database") {
     return startIntrospectionTask({
@@ -60,6 +71,7 @@ export function startIntrospectionForNode(node: TreeNode): string | null {
       connectionName,
       database: node.database || null,
       nodeId: node.id,
+      forceFull,
     });
   }
   if (node.type === "schema") {
@@ -70,6 +82,7 @@ export function startIntrospectionForNode(node: TreeNode): string | null {
       database: node.database || null,
       schemas: schema ? [schema] : null,
       nodeId: node.id,
+      forceFull,
     });
   }
   return null;

@@ -8287,6 +8287,12 @@ function buildConnectionSidebarMenu(context: SidebarMenuFactoryContext): boolean
         action: () => startIntrospectionForNode(node),
         icon: RefreshCw,
       });
+      items.push({
+        sidebarActionId: "contextMenu.reintrospectForce",
+        label: t("contextMenu.reintrospectForce"),
+        action: () => startIntrospectionForNode(node, { forceFull: true }),
+        icon: RefreshCw,
+      });
     }
     const visibleFilterMenu = sidebarConnectionVisibleFilterMenu({
       canConfigureVisibleDatabases: canConfigureVisibleDatabases.value,
@@ -8590,6 +8596,12 @@ function buildDatabaseSidebarMenu(context: SidebarMenuFactoryContext): boolean {
         sidebarActionId: "contextMenu.reintrospectScope",
         label: t("contextMenu.reintrospectScope"),
         action: () => startIntrospectionForNode(node),
+        icon: RefreshCw,
+      });
+      items.push({
+        sidebarActionId: "contextMenu.reintrospectForceScope",
+        label: t("contextMenu.reintrospectForceScope"),
+        action: () => startIntrospectionForNode(node, { forceFull: true }),
         icon: RefreshCw,
       });
     }

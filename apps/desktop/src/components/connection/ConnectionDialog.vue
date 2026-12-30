@@ -456,6 +456,8 @@ const introspectionLevel = ref<"1" | "2" | "3">("1");
 const introspectionWriteOnOpen = ref(true);
 const introspectionGitEnabled = ref(false);
 const introspectionGitAutoCommit = ref(false);
+const introspectionGitAvailable = ref(true);
+const introspectionGitUnavailableError = ref("");
 const pluginFormValues = ref<Record<string, PluginFormFieldValue>>({});
 const pluginLoadError = ref("");
 const runningPluginActionId = ref<string | null>(null);
@@ -3370,9 +3372,28 @@ function connectionUpdateExternalConfigPreserved(config: Pick<ConnectionConfig, 
 function applyIntrospectionSettingsForForm(settings: { introspectionLevel: number; writeOnOpen: boolean; gitEnabled: boolean; gitAutoCommit: boolean }) {
   introspectionLevel.value = (settings.introspectionLevel === 2 || settings.introspectionLevel === 3 ? String(settings.introspectionLevel) : "1") as "1" | "2" | "3";
   introspectionWriteOnOpen.value = settings.writeOnOpen !== false;
-  introspectionGitEnabled.value = settings.gitEnabled === true;
-  introspectionGitAutoCommit.value = settings.gitAutoCommit === true;
+  introspectionGitEnabled.value = settings.gitEnabled === true && introspectionGitAvailable.value;
+  introspectionGitAutoCommit.value = introspectionGitEnabled.value && settings.gitAutoCommit === true;
 }
+
+async function checkIntrospectionGitAvailability() {
+  if (!isTauriRuntime()) return;
+  const result = await api.introspectionGitAvailable();
+  introspectionGitAvailable.value = result.available;
+  introspectionGitUnavailableError.value = result.error ?? "";
+  if (!result.available) {
+    introspectionGitEnabled.value = false;
+    introspectionGitAutoCommit.value = false;
+  }
+}
+
+watch(
+  open,
+  (isOpen) => {
+    if (isOpen) void checkIntrospectionGitAvailability();
+  },
+  { immediate: true },
+);
 
 async function loadIntrospectionLevelForConnection(connectionId: string) {
   try {
@@ -11243,14 +11264,14 @@ function openExternalUrl(url: string) {
                 <div class="grid grid-cols-4 items-center gap-4">
                   <Label for="connection-introspection-git-enabled" :class="connectionLabelSmallClass">{{ t("connection.introspectionGitEnabled") }}</Label>
                   <div class="col-span-3 flex items-center gap-3">
-                    <Switch id="connection-introspection-git-enabled" v-model="introspectionGitEnabled" />
-                    <span class="text-xs leading-5 text-muted-foreground">{{ t("connection.introspectionGitEnabledHint") }}</span>
+                    <Switch id="connection-introspection-git-enabled" v-model="introspectionGitEnabled" :disabled="!introspectionGitAvailable" />
+                    <span class="text-xs leading-5 text-muted-foreground">{{ introspectionGitAvailable ? t("connection.introspectionGitEnabledHint") : t("connection.introspectionGitUnavailable", { error: introspectionGitUnavailableError }) }}</span>
                   </div>
                 </div>
                 <div class="grid grid-cols-4 items-center gap-4">
                   <Label for="connection-introspection-git-auto-commit" :class="connectionLabelSmallClass">{{ t("connection.introspectionGitAutoCommit") }}</Label>
                   <div class="col-span-3 flex items-center gap-3">
-                    <Switch id="connection-introspection-git-auto-commit" v-model="introspectionGitAutoCommit" :disabled="!introspectionGitEnabled" />
+                    <Switch id="connection-introspection-git-auto-commit" v-model="introspectionGitAutoCommit" :disabled="!introspectionGitEnabled || !introspectionGitAvailable" />
                     <span class="text-xs leading-5 text-muted-foreground">{{ t("connection.introspectionGitAutoCommitHint") }}</span>
                   </div>
                 </div>

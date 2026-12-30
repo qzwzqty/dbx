@@ -202,12 +202,13 @@ const rowsText = (task: ExportTask) => {
     };
     const phaseCode = task.introspectionPhase ?? "enumerating";
     const phase = phaseKey[phaseCode] ? t(phaseKey[phaseCode]) : phaseCode;
+    const mode = task.introspectionMode === "incremental" ? t("exportProgress.introspectionModeIncremental") : task.introspectionMode === "full" ? t("exportProgress.introspectionModeFull") : "";
     const level = task.introspectionLevel ? t("exportProgress.introspectionLevelBadge", { level: task.introspectionLevel }) : "";
     const total = task.introspectionTotal ?? 0;
     const count = total > 0 ? t("exportProgress.introspectionObjectsCount", { current: (task.introspectionCompleted ?? 0).toLocaleString(), total: total.toLocaleString() }) : "";
     const warnings = (task.introspectionWarnings?.length ?? 0) > 0 ? t("exportProgress.introspectionWarnings", { count: task.introspectionWarnings!.length }) : "";
     const current = task.status === "Running" ? (task.introspectionCurrent ?? "") : "";
-    return [phase, level, count, current, warnings].filter(Boolean).join(" · ");
+    return [phase, mode, level, count, current, warnings].filter(Boolean).join(" · ");
   }
   if (task.kind === "database-export") {
     if (task.overallPercent !== undefined) return `${task.overallPercent}%`;
