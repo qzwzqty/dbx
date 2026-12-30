@@ -774,6 +774,191 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
     }
 }
 
+const ORACLE_SYSTEM_SCHEMA_NAMES: &[&str] = &[
+    "anonymous",
+    "appqossys",
+    "audsys",
+    "ctxsys",
+    "dbsnmp",
+    "dvf",
+    "dvsys",
+    "exfsys",
+    "flows_files",
+    "gsmadmin_internal",
+    "mddata",
+    "mdsys",
+    "mgmt_view",
+    "olapsys",
+    "orddata",
+    "ordplugins",
+    "ordsys",
+    "outln",
+    "owbsys",
+    "remote_scheduler_agent",
+    "si_informtn_schema",
+    "sys",
+    "sysback",
+    "sysdg",
+    "syskm",
+    "system",
+    "wmsys",
+    "xdb",
+    "xs$null",
+];
+const OCEANBASE_ORACLE_EXTRA_SYSTEM_SCHEMA_NAMES: &[&str] = &[
+    "apex_public_user",
+    "dbsfwuser",
+    "dgpdb_int",
+    "dip",
+    "ggsys",
+    "gsmcatuser",
+    "gsmrootuser",
+    "gsmuser",
+    "lbacsys",
+    "ojvmsys",
+    "ops$oracle",
+    "oracle_ocm",
+    "pdbadmin",
+    "sysbackup",
+    "sysman",
+    "sysrac",
+];
+const DAMENG_SYSTEM_SCHEMA_NAMES: &[&str] = &[
+    "_sys_statistics",
+    "ctisys",
+    "dba",
+    "sys",
+    "sys_dba",
+    "sys_phm",
+    "sysauditor",
+    "sysdba",
+    "sysdbo",
+    "syssso",
+    "system",
+];
+
+fn uses_connection_root_schema_type(db_type: DatabaseType, jdbc_hint: Option<JdbcDialectHint>) -> bool {
+    matches!(db_type, DatabaseType::Oracle | DatabaseType::OceanbaseOracle | DatabaseType::Dameng)
+        || matches!(jdbc_hint, Some(JdbcDialectHint::Oracle | JdbcDialectHint::OceanbaseOracle))
+}
+
+fn uses_connection_root_schema(config: &ConnectionConfig) -> bool {
+    uses_connection_root_schema_type(config.db_type, crate::models::connection::jdbc_dialect_hint(config))
+}
+
+fn effective_root_schema_type(config: &ConnectionConfig) -> DatabaseType {
+    if config.db_type == DatabaseType::Jdbc {
+        match crate::models::connection::jdbc_dialect_hint(config) {
+            Some(JdbcDialectHint::Oracle) => DatabaseType::Oracle,
+            Some(JdbcDialectHint::OceanbaseOracle) => DatabaseType::OceanbaseOracle,
+            None => DatabaseType::Jdbc,
+        }
+    } else {
+        config.db_type
+    }
+}
+
+fn is_system_root_schema(db_type: DatabaseType, schema: &str) -> bool {
+    let normalized = schema.to_ascii_lowercase();
+    match db_type {
+        DatabaseType::Oracle => ORACLE_SYSTEM_SCHEMA_NAMES.contains(&normalized.as_str()),
+        DatabaseType::OceanbaseOracle => {
+            ORACLE_SYSTEM_SCHEMA_NAMES.contains(&normalized.as_str())
+                || OCEANBASE_ORACLE_EXTRA_SYSTEM_SCHEMA_NAMES.contains(&normalized.as_str())
+                || normalized.starts_with("apex_")
+                || normalized.starts_with("flows_")
+                || normalized.contains('$')
+        }
+        DatabaseType::Dameng => DAMENG_SYSTEM_SCHEMA_NAMES.contains(&normalized.as_str()),
+        _ => false,
+    }
+}
+
+fn visible_database_filter_enabled(visible_databases: Option<&[String]>, visible_patterns: Option<&[String]>) -> bool {
+    visible_databases.is_some()
+        || visible_patterns.is_some_and(|patterns| patterns.iter().any(|pattern| !pattern.trim().is_empty()))
+}
+
+fn visible_pattern_matches(name: &str, pattern: &str) -> bool {
+    let name: Vec<char> = name.chars().collect();
+    let pattern: Vec<char> = pattern.trim().chars().collect();
+    let (mut name_index, mut pattern_index) = (0usize, 0usize);
+    let mut star_index: Option<usize> = None;
+    let mut star_name_index = 0usize;
+    while name_index < name.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == '_' || pattern[pattern_index] == name[name_index])
+        {
+            pattern_index += 1;
+            name_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == '%' {
+            star_index = Some(pattern_index);
+            pattern_index += 1;
+            star_name_index = name_index;
+        } else if let Some(star) = star_index {
+            pattern_index = star + 1;
+            star_name_index += 1;
+            name_index = star_name_index;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == '%' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+fn filter_visible_database_names(
+    names: Vec<String>,
+    visible_databases: Option<&[String]>,
+    visible_patterns: Option<&[String]>,
+) -> Vec<String> {
+    if !visible_database_filter_enabled(visible_databases, visible_patterns) {
+        return names;
+    }
+    let exact: HashSet<&str> = visible_databases.unwrap_or(&[]).iter().map(String::as_str).collect();
+    let patterns: Vec<&str> =
+        visible_patterns.unwrap_or(&[]).iter().map(|pattern| pattern.trim()).filter(|p| !p.is_empty()).collect();
+    names
+        .into_iter()
+        .filter(|name| {
+            exact.contains(name.as_str()) || patterns.iter().any(|pattern| visible_pattern_matches(name, pattern))
+        })
+        .collect()
+}
+
+fn filter_root_schema_names(
+    available: Vec<String>,
+    explicit_visible_schemas: Option<&[String]>,
+    visible_databases: Option<&[String]>,
+    visible_patterns: Option<&[String]>,
+    show_system_schemas: bool,
+    username: &str,
+    db_type: DatabaseType,
+) -> Vec<String> {
+    let available: Vec<String> = available.into_iter().filter(|name| !name.trim().is_empty()).collect();
+    if let Some(selected) = explicit_visible_schemas {
+        let selected: HashSet<&str> = selected.iter().map(String::as_str).collect();
+        return available.into_iter().filter(|name| selected.contains(name.as_str())).collect();
+    }
+    if visible_database_filter_enabled(visible_databases, visible_patterns) {
+        return filter_visible_database_names(available, visible_databases, visible_patterns);
+    }
+    if show_system_schemas {
+        return available;
+    }
+    let current = username.trim().to_ascii_lowercase();
+    let current_user_part = current.split('@').next().unwrap_or("").to_string();
+    available
+        .into_iter()
+        .filter(|name| {
+            let normalized = name.to_ascii_lowercase();
+            normalized == current || normalized == current_user_part || !is_system_root_schema(db_type, name)
+        })
+        .collect()
+}
+
 async fn resolved_databases(
     state: &AppState,
     config: &ConnectionConfig,
@@ -790,23 +975,79 @@ async fn resolved_databases(
             Vec::new()
         }
     };
-    if let Some(visible) = config.visible_databases.as_ref().filter(|items| !items.is_empty()) {
-        let visible: HashSet<String> = visible.iter().cloned().collect();
-        databases.retain(|database| visible.contains(database));
-    }
     if databases.is_empty() {
         databases.push(config.database.clone().unwrap_or_default());
     }
-    databases
+    filter_visible_database_names(
+        databases,
+        config.visible_databases.as_deref(),
+        config.visible_database_patterns.as_deref(),
+    )
 }
 
-fn uses_connection_root_schema_type(db_type: DatabaseType, jdbc_hint: Option<JdbcDialectHint>) -> bool {
-    matches!(db_type, DatabaseType::Oracle | DatabaseType::OceanbaseOracle | DatabaseType::Dameng)
-        || matches!(jdbc_hint, Some(JdbcDialectHint::Oracle | JdbcDialectHint::OceanbaseOracle))
+async fn resolve_connection_root_schemas(
+    state: &AppState,
+    config: &ConnectionConfig,
+    selected_database: Option<String>,
+    selected_schemas: Option<Vec<String>>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    if let Some(schemas) = selected_schemas.filter(|items| !items.is_empty()) {
+        return schemas;
+    }
+    if let Some(database) = selected_database.filter(|value| !value.trim().is_empty()) {
+        return vec![database];
+    }
+    let effective_database = config.database.as_deref().unwrap_or("");
+    let available = match schema::list_schemas_core(state, &config.id, effective_database).await {
+        Ok(items) => items,
+        Err(error) => {
+            push_warning(warnings, format!("schema enumeration failed for {effective_database}: {error}"));
+            return Vec::new();
+        }
+    };
+    let filter_database = if effective_database == "_" { "" } else { effective_database };
+    let explicit_visible_schemas = config
+        .visible_schemas
+        .as_ref()
+        .and_then(|map| map.get(filter_database).or_else(|| map.get(effective_database)));
+    filter_root_schema_names(
+        available,
+        explicit_visible_schemas.map(Vec::as_slice),
+        config.visible_databases.as_deref(),
+        config.visible_database_patterns.as_deref(),
+        config.show_system_schemas,
+        &config.username,
+        effective_root_schema_type(config),
+    )
 }
 
-fn uses_connection_root_schema(config: &ConnectionConfig) -> bool {
-    uses_connection_root_schema_type(config.db_type, crate::models::connection::jdbc_dialect_hint(config))
+async fn resolve_introspection_scopes(
+    state: &AppState,
+    config: &ConnectionConfig,
+    selected_database: Option<String>,
+    selected_schemas: Option<Vec<String>>,
+    warnings: &mut Vec<String>,
+) -> Vec<(String, String)> {
+    if uses_connection_root_schema(config) {
+        // Oracle/Dameng/OceanBase Oracle expose schemas directly below the
+        // connection, so the schema filter (not list_databases) defines the
+        // introspection scope. Never expand to every ALL_USERS row.
+        return resolve_connection_root_schemas(state, config, selected_database, selected_schemas, warnings)
+            .await
+            .into_iter()
+            .map(|schema_name| (schema_name.clone(), schema_name))
+            .collect();
+    }
+    let databases = resolved_databases(state, config, selected_database, warnings).await;
+    let mut scopes: Vec<(String, String)> = Vec::new();
+    for database in databases {
+        let schemas = resolved_schemas(state, config, &database, selected_schemas.clone(), warnings).await;
+        for schema_name in schemas {
+            scopes.push((database.clone(), schema_name));
+        }
+    }
+    scopes
 }
 
 async fn resolved_schemas(
@@ -819,21 +1060,21 @@ async fn resolved_schemas(
     if let Some(schemas) = selected_schemas.filter(|items| !items.is_empty()) {
         return schemas;
     }
-    // Oracle/Dameng/OceanBase Oracle expose schemas directly below the
-    // connection: the database list already is the filtered schema list. Asking
-    // list_schemas here would return every ALL_USERS row (SYS, SYSTEM, XDB, ...)
-    // for each database and make introspection crawl through system schemas.
-    if uses_connection_root_schema(config) {
-        return vec![database.to_string()];
+    let mut schemas: Vec<String> = match schema::list_schemas_core(state, &config.id, database).await {
+        Ok(items) => items.into_iter().filter(|schema| !schema.trim().is_empty()).collect(),
+        Err(error) => {
+            push_warning(warnings, format!("schema enumeration failed for {database}: {error}"));
+            Vec::new()
+        }
+    };
+    let filter_database = if database == "_" { "" } else { database };
+    if let Some(visible) =
+        config.visible_schemas.as_ref().and_then(|map| map.get(filter_database).or_else(|| map.get(database)))
+    {
+        let visible: HashSet<&str> = visible.iter().map(String::as_str).collect();
+        schemas.retain(|schema| visible.contains(schema.as_str()));
+        return schemas;
     }
-    let schemas: Vec<String> =
-        match schema::list_schemas_core_with_visible_filter(state, &config.id, database, true).await {
-            Ok(items) => items.into_iter().filter(|schema| !schema.trim().is_empty()).collect(),
-            Err(error) => {
-                push_warning(warnings, format!("schema enumeration failed for {database}: {error}"));
-                Vec::new()
-            }
-        };
     if !schemas.is_empty() {
         return schemas;
     }
@@ -843,77 +1084,43 @@ async fn resolved_schemas(
     vec![String::new()]
 }
 
-async fn plan_objects(
+async fn list_scope_objects(
     state: &AppState,
     config: &ConnectionConfig,
-    selected_database: Option<String>,
-    selected_schemas: Option<Vec<String>>,
-    cancel: &AtomicBool,
+    database: &str,
+    schema_name: &str,
+    seen_keys: &mut HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Vec<PlannedObject> {
-    let databases = resolved_databases(state, config, selected_database, warnings).await;
-    let mut scopes: Vec<(String, String)> = Vec::new();
-    for database in databases {
-        if cancel.load(Ordering::SeqCst) {
-            return Vec::new();
-        }
-        let schemas = resolved_schemas(state, config, &database, selected_schemas.clone(), warnings).await;
-        for schema_name in schemas {
-            scopes.push((database.clone(), schema_name));
-        }
-    }
-    let scope_count = scopes.len();
-    let mut results: Vec<Option<(String, String, Result<Vec<ObjectInfo>, String>)>> =
-        (0..scope_count).map(|_| None).collect();
-    let stream =
-        futures::stream::iter(scopes.into_iter().enumerate().map(|(index, (database, schema_name))| async move {
-            if cancel.load(Ordering::SeqCst) {
-                return (index, database, schema_name, Err("cancelled".to_string()));
-            }
-            let result =
-                schema::list_objects_core(state, &config.id, &database, &schema_name, None, None, None, None, None)
-                    .await;
-            (index, database, schema_name, result)
-        }))
-        .buffer_unordered(MAX_INTROSPECTION_CONCURRENCY);
-    futures::pin_mut!(stream);
-    while let Some((index, database, schema_name, result)) = stream.next().await {
-        if cancel.load(Ordering::SeqCst) {
-            return Vec::new();
-        }
-        results[index] = Some((database, schema_name, result));
-    }
-    let mut planned: Vec<PlannedObject> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for (database, schema_name, result) in results.into_iter().flatten() {
-        match result {
-            Ok(objects) => {
-                for info in objects {
-                    let object_type = normalized_object_type(&info.object_type);
-                    if object_type.is_empty() {
-                        continue;
-                    }
-                    let signature =
-                        info.signature.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
-                    let key = object_key(&database, &schema_name, &object_type, &info.name, signature.as_deref());
-                    if !seen.insert(key.clone()) {
-                        continue;
-                    }
-                    planned.push(PlannedObject {
-                        fetch: fetch_kind_for(&object_type),
-                        info,
-                        database: database.clone(),
-                        schema: schema_name.clone(),
-                        object_type,
-                        key,
-                    });
-                }
-            }
+    let objects =
+        match schema::list_objects_core(state, &config.id, database, schema_name, None, None, None, None, None).await {
+            Ok(objects) => objects,
             Err(error) => {
-                let scope = if schema_name.is_empty() { database.clone() } else { format!("{database}.{schema_name}") };
+                let scope =
+                    if schema_name.is_empty() { database.to_string() } else { format!("{database}.{schema_name}") };
                 push_warning(warnings, format!("object enumeration failed for {scope}: {error}"));
+                return Vec::new();
             }
+        };
+    let mut planned = Vec::new();
+    for info in objects {
+        let object_type = normalized_object_type(&info.object_type);
+        if object_type.is_empty() {
+            continue;
         }
+        let signature = info.signature.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+        let key = object_key(database, schema_name, &object_type, &info.name, signature.as_deref());
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        planned.push(PlannedObject {
+            fetch: fetch_kind_for(&object_type),
+            info,
+            database: database.to_string(),
+            schema: schema_name.to_string(),
+            object_type,
+            key,
+        });
     }
     planned
 }
@@ -1061,10 +1268,8 @@ pub async fn run_introspection(
     }
 
     emit_progress!("enumerating", None, None, 0, 0, None, false);
-    let planned = plan_objects(state, &config, selected_database, selected_schemas, &cancel, &mut warnings).await;
-    let total = planned.len();
+    let scopes = resolve_introspection_scopes(state, &config, selected_database, selected_schemas, &mut warnings).await;
     let mut cancelled = cancel.load(Ordering::SeqCst);
-    emit_progress!("enumerating", None, None, 0, total, None, cancelled);
 
     let mut written = 0usize;
     let mut skipped = 0usize;
@@ -1072,334 +1277,371 @@ pub async fn run_introspection(
     let mut removed = 0usize;
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut completed = 0usize;
+    let mut total = 0usize;
 
-    let prepared_items = {
-        let mut items = Vec::with_capacity(total);
-        for planned_object in planned {
-            seen_keys.insert(planned_object.key.clone());
-            let current_object = if planned_object.schema.is_empty() {
-                format!("{}.{}", planned_object.database, planned_object.info.name)
-            } else {
-                format!("{}.{}.{}", planned_object.database, planned_object.schema, planned_object.info.name)
-            };
-            let signature = planned_object
-                .info
-                .signature
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-
-            let wants_file = match planned_object.fetch.as_ref() {
-                Some(FetchKind::Table) => level >= 2,
-                Some(FetchKind::Source(_)) => {
-                    level >= 3 || (level >= 2 && is_structural_object(&planned_object.object_type))
-                }
-                None => false,
-            };
-            let fetch_plan = if wants_file { planned_object.fetch.clone() } else { None };
-            let relative_path = if wants_file {
-                relative_object_path(
-                    &planned_object.object_type,
-                    &planned_object.database,
-                    &planned_object.schema,
-                    &planned_object.info.name,
-                    signature.as_deref(),
-                )
-            } else {
-                None
-            };
-            let previous_entry = manifest.objects.get(&planned_object.key).cloned();
-            let next_entry = ManifestObject {
-                object_type: planned_object.object_type.clone(),
-                database: planned_object.database.clone(),
-                schema: planned_object.schema.clone(),
-                name: planned_object.info.name.clone(),
-                signature: signature.clone(),
-                path: None,
-                hash: None,
-                level,
-            };
-            let timestamp = planned_object
-                .info
-                .updated_at
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-            let timestamp_unchanged = incremental
-                && timestamp.as_deref().is_some_and(|value| {
-                    previous_timestamps.get(&planned_object.key).map(String::as_str) == Some(value)
-                });
-            let skip_entry_ok = match (relative_path.as_deref(), previous_entry.as_ref()) {
-                (Some(relative), Some(previous)) => {
-                    previous.level == level
-                        && previous.path.as_deref() == Some(relative)
-                        && previous.hash.as_deref().is_some_and(|hash| {
-                            safe_join(&connection_dir, relative).and_then(|path| disk_content_hash(&path)).as_deref()
-                                == Some(hash)
-                        })
-                }
-                (None, Some(previous)) => previous.level == level && previous.path.is_none(),
-                _ => false,
-            };
-            items.push(PreparedIntrospectionItem {
-                planned_object,
-                current_object,
-                signature,
-                fetch_plan,
-                relative_path,
-                previous_entry,
-                next_entry,
-                timestamp,
-                skip_unchanged: timestamp_unchanged && skip_entry_ok,
-            });
+    for (database, schema_name) in scopes {
+        if cancelled || cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
         }
-        items
-    };
-
-    let cancel_for_stream = cancel.clone();
-    let stream = futures::stream::iter(prepared_items.into_iter().map(move |item| {
-        let cancel = cancel_for_stream.clone();
-        async move {
-            if item.skip_unchanged {
-                return IntrospectionItemOutcome {
-                    item,
-                    outcome: IntrospectionFetchOutcome::SkippedUnchanged,
-                    _inflight_guard: None,
-                };
-            }
-            let Some(fetch) = item.fetch_plan.clone() else {
-                return IntrospectionItemOutcome {
-                    item,
-                    outcome: IntrospectionFetchOutcome::NoFile,
-                    _inflight_guard: None,
-                };
-            };
-            if cancel.load(Ordering::SeqCst) {
-                return IntrospectionItemOutcome {
-                    item,
-                    outcome: IntrospectionFetchOutcome::Cancelled,
-                    _inflight_guard: None,
-                };
-            }
-            let inflight_guard = if item.relative_path.is_some() {
-                Some(begin_inflight_object(connection_id, &item.planned_object.key))
-            } else {
-                None
-            };
-            let fetch_result = fetch_source(
-                state,
-                connection_id,
-                &item.planned_object.database,
-                &item.planned_object.schema,
-                &item.planned_object.info.name,
-                item.signature.as_deref(),
-                fetch,
-            )
-            .await;
-            let outcome = match fetch_result {
-                Ok(source) => IntrospectionFetchOutcome::Fetched { source, observed_at_ms: now_epoch_ms() },
-                Err(error) => IntrospectionFetchOutcome::Failed(error),
-            };
-            IntrospectionItemOutcome { item, outcome, _inflight_guard: inflight_guard }
-        }
-    }))
-    .buffer_unordered(MAX_INTROSPECTION_CONCURRENCY);
-    futures::pin_mut!(stream);
-
-    while let Some(IntrospectionItemOutcome { item, outcome, _inflight_guard }) = stream.next().await {
+        let scope_display = if database == schema_name {
+            schema_name.clone()
+        } else if schema_name.is_empty() {
+            database.clone()
+        } else {
+            format!("{database}.{schema_name}")
+        };
+        emit_progress!(
+            "enumerating",
+            Some(database.clone()),
+            Some(schema_name.clone()),
+            completed,
+            0,
+            Some(scope_display),
+            cancelled,
+        );
+        let planned = list_scope_objects(state, &config, &database, &schema_name, &mut seen_keys, &mut warnings).await;
         if cancel.load(Ordering::SeqCst) {
             cancelled = true;
             break;
         }
-        let PreparedIntrospectionItem {
-            planned_object,
-            current_object,
-            signature: _,
-            fetch_plan: _,
-            relative_path,
-            previous_entry,
-            mut next_entry,
-            timestamp,
-            skip_unchanged: _,
-        } = item;
-        match outcome {
-            IntrospectionFetchOutcome::Cancelled => {
+        total += planned.len();
+        if planned.is_empty() {
+            continue;
+        }
+
+        let prepared_items = {
+            let mut items = Vec::with_capacity(planned.len());
+            for planned_object in planned {
+                let current_object = if planned_object.schema.is_empty() {
+                    format!("{}.{}", planned_object.database, planned_object.info.name)
+                } else {
+                    format!("{}.{}.{}", planned_object.database, planned_object.schema, planned_object.info.name)
+                };
+                let signature = planned_object
+                    .info
+                    .signature
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+
+                let wants_file = match planned_object.fetch.as_ref() {
+                    Some(FetchKind::Table) => level >= 2,
+                    Some(FetchKind::Source(_)) => {
+                        level >= 3 || (level >= 2 && is_structural_object(&planned_object.object_type))
+                    }
+                    None => false,
+                };
+                let fetch_plan = if wants_file { planned_object.fetch.clone() } else { None };
+                let relative_path = if wants_file {
+                    relative_object_path(
+                        &planned_object.object_type,
+                        &planned_object.database,
+                        &planned_object.schema,
+                        &planned_object.info.name,
+                        signature.as_deref(),
+                    )
+                } else {
+                    None
+                };
+                let previous_entry = manifest.objects.get(&planned_object.key).cloned();
+                let next_entry = ManifestObject {
+                    object_type: planned_object.object_type.clone(),
+                    database: planned_object.database.clone(),
+                    schema: planned_object.schema.clone(),
+                    name: planned_object.info.name.clone(),
+                    signature: signature.clone(),
+                    path: None,
+                    hash: None,
+                    level,
+                };
+                let timestamp = planned_object
+                    .info
+                    .updated_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                let timestamp_unchanged = incremental
+                    && timestamp.as_deref().is_some_and(|value| {
+                        previous_timestamps.get(&planned_object.key).map(String::as_str) == Some(value)
+                    });
+                let skip_entry_ok = match (relative_path.as_deref(), previous_entry.as_ref()) {
+                    (Some(relative), Some(previous)) => {
+                        previous.level == level
+                            && previous.path.as_deref() == Some(relative)
+                            && previous.hash.as_deref().is_some_and(|hash| {
+                                safe_join(&connection_dir, relative)
+                                    .and_then(|path| disk_content_hash(&path))
+                                    .as_deref()
+                                    == Some(hash)
+                            })
+                    }
+                    (None, Some(previous)) => previous.level == level && previous.path.is_none(),
+                    _ => false,
+                };
+                items.push(PreparedIntrospectionItem {
+                    planned_object,
+                    current_object,
+                    signature,
+                    fetch_plan,
+                    relative_path,
+                    previous_entry,
+                    next_entry,
+                    timestamp,
+                    skip_unchanged: timestamp_unchanged && skip_entry_ok,
+                });
+            }
+            items
+        };
+
+        let cancel_for_stream = cancel.clone();
+        let stream = futures::stream::iter(prepared_items.into_iter().map(move |item| {
+            let cancel = cancel_for_stream.clone();
+            async move {
+                if item.skip_unchanged {
+                    return IntrospectionItemOutcome {
+                        item,
+                        outcome: IntrospectionFetchOutcome::SkippedUnchanged,
+                        _inflight_guard: None,
+                    };
+                }
+                let Some(fetch) = item.fetch_plan.clone() else {
+                    return IntrospectionItemOutcome {
+                        item,
+                        outcome: IntrospectionFetchOutcome::NoFile,
+                        _inflight_guard: None,
+                    };
+                };
+                if cancel.load(Ordering::SeqCst) {
+                    return IntrospectionItemOutcome {
+                        item,
+                        outcome: IntrospectionFetchOutcome::Cancelled,
+                        _inflight_guard: None,
+                    };
+                }
+                let inflight_guard = if item.relative_path.is_some() {
+                    Some(begin_inflight_object(connection_id, &item.planned_object.key))
+                } else {
+                    None
+                };
+                let fetch_result = fetch_source(
+                    state,
+                    connection_id,
+                    &item.planned_object.database,
+                    &item.planned_object.schema,
+                    &item.planned_object.info.name,
+                    item.signature.as_deref(),
+                    fetch,
+                )
+                .await;
+                let outcome = match fetch_result {
+                    Ok(source) => IntrospectionFetchOutcome::Fetched { source, observed_at_ms: now_epoch_ms() },
+                    Err(error) => IntrospectionFetchOutcome::Failed(error),
+                };
+                IntrospectionItemOutcome { item, outcome, _inflight_guard: inflight_guard }
+            }
+        }))
+        .buffer_unordered(MAX_INTROSPECTION_CONCURRENCY);
+        futures::pin_mut!(stream);
+
+        while let Some(IntrospectionItemOutcome { item, outcome, _inflight_guard }) = stream.next().await {
+            if cancel.load(Ordering::SeqCst) {
                 cancelled = true;
                 break;
             }
-            IntrospectionFetchOutcome::SkippedUnchanged => {
-                skipped += 1;
-                completed += 1;
-                if let Some(value) = timestamp.as_ref() {
-                    next_timestamps.insert(planned_object.key.clone(), value.clone());
+            let PreparedIntrospectionItem {
+                planned_object,
+                current_object,
+                signature: _,
+                fetch_plan: _,
+                relative_path,
+                previous_entry,
+                mut next_entry,
+                timestamp,
+                skip_unchanged: _,
+            } = item;
+            match outcome {
+                IntrospectionFetchOutcome::Cancelled => {
+                    cancelled = true;
+                    break;
                 }
-                emit_progress!(
-                    "writing",
-                    Some(planned_object.database.clone()),
-                    Some(planned_object.schema.clone()),
-                    completed,
-                    total,
-                    Some(current_object.clone()),
-                    false,
-                );
-                continue;
-            }
-            IntrospectionFetchOutcome::Failed(error) => {
-                failed += 1;
-                push_warning(&mut warnings, format!("{current_object}: {error}"));
-                if let Some(previous) = previous_entry {
-                    manifest.objects.insert(planned_object.key.clone(), previous);
-                } else {
-                    manifest.objects.insert(planned_object.key.clone(), next_entry);
-                }
-                completed += 1;
-                emit_progress!(
-                    "fetching",
-                    Some(planned_object.database.clone()),
-                    Some(planned_object.schema.clone()),
-                    completed,
-                    total,
-                    Some(current_object),
-                    false,
-                );
-                continue;
-            }
-            IntrospectionFetchOutcome::NoFile => {
-                if let Some(previous) = previous_entry.as_ref() {
-                    if previous.path.is_some() && remove_managed_file(&connection_dir, previous) {
-                        removed += 1;
+                IntrospectionFetchOutcome::SkippedUnchanged => {
+                    skipped += 1;
+                    completed += 1;
+                    if let Some(value) = timestamp.as_ref() {
+                        next_timestamps.insert(planned_object.key.clone(), value.clone());
                     }
+                    emit_progress!(
+                        "writing",
+                        Some(planned_object.database.clone()),
+                        Some(planned_object.schema.clone()),
+                        completed,
+                        total,
+                        Some(current_object.clone()),
+                        false,
+                    );
+                    continue;
                 }
-            }
-            IntrospectionFetchOutcome::Fetched { source, observed_at_ms } => {
-                emit_progress!(
-                    "fetching",
-                    Some(planned_object.database.clone()),
-                    Some(planned_object.schema.clone()),
-                    completed,
-                    total,
-                    Some(current_object.clone()),
-                    false,
-                );
-                let mut accepted_observed_at: Option<i64> = None;
-                let mut stale_skipped = false;
-                if let Some(relative) = relative_path.as_ref() {
-                    if !accept_object_write(
-                        &config.id,
-                        &planned_object.key,
-                        observed_at_ms,
-                        ObjectWriteOrigin::Introspection,
-                    ) {
-                        skipped += 1;
-                        stale_skipped = true;
-                        if let Some(previous) = previous_entry.clone() {
-                            manifest.objects.insert(planned_object.key.clone(), previous);
-                        }
+                IntrospectionFetchOutcome::Failed(error) => {
+                    failed += 1;
+                    push_warning(&mut warnings, format!("{current_object}: {error}"));
+                    if let Some(previous) = previous_entry {
+                        manifest.objects.insert(planned_object.key.clone(), previous);
                     } else {
-                        let content = normalize_content(&source);
-                        let hash = sha256_hex(&content);
-                        next_entry.path = Some(relative.clone());
-                        next_entry.hash = Some(hash.clone());
-                        let target = safe_join(&connection_dir, relative)
-                            .ok_or_else(|| format!("Unsafe introspection path: {relative}"))?;
-                        let existing = manifest.objects.get(&planned_object.key);
-                        let same_path = existing.and_then(|entry| entry.path.as_deref()) == Some(relative.as_str());
-                        let existing_file_matches =
-                            same_path && disk_content_hash(&target).as_deref() == Some(hash.as_str());
-                        if existing.and_then(|entry| entry.hash.as_deref()) == Some(hash.as_str())
-                            && existing_file_matches
-                        {
-                            skipped += 1;
-                        } else {
-                            if let Err(error) = atomic_write(&target, content.as_bytes()) {
-                                failed += 1;
-                                push_warning(&mut warnings, format!("{current_object}: {error}"));
-                                if let Some(previous) = previous_entry {
-                                    manifest.objects.insert(planned_object.key.clone(), previous);
-                                } else {
-                                    manifest.objects.insert(planned_object.key.clone(), next_entry);
-                                }
-                                completed += 1;
-                                emit_progress!(
-                                    "fetching",
-                                    Some(planned_object.database.clone()),
-                                    Some(planned_object.schema.clone()),
-                                    completed,
-                                    total,
-                                    Some(current_object),
-                                    false,
-                                );
-                                continue;
-                            }
-                            if let Some(previous) = previous_entry.as_ref() {
-                                if previous.path.as_deref() != Some(relative.as_str())
-                                    && remove_managed_file(&connection_dir, previous)
-                                {
-                                    removed += 1;
-                                }
-                            }
-                            written += 1;
+                        manifest.objects.insert(planned_object.key.clone(), next_entry);
+                    }
+                    completed += 1;
+                    emit_progress!(
+                        "fetching",
+                        Some(planned_object.database.clone()),
+                        Some(planned_object.schema.clone()),
+                        completed,
+                        total,
+                        Some(current_object),
+                        false,
+                    );
+                    continue;
+                }
+                IntrospectionFetchOutcome::NoFile => {
+                    if let Some(previous) = previous_entry.as_ref() {
+                        if previous.path.is_some() && remove_managed_file(&connection_dir, previous) {
+                            removed += 1;
                         }
-                        accepted_observed_at = Some(observed_at_ms);
-                    }
-                } else if let Some(previous) = previous_entry.as_ref() {
-                    if previous.path.is_some() && remove_managed_file(&connection_dir, previous) {
-                        removed += 1;
                     }
                 }
-                if let Some(value) = timestamp.as_ref() {
-                    next_timestamps.insert(planned_object.key.clone(), value.clone());
-                } else {
-                    next_timestamps.remove(&planned_object.key);
-                }
-                if !stale_skipped {
-                    manifest.objects.insert(planned_object.key.clone(), next_entry);
-                    if let Some(observed_at_ms) = accepted_observed_at {
-                        record_object_write(
+                IntrospectionFetchOutcome::Fetched { source, observed_at_ms } => {
+                    emit_progress!(
+                        "fetching",
+                        Some(planned_object.database.clone()),
+                        Some(planned_object.schema.clone()),
+                        completed,
+                        total,
+                        Some(current_object.clone()),
+                        false,
+                    );
+                    let mut accepted_observed_at: Option<i64> = None;
+                    let mut stale_skipped = false;
+                    if let Some(relative) = relative_path.as_ref() {
+                        if !accept_object_write(
                             &config.id,
                             &planned_object.key,
                             observed_at_ms,
                             ObjectWriteOrigin::Introspection,
-                        );
+                        ) {
+                            skipped += 1;
+                            stale_skipped = true;
+                            if let Some(previous) = previous_entry.clone() {
+                                manifest.objects.insert(planned_object.key.clone(), previous);
+                            }
+                        } else {
+                            let content = normalize_content(&source);
+                            let hash = sha256_hex(&content);
+                            next_entry.path = Some(relative.clone());
+                            next_entry.hash = Some(hash.clone());
+                            let target = safe_join(&connection_dir, relative)
+                                .ok_or_else(|| format!("Unsafe introspection path: {relative}"))?;
+                            let existing = manifest.objects.get(&planned_object.key);
+                            let same_path = existing.and_then(|entry| entry.path.as_deref()) == Some(relative.as_str());
+                            let existing_file_matches =
+                                same_path && disk_content_hash(&target).as_deref() == Some(hash.as_str());
+                            if existing.and_then(|entry| entry.hash.as_deref()) == Some(hash.as_str())
+                                && existing_file_matches
+                            {
+                                skipped += 1;
+                            } else {
+                                if let Err(error) = atomic_write(&target, content.as_bytes()) {
+                                    failed += 1;
+                                    push_warning(&mut warnings, format!("{current_object}: {error}"));
+                                    if let Some(previous) = previous_entry {
+                                        manifest.objects.insert(planned_object.key.clone(), previous);
+                                    } else {
+                                        manifest.objects.insert(planned_object.key.clone(), next_entry);
+                                    }
+                                    completed += 1;
+                                    emit_progress!(
+                                        "fetching",
+                                        Some(planned_object.database.clone()),
+                                        Some(planned_object.schema.clone()),
+                                        completed,
+                                        total,
+                                        Some(current_object),
+                                        false,
+                                    );
+                                    continue;
+                                }
+                                if let Some(previous) = previous_entry.as_ref() {
+                                    if previous.path.as_deref() != Some(relative.as_str())
+                                        && remove_managed_file(&connection_dir, previous)
+                                    {
+                                        removed += 1;
+                                    }
+                                }
+                                written += 1;
+                            }
+                            accepted_observed_at = Some(observed_at_ms);
+                        }
+                    } else if let Some(previous) = previous_entry.as_ref() {
+                        if previous.path.is_some() && remove_managed_file(&connection_dir, previous) {
+                            removed += 1;
+                        }
                     }
-                    if let Err(error) = write_manifest(&connection_dir, &manifest) {
-                        push_warning(&mut warnings, format!("manifest write failed: {error}"));
+                    if let Some(value) = timestamp.as_ref() {
+                        next_timestamps.insert(planned_object.key.clone(), value.clone());
+                    } else {
+                        next_timestamps.remove(&planned_object.key);
                     }
+                    if !stale_skipped {
+                        manifest.objects.insert(planned_object.key.clone(), next_entry);
+                        if let Some(observed_at_ms) = accepted_observed_at {
+                            record_object_write(
+                                &config.id,
+                                &planned_object.key,
+                                observed_at_ms,
+                                ObjectWriteOrigin::Introspection,
+                            );
+                        }
+                        if let Err(error) = write_manifest(&connection_dir, &manifest) {
+                            push_warning(&mut warnings, format!("manifest write failed: {error}"));
+                        }
+                    }
+                    completed += 1;
+                    emit_progress!(
+                        "writing",
+                        Some(planned_object.database.clone()),
+                        Some(planned_object.schema.clone()),
+                        completed,
+                        total,
+                        Some(current_object),
+                        false,
+                    );
+                    continue;
                 }
-                completed += 1;
-                emit_progress!(
-                    "writing",
-                    Some(planned_object.database.clone()),
-                    Some(planned_object.schema.clone()),
-                    completed,
-                    total,
-                    Some(current_object),
-                    false,
-                );
-                continue;
             }
+            if let Some(value) = timestamp.as_ref() {
+                next_timestamps.insert(planned_object.key.clone(), value.clone());
+            } else {
+                next_timestamps.remove(&planned_object.key);
+            }
+            manifest.objects.insert(planned_object.key.clone(), next_entry);
+            if let Err(error) = write_manifest(&connection_dir, &manifest) {
+                push_warning(&mut warnings, format!("manifest write failed: {error}"));
+            }
+            completed += 1;
+            emit_progress!(
+                "writing",
+                Some(planned_object.database.clone()),
+                Some(planned_object.schema.clone()),
+                completed,
+                total,
+                Some(current_object),
+                false,
+            );
         }
-        if let Some(value) = timestamp.as_ref() {
-            next_timestamps.insert(planned_object.key.clone(), value.clone());
-        } else {
-            next_timestamps.remove(&planned_object.key);
+        if cancelled {
+            break;
         }
-        manifest.objects.insert(planned_object.key.clone(), next_entry);
-        if let Err(error) = write_manifest(&connection_dir, &manifest) {
-            push_warning(&mut warnings, format!("manifest write failed: {error}"));
-        }
-        completed += 1;
-        emit_progress!(
-            "writing",
-            Some(planned_object.database.clone()),
-            Some(planned_object.schema.clone()),
-            completed,
-            total,
-            Some(current_object),
-            false,
-        );
     }
 
     if !cancelled {
@@ -1864,6 +2106,60 @@ mod tests {
         assert!(uses_connection_root_schema_type(DatabaseType::Jdbc, Some(JdbcDialectHint::Oracle)));
         assert!(!uses_connection_root_schema_type(DatabaseType::Postgres, None));
         assert!(!uses_connection_root_schema_type(DatabaseType::Jdbc, None));
+    }
+
+    #[test]
+    fn root_schema_scope_follows_selected_filter() {
+        let available: Vec<String> = ["HMCS", "MAS", "ANMU_IO", "SYS"].into_iter().map(str::to_string).collect();
+        let selected = vec!["HMCS".to_string(), "MAS".to_string()];
+        assert_eq!(
+            filter_root_schema_names(
+                available.clone(),
+                Some(&selected),
+                None,
+                None,
+                false,
+                "legacy",
+                DatabaseType::Oracle,
+            ),
+            selected
+        );
+        let visible_databases = vec!["MAS".to_string()];
+        assert_eq!(
+            filter_root_schema_names(
+                available.clone(),
+                None,
+                Some(&visible_databases),
+                None,
+                false,
+                "",
+                DatabaseType::Oracle,
+            ),
+            vec!["MAS".to_string()]
+        );
+        let patterns = vec!["HM%".to_string()];
+        assert_eq!(
+            filter_root_schema_names(available.clone(), None, None, Some(&patterns), false, "", DatabaseType::Oracle,),
+            vec!["HMCS".to_string()]
+        );
+        assert_eq!(
+            filter_root_schema_names(available.clone(), None, None, None, false, "app", DatabaseType::Oracle,),
+            vec!["HMCS".to_string(), "MAS".to_string(), "ANMU_IO".to_string()]
+        );
+        assert_eq!(
+            filter_root_schema_names(available, None, None, None, true, "app", DatabaseType::Oracle),
+            vec!["HMCS".to_string(), "MAS".to_string(), "ANMU_IO".to_string(), "SYS".to_string()]
+        );
+    }
+
+    #[test]
+    fn visible_patterns_follow_sql_like_wildcards() {
+        assert!(visible_pattern_matches("HMCS", "HM%"));
+        assert!(visible_pattern_matches("APPX", "APP_"));
+        assert!(!visible_pattern_matches("APP_1", "APP_"));
+        assert!(visible_pattern_matches("abc", "a_c"));
+        assert!(visible_pattern_matches("anything", "%"));
+        assert!(!visible_pattern_matches("APP_1", "HM%"));
     }
 
     #[test]
