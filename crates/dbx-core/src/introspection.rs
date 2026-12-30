@@ -668,7 +668,12 @@ fn relative_object_path(
     let group = group_dir_for(object_type)?;
     let database_segment = sanitize_segment(database, "default");
     let schema_segment = sanitize_segment(schema, "default");
-    Some(format!("{database_segment}/{schema_segment}/{group}/{}", file_name_for(object_type, name, signature)))
+    let namespace_prefix = if database_segment == schema_segment {
+        database_segment
+    } else {
+        format!("{database_segment}/{schema_segment}")
+    };
+    Some(format!("{namespace_prefix}/{group}/{}", file_name_for(object_type, name, signature)))
 }
 
 fn object_key(database: &str, schema: &str, object_type: &str, name: &str, signature: Option<&str>) -> String {
@@ -736,7 +741,20 @@ fn remove_managed_file(connection_dir: &Path, entry: &ManifestObject) -> bool {
     if disk_content_hash(&path).as_deref() != Some(expected) {
         return false;
     }
-    fs::remove_file(&path).is_ok()
+    if fs::remove_file(&path).is_err() {
+        return false;
+    }
+    let mut parent = path.parent();
+    while let Some(dir) = parent {
+        if dir == connection_dir || !dir.starts_with(connection_dir) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        parent = dir.parent();
+    }
+    true
 }
 
 async fn fetch_source(
@@ -2198,6 +2216,18 @@ mod tests {
         assert!(overload_a.starts_with("DB1/HR/routines/P__"));
         assert_eq!(relative_object_path("TABLE", "DB1", "HR", "EMP", None).as_deref(), Some("DB1/HR/tables/EMP.sql"));
         assert_eq!(relative_object_path("INDEX", "DB1", "HR", "IDX", None), None);
+    }
+
+    #[test]
+    fn relative_path_collapses_identical_database_and_schema() {
+        assert_eq!(
+            relative_object_path("TABLE", "MAS", "MAS", "ACP_REF", None).as_deref(),
+            Some("MAS/tables/ACP_REF.sql")
+        );
+        assert_eq!(
+            relative_object_path("PACKAGE", "MAS", "MAS", "PKG", None).as_deref(),
+            Some("MAS/packages/PKG.spec.sql")
+        );
     }
 
     #[test]
