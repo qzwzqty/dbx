@@ -1,5 +1,4 @@
 import * as api from "@/lib/backend/api";
-import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
 import { useExportTracker } from "@/composables/useExportTracker";
 import { uuid } from "@/lib/common/utils";
 import { isDatagripCacheScheme, useSettingsStore } from "@/stores/settingsStore";
@@ -99,7 +98,7 @@ export function cancelActiveIntrospectionTasks(): void {
 }
 
 export function startIntrospectionForAllConnections(): number {
-  if (!isTauriRuntime() || !introspectionEnabled()) return 0;
+  if (!introspectionEnabled()) return 0;
   const store = useConnectionStore();
   let count = 0;
   for (const config of store.connections) {
