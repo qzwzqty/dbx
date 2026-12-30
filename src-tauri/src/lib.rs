@@ -3287,6 +3287,7 @@ pub fn run() {
             commands::introspection::introspection_fetch_fresh_source,
             commands::introspection::introspection_cancel,
             commands::introspection::introspection_default_root_dir,
+            commands::introspection::introspection_migration_preview,
             commands::introspection::introspection_migrate_root,
             commands::introspection::load_connection_introspection_settings,
             commands::introspection::save_connection_introspection_settings,

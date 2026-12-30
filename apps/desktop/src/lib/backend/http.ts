@@ -181,6 +181,8 @@ import type {
   ConnectionIntrospectionSettings,
   IntrospectionProgress,
   IntrospectionRunResult,
+  IntrospectionRootMigrationPreview,
+  IntrospectionRootMigrationProgress,
   IntrospectionRootMigrationResult,
   OpenIntrospectionObjectRequest,
   OpenIntrospectionObjectResult,
@@ -2784,7 +2786,11 @@ export async function fetchFreshObjectSource(_request: FreshObjectSourceRequest)
   throw new Error("introspectionDesktopOnly");
 }
 
-export async function migrateIntrospectionRoot(_newRoot: string): Promise<IntrospectionRootMigrationResult> {
+export async function introspectionMigrationPreview(_newRoot: string): Promise<IntrospectionRootMigrationPreview> {
+  throw new Error("introspectionDesktopOnly");
+}
+
+export async function migrateIntrospectionRoot(_newRoot: string, _onProgress?: (progress: IntrospectionRootMigrationProgress) => void): Promise<IntrospectionRootMigrationResult> {
   throw new Error("introspectionDesktopOnly");
 }
 

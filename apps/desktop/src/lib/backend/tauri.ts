@@ -470,6 +470,20 @@ export interface IntrospectionRootMigrationResult {
   to: string;
 }
 
+export interface IntrospectionRootMigrationPreview {
+  from: string;
+  to: string;
+  connectionCount: number;
+  totalBytes: number;
+}
+
+export interface IntrospectionRootMigrationProgress {
+  phase: "preparing" | "moving" | "done" | string;
+  completed: number;
+  total: number;
+  current: string | null;
+}
+
 export interface OpenIntrospectionObjectRequest {
   connectionId: string;
   database: string;
@@ -1135,8 +1149,14 @@ export async function fetchFreshObjectSource(request: FreshObjectSourceRequest):
   return invoke("introspection_fetch_fresh_source", { request });
 }
 
-export async function migrateIntrospectionRoot(newRoot: string): Promise<IntrospectionRootMigrationResult> {
-  return invoke("introspection_migrate_root", { newRoot });
+export async function introspectionMigrationPreview(newRoot: string): Promise<IntrospectionRootMigrationPreview> {
+  return invoke("introspection_migration_preview", { newRoot });
+}
+
+export async function migrateIntrospectionRoot(newRoot: string, onProgress?: (progress: IntrospectionRootMigrationProgress) => void): Promise<IntrospectionRootMigrationResult> {
+  const channel = new Channel<IntrospectionRootMigrationProgress>();
+  if (onProgress) channel.onmessage = onProgress;
+  return invoke("introspection_migrate_root", { newRoot, onProgress: channel });
 }
 
 export async function loadMcpGlobalPolicy(): Promise<McpGlobalPolicy> {

@@ -3,9 +3,10 @@ use std::sync::Arc;
 use dbx_core::connection::AppState;
 use dbx_core::introspection::{
     cancel_introspection_task, default_introspection_root, fetch_fresh_object_source, migrate_introspection_root,
-    register_introspection_task, run_introspection, unregister_introspection_task, write_open_object,
-    FreshObjectSourceRequest, FreshObjectSourceResult, IntrospectionProgress, IntrospectionRootMigrationResult,
-    IntrospectionRunResult, OpenObjectWriteRequest, OpenObjectWriteResult,
+    preview_introspection_root_migration, register_introspection_task, run_introspection,
+    unregister_introspection_task, write_open_object, FreshObjectSourceRequest, FreshObjectSourceResult,
+    IntrospectionProgress, IntrospectionRootMigrationPreview, IntrospectionRootMigrationProgress,
+    IntrospectionRootMigrationResult, IntrospectionRunResult, OpenObjectWriteRequest, OpenObjectWriteResult,
 };
 use dbx_core::storage::ConnectionIntrospectionSettings;
 use tauri::ipc::Channel;
@@ -64,11 +65,23 @@ pub async fn introspection_default_root_dir(state: State<'_, Arc<AppState>>) -> 
 }
 
 #[tauri::command]
+pub async fn introspection_migration_preview(
+    state: State<'_, Arc<AppState>>,
+    new_root: String,
+) -> Result<IntrospectionRootMigrationPreview, String> {
+    preview_introspection_root_migration(&state, &new_root).await
+}
+
+#[tauri::command]
 pub async fn introspection_migrate_root(
     state: State<'_, Arc<AppState>>,
     new_root: String,
+    on_progress: Channel<IntrospectionRootMigrationProgress>,
 ) -> Result<IntrospectionRootMigrationResult, String> {
-    migrate_introspection_root(&state, &new_root).await
+    migrate_introspection_root(&state, &new_root, &|event| {
+        let _ = on_progress.send(event);
+    })
+    .await
 }
 
 #[tauri::command]

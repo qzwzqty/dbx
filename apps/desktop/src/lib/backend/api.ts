@@ -451,6 +451,7 @@ export const startIntrospection = forward("startIntrospection");
 export const cancelIntrospection = forward("cancelIntrospection");
 export const writeOpenIntrospectionObject = forward("writeOpenIntrospectionObject");
 export const fetchFreshObjectSource = forward("fetchFreshObjectSource");
+export const introspectionMigrationPreview = forward("introspectionMigrationPreview");
 export const migrateIntrospectionRoot = forward("migrateIntrospectionRoot");
 export const loadMcpGlobalPolicy = forward("loadMcpGlobalPolicy");
 export const saveMcpGlobalPolicy = forward("saveMcpGlobalPolicy");

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio::sync::{watch, Mutex as AsyncMutex, RwLock};
 
 use crate::connection::AppState;
 use crate::introspection_git;
@@ -119,6 +119,53 @@ fn record_object_write(connection_id: &str, object_key: &str, observed_at_ms: i6
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(key, ObjectWriteStamp { observed_at_ms, origin });
+}
+
+static INFLIGHT_OBJECTS: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
+
+fn inflight_objects() -> &'static Mutex<HashMap<String, watch::Sender<bool>>> {
+    INFLIGHT_OBJECTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Marks an object as being fetched/written by the connection coordinator so
+/// concurrent write-on-open requests for the same key wait for that object
+/// instead of racing it.
+struct InflightObjectGuard {
+    key: String,
+}
+
+impl Drop for InflightObjectGuard {
+    fn drop(&mut self) {
+        let sender = inflight_objects().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+        if let Some(sender) = sender {
+            let _ = sender.send(true);
+        }
+    }
+}
+
+fn begin_inflight_object(connection_id: &str, object_key: &str) -> InflightObjectGuard {
+    let key = write_stamp_key(connection_id, object_key);
+    let (sender, _receiver) = watch::channel(false);
+    inflight_objects().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key.clone(), sender);
+    InflightObjectGuard { key }
+}
+
+/// Waits until the object currently being processed (if any) finishes. The
+/// caller then re-checks its observation stamp before deciding whether to write.
+async fn wait_for_inflight_object(connection_id: &str, object_key: &str) {
+    let key = write_stamp_key(connection_id, object_key);
+    loop {
+        let mut receiver = {
+            let objects = inflight_objects().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match objects.get(&key) {
+                Some(sender) => sender.subscribe(),
+                None => return,
+            }
+        };
+        if receiver.changed().await.is_err() {
+            continue;
+        }
+    }
 }
 
 /// Coalesces write-on-open cache updates into one git commit per connection.
@@ -252,6 +299,24 @@ pub struct IntrospectionRootMigrationResult {
     pub moved: usize,
     pub from: String,
     pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntrospectionRootMigrationPreview {
+    pub from: String,
+    pub to: String,
+    pub connection_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntrospectionRootMigrationProgress {
+    pub phase: String,
+    pub completed: usize,
+    pub total: usize,
+    pub current: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -941,6 +1006,11 @@ pub async fn run_introspection(
             continue;
         }
 
+        let _inflight_guard = if relative_path.is_some() && fetch_plan.is_some() {
+            Some(begin_inflight_object(&config.id, &planned_object.key))
+        } else {
+            None
+        };
         let mut accepted_observed_at: Option<i64> = None;
         let mut stale_skipped = false;
         if let (Some(relative), Some(fetch)) = (relative_path.clone(), fetch_plan) {
@@ -1137,6 +1207,22 @@ pub async fn write_open_object(
     state: &AppState,
     request: OpenObjectWriteRequest,
 ) -> Result<OpenObjectWriteResult, String> {
+    let object_type = normalized_object_type(&request.object_type);
+    if object_type.is_empty() {
+        return Ok(OpenObjectWriteResult { written: false, skipped: true, path: None });
+    }
+    let signature = request.signature.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+    let key = object_key(&request.database, &request.schema, &object_type, &request.name, signature.as_deref());
+    let observed_at_ms = request.observed_at_ms.unwrap_or_else(now_epoch_ms);
+
+    // Single-flight: if introspection is currently fetching/writing this same
+    // object, wait for it to land, then let the observation stamp decide whether
+    // the open write still needs the coordinator lock at all.
+    wait_for_inflight_object(&request.connection_id, &key).await;
+    if !accept_object_write(&request.connection_id, &key, observed_at_ms, ObjectWriteOrigin::Open) {
+        return Ok(OpenObjectWriteResult { written: false, skipped: true, path: None });
+    }
+
     // Take the connection and coordinator read guards before reading settings,
     // root or creating directories: a queued open during a root migration must
     // resolve the new root and wait until the migration has finished.
@@ -1165,12 +1251,6 @@ pub async fn write_open_object(
         .map_err(|error| format!("Failed to create introspection directory {}: {error}", connection_dir.display()))?;
     let _ = introspection_git::ensure_git_attributes(&connection_dir);
 
-    let object_type = normalized_object_type(&request.object_type);
-    if object_type.is_empty() {
-        return Ok(OpenObjectWriteResult { written: false, skipped: true, path: None });
-    }
-    let signature = request.signature.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
-    let key = object_key(&request.database, &request.schema, &object_type, &request.name, signature.as_deref());
     let fetch = fetch_kind_for(&object_type);
     let wants_file = match fetch.as_ref() {
         Some(FetchKind::Table) => level >= 2,
@@ -1187,7 +1267,6 @@ pub async fn write_open_object(
     manifest.connection_name = config.name.clone();
     manifest.level = level;
     let previous_entry = manifest.objects.get(&key).cloned();
-    let observed_at_ms = request.observed_at_ms.unwrap_or_else(now_epoch_ms);
     if !accept_object_write(&config.id, &key, observed_at_ms, ObjectWriteOrigin::Open) {
         return Ok(OpenObjectWriteResult {
             written: false,
@@ -1301,17 +1380,79 @@ fn move_directory(source: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
+fn managed_connection_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut directories = Vec::new();
+    if root.is_dir() {
+        for entry in fs::read_dir(root).map_err(|e| format!("Failed to read {}: {e}", root.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            // Only migrate directories DBX created for introspection; unrelated
+            // folders under a user-chosen root must stay untouched.
+            if path.is_dir() && path.join(MANIFEST_FILE_NAME).is_file() {
+                directories.push(path);
+            }
+        }
+    }
+    directories.sort();
+    Ok(directories)
+}
+
+fn directory_size_bytes(path: &Path) -> u64 {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if metadata.is_dir() {
+        let Ok(entries) = fs::read_dir(path) else {
+            return 0;
+        };
+        entries.flatten().map(|entry| directory_size_bytes(&entry.path())).sum()
+    } else {
+        metadata.len()
+    }
+}
+
+/// Computes what a root migration would move so the confirmation dialog can
+/// show the connection-directory count and total size before blocking the UI.
+pub async fn preview_introspection_root_migration(
+    state: &AppState,
+    new_root: &str,
+) -> Result<IntrospectionRootMigrationPreview, String> {
+    let new_root_text = new_root.trim();
+    if new_root_text.is_empty() {
+        return Err("Introspection root directory must not be empty".to_string());
+    }
+    let desktop_settings = state.storage.load_desktop_settings().await?;
+    let old_root =
+        resolve_introspection_root(desktop_settings.introspection_root_dir.as_deref(), state.storage.data_dir());
+    let new_path = PathBuf::from(new_root_text);
+    let directories = managed_connection_dirs(&old_root)?;
+    let total_bytes = directories.iter().map(|directory| directory_size_bytes(directory)).sum();
+    Ok(IntrospectionRootMigrationPreview {
+        from: old_root.to_string_lossy().to_string(),
+        to: new_path.to_string_lossy().to_string(),
+        connection_count: directories.len(),
+        total_bytes,
+    })
+}
+
 /// Moves every per-connection repository under the old root into `new_root`,
 /// then persists the new setting. Cancels/wait for running introspections via
 /// the coordinator write lock.
 pub async fn migrate_introspection_root(
     state: &AppState,
     new_root: &str,
+    progress: &(dyn Fn(IntrospectionRootMigrationProgress) + Send + Sync),
 ) -> Result<IntrospectionRootMigrationResult, String> {
     let new_root_text = new_root.trim();
     if new_root_text.is_empty() {
         return Err("Introspection root directory must not be empty".to_string());
     }
+    progress(IntrospectionRootMigrationProgress {
+        phase: "preparing".to_string(),
+        completed: 0,
+        total: 0,
+        current: None,
+    });
     cancel_all_introspection_tasks();
     cancel_all_pending_git_commits();
     let _write_guard = coordinator().write().await;
@@ -1343,19 +1484,8 @@ pub async fn migrate_introspection_root(
     }
 
     fs::create_dir_all(&new_path).map_err(|e| format!("Failed to create {}: {e}", new_path.display()))?;
-    let mut directories: Vec<PathBuf> = Vec::new();
-    if old_root.is_dir() {
-        for entry in fs::read_dir(&old_root).map_err(|e| format!("Failed to read {}: {e}", old_root.display()))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            // Only migrate directories DBX created for introspection; unrelated
-            // folders under a user-chosen root must stay untouched.
-            if path.is_dir() && path.join(MANIFEST_FILE_NAME).is_file() {
-                directories.push(path);
-            }
-        }
-    }
-    directories.sort();
+    let directories = managed_connection_dirs(&old_root)?;
+    let total = directories.len();
     for directory in &directories {
         let Some(name) = directory.file_name() else { continue };
         let target = new_path.join(name);
@@ -1365,8 +1495,14 @@ pub async fn migrate_introspection_root(
     }
 
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for directory in &directories {
+    for (index, directory) in directories.iter().enumerate() {
         let name = directory.file_name().unwrap_or_default();
+        progress(IntrospectionRootMigrationProgress {
+            phase: "moving".to_string(),
+            completed: index,
+            total,
+            current: Some(name.to_string_lossy().to_string()),
+        });
         let target = new_path.join(name);
         if let Err(error) = move_directory(directory, &target) {
             for (source, destination) in moved.iter().rev() {
@@ -1384,6 +1520,7 @@ pub async fn migrate_introspection_root(
         }
         return Err(error);
     }
+    progress(IntrospectionRootMigrationProgress { phase: "done".to_string(), completed: total, total, current: None });
 
     Ok(IntrospectionRootMigrationResult {
         moved: moved.len(),
@@ -1496,5 +1633,40 @@ mod tests {
         assert!(accept_object_write(&connection_id, "cached-object", 0, ObjectWriteOrigin::Open));
         record_object_write(&connection_id, "cached-object", 500, ObjectWriteOrigin::Introspection);
         assert!(!accept_object_write(&connection_id, "cached-object", 0, ObjectWriteOrigin::Open));
+    }
+
+    #[tokio::test]
+    async fn inflight_object_waiter_resumes_when_object_finishes() {
+        let connection_id = format!("conn-{}", uuid::Uuid::new_v4());
+        let key = "DB\u{1f}HR\u{1f}PROCEDURE\u{1f}P\u{1f}";
+        let guard = begin_inflight_object(&connection_id, key);
+        let waiter_connection = connection_id.clone();
+        let waiter = tokio::spawn(async move {
+            wait_for_inflight_object(&waiter_connection, key).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), wait_for_inflight_object(&connection_id, key))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn preview_helpers_count_managed_dirs_and_sizes() {
+        let root = std::env::temp_dir().join(format!("dbx-managed-test-{}", uuid::Uuid::new_v4()));
+        let managed = root.join("conn-a");
+        fs::create_dir_all(&managed).unwrap();
+        fs::write(managed.join(MANIFEST_FILE_NAME), "{}").unwrap();
+        fs::write(managed.join("a.sql"), "12345").unwrap();
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("x"), "x").unwrap();
+
+        let dirs = managed_connection_dirs(&root).unwrap();
+        assert_eq!(dirs, vec![managed.clone()]);
+        assert_eq!(directory_size_bytes(&managed), 7);
+        let _ = fs::remove_dir_all(&root);
     }
 }
