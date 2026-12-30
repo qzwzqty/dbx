@@ -221,6 +221,7 @@ import { chartableColumnIndexes } from "@/lib/dataGrid/chartData";
 import { elasticsearchJsonResponseForResult } from "@/lib/elasticsearch/elasticsearchJsonResponse";
 import { elasticsearchProfileBodyForResult, parseElasticsearchProfile } from "@/lib/elasticsearch/elasticsearchProfile";
 import * as api from "@/lib/backend/api";
+import { rememberConnectionIntrospectionLevel } from "@/lib/introspection/connectionIntrospectionSettings";
 import type { ExportReadControl } from "@/lib/export/snapshotCompletion";
 import type { SqlInsertMode } from "@/lib/export/sqlInsertMode";
 import { joinExportPath, multiQueryExportFileNames, promptExportDirectory, promptExportSavePath } from "@/lib/export/exportPath";
@@ -1540,6 +1541,7 @@ async function raiseSourceCacheLevel() {
   try {
     const current = await api.loadConnectionIntrospectionSettings(connectionId);
     await api.saveConnectionIntrospectionSettings(connectionId, { ...current, introspectionLevel: hint.required as 1 | 2 | 3 });
+    rememberConnectionIntrospectionLevel(connectionId, hint.required);
     activeConnectionIntrospectionLevel.value = hint.required;
     toast(t("objects.sourceCacheLevelRaised", { level: hint.required }), 3000);
   } catch (error) {

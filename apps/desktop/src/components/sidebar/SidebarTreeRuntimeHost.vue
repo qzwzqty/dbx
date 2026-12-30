@@ -84,6 +84,7 @@ import {
   Info,
   X,
   Settings2,
+  Layers,
   GitBranch,
   Sparkles,
   Link2,
@@ -93,6 +94,8 @@ import {
 import type { ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
 import { CONNECTION_ATTEMPT_CANCELLED_MESSAGE, useConnectionStore } from "@/stores/connectionStore";
 import { introspectionEnabled, startIntrospectionForNode } from "@/lib/introspection/introspectionRunner";
+import { cachedConnectionIntrospectionLevel, loadConnectionIntrospectionLevel } from "@/lib/introspection/connectionIntrospectionSettings";
+import IntrospectionLevelDialog from "@/components/connection/IntrospectionLevelDialog.vue";
 import { getTableMutationHistoryStoreOrNull, recordTableMutationHistory } from "@/lib/history/tableMutationHistory";
 import { useQueryStore } from "@/stores/queryStore";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -500,6 +503,18 @@ const { toast, dismissToast } = useToast();
 const installedPlugins = ref<InstalledPlugin[]>([]);
 const sidebarPluginRegistry = computed(() => createFrontendPluginRegistry(installedPlugins.value, appLocale.value));
 const pluginDialog = shallowRef<{ plugin: InstalledPlugin; contribution: PluginWorkbenchContribution; context: PluginWorkbenchContext; title: string } | null>(null);
+const introspectionLevelDialogOpen = ref(false);
+const introspectionLevelDialogConnectionId = ref("");
+const introspectionLevelDialogConnectionName = ref("");
+
+watch(
+  [() => connectionStore.connections.map((config) => config.id).join("\u0001"), () => settingsStore.desktopSettings.metadata_cache_scheme],
+  () => {
+    if (!introspectionEnabled()) return;
+    for (const config of connectionStore.connections) void loadConnectionIntrospectionLevel(config.id);
+  },
+  { immediate: true },
+);
 
 async function refreshInstalledPlugins() {
   try {
@@ -8143,6 +8158,24 @@ function addBatchConnectionTestItem(items: ContextMenuItem[], ids: readonly stri
   });
 }
 
+function openIntrospectionLevelDialog(connectionId: string): void {
+  const config = connectionStore.getConfig(connectionId);
+  introspectionLevelDialogConnectionId.value = connectionId;
+  introspectionLevelDialogConnectionName.value = config?.name || connectionId;
+  introspectionLevelDialogOpen.value = true;
+}
+
+function introspectionLevelMenuItem(node: TreeNode): ContextMenuItem | null {
+  if (!introspectionEnabled() || !node.connectionId) return null;
+  const level = cachedConnectionIntrospectionLevel(node.connectionId) ?? 1;
+  return {
+    sidebarActionId: "contextMenu.introspectionLevel",
+    label: t("contextMenu.introspectionLevel", { name: t(`connection.introspectionLevel${level}`) }),
+    action: () => openIntrospectionLevelDialog(node.connectionId!),
+    icon: Layers,
+  };
+}
+
 function buildConnectionSidebarMenu(context: SidebarMenuFactoryContext): boolean {
   const { node, items } = context;
   // 2. Connection
@@ -8293,6 +8326,8 @@ function buildConnectionSidebarMenu(context: SidebarMenuFactoryContext): boolean
         action: () => startIntrospectionForNode(node, { forceFull: true }),
         icon: RefreshCw,
       });
+      const levelMenu = introspectionLevelMenuItem(node);
+      if (levelMenu) items.push(levelMenu);
     }
     const visibleFilterMenu = sidebarConnectionVisibleFilterMenu({
       canConfigureVisibleDatabases: canConfigureVisibleDatabases.value,
@@ -8604,6 +8639,8 @@ function buildDatabaseSidebarMenu(context: SidebarMenuFactoryContext): boolean {
         action: () => startIntrospectionForNode(node, { forceFull: true }),
         icon: RefreshCw,
       });
+      const levelMenu = introspectionLevelMenuItem(node);
+      if (levelMenu) items.push(levelMenu);
     }
     if (canConfigureVisibleSchemas.value) {
       items.push({
@@ -10141,6 +10178,7 @@ defineExpose({
     :close-on-confirm="false"
     @confirm="cloneDialog.confirm"
   />
+  <IntrospectionLevelDialog v-model:open="introspectionLevelDialogOpen" :connection-id="introspectionLevelDialogConnectionId" :connection-name="introspectionLevelDialogConnectionName" />
   <SidebarBatchConnectionTestDialog v-if="batchTestConnectionIds.length" :connection-ids="batchTestConnectionIds" @close="batchTestConnectionIds = []" />
   <ModelGenerateDialog v-if="modelGenerationTarget" :key="modelGenerationTarget.id" :target="modelGenerationTarget" @close="modelGenerationTarget = null" />
   <SqlTemplateInsertRowsDialog v-model:open="insertTemplateRowsOpen" @confirm="confirmInsertTemplateRows" />

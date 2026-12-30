@@ -84,6 +84,7 @@ import {
 } from "@/lib/plugins/frontendPlugin";
 import type { PluginCenterFocus } from "@/lib/plugins/pluginCenterNavigation";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
+import { rememberConnectionIntrospectionLevel } from "@/lib/introspection/connectionIntrospectionSettings";
 import { getSqlFileDefaultSaveDirectory, saveSqlFileDefaultSaveDirectory } from "@/lib/sqlFile/sqlFileUiState";
 import { isWindows } from "@/lib/backend/platform";
 import { applyCnosdbTenantToExternalConfig, CNOSDB_DEFAULT_TENANT, cnosdbTenantFromExternalConfig } from "@/lib/connection/cnosdbTenant";
@@ -3374,6 +3375,7 @@ function applyIntrospectionSettingsForForm(settings: { introspectionLevel: numbe
   introspectionWriteOnOpen.value = settings.writeOnOpen !== false;
   introspectionGitEnabled.value = settings.gitEnabled === true && introspectionGitAvailable.value;
   introspectionGitAutoCommit.value = introspectionGitEnabled.value && settings.gitAutoCommit === true;
+  if (editingId.value) rememberConnectionIntrospectionLevel(editingId.value, settings.introspectionLevel);
 }
 
 async function checkIntrospectionGitAvailability() {
@@ -3414,13 +3416,15 @@ async function saveIntrospectionLevelForConnection(connectionId: string) {
     gitAutoCommit: false,
   }));
   const level = Number(introspectionLevel.value);
+  const normalizedLevel = (level === 2 || level === 3 ? level : 1) as 1 | 2 | 3;
   await api.saveConnectionIntrospectionSettings(connectionId, {
     ...current,
-    introspectionLevel: (level === 2 || level === 3 ? level : 1) as 1 | 2 | 3,
+    introspectionLevel: normalizedLevel,
     writeOnOpen: introspectionWriteOnOpen.value,
     gitEnabled: introspectionGitEnabled.value,
     gitAutoCommit: introspectionGitEnabled.value && introspectionGitAutoCommit.value,
   });
+  rememberConnectionIntrospectionLevel(connectionId, normalizedLevel);
 }
 
 watch(
